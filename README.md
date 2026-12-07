@@ -23,9 +23,17 @@ K 是 Windows 上的 AI 工作台。你可以在同一個視窗管理專案、�
 | 用手機連回工作台 | 在自己的電腦設定遠端連線、HTTPS 網址與登入。Android 手機端是連回 Windows 工作台的選用配件。 |
 | 使用本機模型或 Colab | 設定自己的推論環境、模型與位置。使用 Colab 時請確認所選帳號及運算費用。 |
 
+## GPT 聽寫
+
+選取「Codex」與「聽寫」元件，以自己的 ChatGPT 訂閱完成 Codex 官方登入，再到「設定 → 聽寫」選「GPT 辨識」。預設仍為本機辨識，選擇會保存在這次安裝，下次錄音生效。
+
+GPT 辨識把錄音送到 OpenAI，不需要 Python、Whisper、本機模型、NVIDIA 顯示卡或原型作者的私人詞庫。文字在瀏覽器內簡轉繁，不另做私人詞彙替換。使用 Codex 原生即時語音介面，可用性與用量依你的帳號及核心版本；需要支援 WebRTC v3 的 Codex。若帳號或版本不支援，K 會顯示失敗，不會改用 API 金鑰或另一種辨識方式。
+
+說一句話後按「停止」，文字會留在來源聊天室草稿；按箭頭才會在辨識後送出。若辨識失敗，這段錄音暫留在頁面記憶體，按「重新辨識」才重試原來的辨識方式；取消、重新錄音或關閉頁面會放棄該段錄音。聽寫只擷取使用者原話，不執行口述指令。[功能條件與驗證範圍](docs/gpt-dictation-20261207.md)
+
 ## 本機聽寫
 
-選取「聽寫」後，Windows 桌面版和手機連線介面會顯示麥克風圖示；尚未設定時，點選即顯示說明。一般瀏覽器直接開啟網頁時則使用瀏覽器提供的語音服務，啟用前會詢問同意。你可以選擇 Windows 語音辨識，或使用自己的離線 Whisper 環境。Whisper 可用相容的 NVIDIA 顯卡加速，程式也有 CPU 辨識路徑，速度依電腦而異。
+選取「聽寫」後，Windows 桌面版和手機連線介面會顯示麥克風圖示；尚未設定時，點選即顯示說明。選擇本機辨識時，一般瀏覽器直接開啟網頁會使用瀏覽器提供的語音服務，啟用前會詢問同意；選 GPT 辨識則使用上述訂閱路徑。你可以選擇 Windows 語音辨識，或使用自己的離線 Whisper 環境。Whisper 可用相容的 NVIDIA 顯卡加速，程式也有 CPU 辨識路徑，速度依電腦而異。
 
 設定 Windows 辨識時，安裝參數是 `-DictationProvider windows`。請先安裝 Windows 繁體中文（臺灣）的語音辨識引擎。選擇 Whisper 時，使用 `-DictationProvider whisper`、`-DictationPython` 與 `-DictationModel` 指定自己的 Python 和本機模型資料夾。Python 環境需可載入 faster-whisper、NumPy 與 OpenCC；目前已驗證 faster-whisper 1.2.1，舊環境須先核對語音分段介面相容性，詳見[核心與聽寫相容性](docs/windows-install.md#核心相容性與更新)。若要用顯卡加速，請在同一個標準 Windows Python venv 裡準備與模型執行套件相容的 NVIDIA cuBLAS、cuDNN 及 CUDA 執行程式庫。K 會檢查顯卡的使用率及可用記憶體。低於 2,500 MiB、三次取樣中至少兩次使用率達 70%，或無法載入 GPU 時，會改用 CPU。4,500 MiB 以上可選用 float16。重新開啟 K 後，先說一句話，停止並查看草稿，即可檢查辨識是否正常。
 

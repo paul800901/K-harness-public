@@ -27,6 +27,7 @@
 | 元件 | 在「設定 → 元件」更改選擇。工作區與聊天室共用這台電腦的選擇。 |
 | 已選的 AI 核心 | 在「設定」查看個別核心是否已安裝、是否登入。用該核心開房收到回覆後，即可確認這個帳號能正常工作。 |
 | 本機聽寫 | 在安裝位置的 `.local/runtime.json` 核對 `dictationProvider`。選 Whisper 時還需核對 `dictationPython`、`dictationModel` 指向自己的檔案。用麥克風說一句話並停止，確認草稿出現文字。 |
+| GPT 聽寫 | 選取 Codex 與聽寫元件，完成自己的 Codex 官方訂閱登入，在「設定 → 聽寫」選 GPT 辨識。偏好存在 K 私有狀態的 `.runtime/dictation-provider`，與本機引擎設定分開。不需安裝 Python 或模型；用一句話測試並核對草稿後，才可確認此帳號能使用。錄音送往 OpenAI，用量依帳號。 |
 | K 專用瀏覽器 | 在電腦上執行 `scripts/Setup-K-Browser.ps1` 設定自己的 Chrome；需要無痕操作時，在該擴充功能的詳細資料中勾選允許無痕模式。 |
 | 桌面控制 | 使用者自行安裝 Windows-MCP，將其程式位置以 `executable` 寫入 K 私有狀態內的 `.runtime/desktop-control.json`。此工具只提供給具備完整存取權的主對話。 |
 | 語音秘書 | 從「設定」查看 Gemini Live API 連線，確認由哪個帳號計費；想測通話時再開啟麥克風。Google 搜尋與工作區以外的唯讀資料夾是選用設定，寫在 K 私有狀態內的 `.runtime/voice-emma.json`，例如 `{"googleSearch": true, "readFolders": [{"name": "桌面", "path": "C:\\Users\\Example\\Desktop"}]}`。範例中的 `Example` 請換成自己的 Windows 使用者資料夾。沒有這個檔案時不搜尋，只讀已登記的工作區。下一通電話生效；搜尋的支援與費用依你的 Gemini API 方案，Google 拒絕時通話會顯示錯誤，K 不會自動重試或改用其他計費。 |
