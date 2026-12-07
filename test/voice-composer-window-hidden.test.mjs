@@ -21,11 +21,12 @@ test('voice selects local dictation using the actual native preload after browse
     })
   });
   const expression = composer.match(/const (?:remote|desktop|native)=[^;]+;/g).join('\n') + '\nnative';
-  assert.equal(runInNewContext(expression, {window}), true);
-  assert.equal(runInNewContext(expression, {window: {}}), false);
-  assert.equal(runInNewContext(expression, {}), false);
+  assert.equal(runInNewContext(expression, {window, gpt:false}), true);
+  assert.equal(runInNewContext(expression, {window: {}, gpt:false}), false);
+  assert.equal(runInNewContext(expression, {window: {}, gpt:true}), true);
+  assert.equal(runInNewContext(expression, {gpt:false}), false);
   assert.equal(
-    runInNewContext(expression, {document: {documentElement: {dataset: {kRemote: 'true'}}}}),
+    runInNewContext(expression, {gpt:false, document: {documentElement: {dataset: {kRemote: 'true'}}}}),
     true,
     'phone uses private local recognizer, not Web Speech'
   );

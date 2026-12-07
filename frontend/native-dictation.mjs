@@ -70,7 +70,7 @@ function monoFrame(inputBuffer) {
   return {mono, level: Math.sqrt(energy / Math.max(1, length))};
 }
 
-/** Captures one in-memory microphone stream and submits only its WAV on stop. */
+/** Keeps one recording in memory; optional live frames and the final WAV share its cancellation lifecycle. */
 export function createNativeDictationSession({
   acquireStream = () => navigator.mediaDevices.getUserMedia({audio: {channelCount: 1}}),
   createAudioContext = () => new AudioContext({sampleRate: NATIVE_DICTATION_SAMPLE_RATE}),
@@ -78,6 +78,7 @@ export function createNativeDictationSession({
   requestTranscription,
   onState = () => {},
   onLevel = () => {},
+  onFrame,
   onLimit = () => {},
   onResult = () => {},
   onError = () => {},
@@ -225,6 +226,7 @@ export function createNativeDictationSession({
           samples.push(captured);
           sampleCount += captured.length;
           if (captured.length) onLevel(level);
+          if (captured.length) onFrame?.(captured, activeContext.sampleRate, level);
           if (sampleCount >= maxSampleCount) reportLimit(token);
         };
         source.connect(processor);

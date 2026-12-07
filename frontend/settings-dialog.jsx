@@ -20,6 +20,9 @@ export function SettingsDialog({
   onAppearance,
   followUpMode,
   onFollowUpMode,
+  gptDictation,
+  gptVoiceAvailable,
+  onGptDictation,
   mobile,
   archiveCount,
   components,
@@ -67,6 +70,22 @@ export function SettingsDialog({
           </>
         )}
       </section>
+      {enabled('dictation') && <section className="settings-section">
+        <h3 className="settings-section-label">聽寫</h3>
+        <div className="dictation-provider-options" role="radiogroup" aria-label="聽寫辨識方式">
+          <label className="setting-row">
+            <input type="radio" name="dictation-provider" checked={!gptDictation} disabled={disabled}
+              onChange={() => onGptDictation(false)} />
+            <span>本機辨識<small>Windows 桌面版與手機連線由執行 K 的電腦辨識，需自行設定 Windows 語音辨識或 Whisper；一般瀏覽器直接開啟時改用瀏覽器語音服務。</small></span>
+          </label>
+          <label className="setting-row">
+            <input type="radio" name="dictation-provider" checked={!!gptDictation} disabled={disabled || !gptVoiceAvailable}
+              onChange={() => onGptDictation(true)} />
+            <span>GPT 辨識<small>錄音會送到 OpenAI，經你自己的 Codex（ChatGPT 訂閱）登入辨識，不需 Python 或本機模型。能否使用與用量依帳號與方案，不會改用 API 金鑰。</small></span>
+          </label>
+        </div>
+        <p className="modal-description">下次錄音生效。停止會填入原聊天室草稿；按箭頭才會在辨識後送出。{!gptVoiceAvailable && ' GPT 辨識需先選取 Codex 元件，並從正式 K 開啟。'}</p>
+      </section>}
       <details className="feature-reference" onToggle={event => setShowFeatures(event.currentTarget.open)}>
         <summary>功能清單與設定條件</summary>
         {showFeatures && (

@@ -25,6 +25,8 @@ import {createStateStream} from '../shared/state-stream.mjs';
 import {remoteStateEvent} from '../shared/remote-state.mjs';
 import {attentionSummary} from './attention-summary.mjs';
 import {createLocalDictation, LocalDictationError, MAX_JSON_BYTES} from './local-dictation.mjs';
+import {runCodexDictation} from './codex-dictation.mjs';
+import {atomicWrite} from './atomic-write.mjs';
 import {
   readRemoteConfig,
   clearRemoteSessions,
@@ -43,6 +45,7 @@ export async function startDesktop({
   controllerFactory = createConversationController,
   pickWorkspace = pickWorkspaceDirectory,
   localDictationFactory = createLocalDictation,
+  openVoiceHost,
   claudeLoginFactory = createClaudeLogin,
   codexLoginFactory = createCodexLogin,
   openExternalUrl = openInDefaultBrowser,
@@ -63,6 +66,37 @@ export async function startDesktop({
   const components = await createComponentPreferences(root);
   const componentEnabled = id => components.value?.includes(id) === true;
   const followUp = await createFollowUpPreference(root);
+  // Dictation provider: local (default) or the person's own Codex subscription.
+  const dictationProviderFile = path.join(root, '.runtime', 'dictation-provider');
+  let gptDictation =
+    (
+      await readFile(dictationProviderFile, 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return 'local';
+      })
+    ).trim() === 'gpt';
+  let providerWrite = Promise.resolve();
+  const gptCanStart = () => Boolean(openVoiceHost) && componentEnabled('codex') && componentEnabled('dictation');
+  // A call stays tracked until its run settled and, once a host was opened, that host exited.
+  const gptCalls = new Map();
+  function trackGptWork(abort, run) {
+    const call = {};
+    const release = () => {
+      if (call.settled && (!call.host || call.exited)) gptCalls.delete(abort);
+    };
+    gptCalls.set(abort, call);
+    call.running = run(host => {
+      call.host = host;
+      void host.closed.then(() => {
+        call.exited = true;
+        release();
+      });
+    }).finally(() => {
+      call.settled = true;
+      release();
+    });
+    return call.running;
+  }
   const remoteFile = path.join(root, '.local', 'remote-access.json'),
     androidShellDir = path.join(root, '.local', 'android-shell');
   let remoteConfig = null,
@@ -136,6 +170,7 @@ export async function startDesktop({
     if (codexLogin.progress?.().login?.status === 'running') busy.push('Codex 登入程序執行中');
     if (grokLogin.progress?.().status === 'pending') busy.push('Grok 登入程序執行中');
     if (localDictation.busy) busy.push('語音聽寫進行中');
+    if (gptCalls.size) busy.push('GPT 聽寫進行中或等待程序結束');
     if (gemini?.checking) busy.push('Gemini 帳號額度查詢中');
     if (gemini?.inspecting) busy.push('Gemini 原生資料查詢中');
     if (gemini?.uncertain) busy.push('Gemini 程序或帳號狀態待確認');
@@ -194,6 +229,8 @@ export async function startDesktop({
     const state = {
       ...controller.state,
       dictationConfigured: localDictation.configured === true,
+      gptDictation,
+      gptVoiceAvailable: Boolean(openVoiceHost) && componentEnabled('codex'),
       components: components.value,
       componentsError: components.error,
       followUpMode: followUp.mode,
@@ -266,6 +303,15 @@ export async function startDesktop({
       scheduled = null;
       await coreUpdates?.close();
       for (const [name, close] of [
+        [
+          'GPT 聽寫',
+          async () => {
+            for (const [abort] of gptCalls) abort.abort();
+            await Promise.allSettled([...gptCalls.values()].map(call => call.running));
+            for (const call of gptCalls.values()) if (call.host) await call.host.close();
+            if (gptCalls.size) throw Error('GPT 聽寫程序尚未確認結束。');
+          }
+        ],
         ['本機語音辨識', closeLocalDictation],
         ['Claude 登入', () => claudeLogin.close()],
         ['Codex 登入', () => codexLogin.close()],
@@ -823,6 +869,58 @@ export async function startDesktop({
       if (url.pathname === '/api/core-update') {
         if (!coreUpdates) throw Error('請從正式桌面入口更新核心。');
         return json(200, await coreUpdates.update(data.provider));
+      }
+      if (url.pathname === '/api/dictation/provider') {
+        if (!data || Array.isArray(data) || Object.keys(data).length !== 1 || typeof data.gpt !== 'boolean')
+          throw Error('聽寫設定無效。');
+        if (data.gpt && !gptCanStart()) throw Error('請先在設定頁勾選 Codex 與語音聽寫元件。');
+        const write = providerWrite
+          .catch(() => {})
+          .then(async () => {
+            await atomicWrite(dictationProviderFile, data.gpt ? 'gpt' : 'local');
+            gptDictation = data.gpt;
+            publish();
+          });
+        providerWrite = write;
+        await write;
+        return json(200, {gpt: data.gpt});
+      }
+      if (url.pathname === '/api/dictation/gpt') {
+        if (!gptCanStart()) throw Error('GPT 聽寫需要先勾選 Codex 與語音聽寫元件。');
+        if (
+          !data ||
+          Array.isArray(data) ||
+          Object.keys(data).length !== 1 ||
+          typeof data.sdp !== 'string' ||
+          !data.sdp.startsWith('v=0')
+        )
+          throw Error('無法辨識聽寫連線要求。');
+        // The connection is the lease: a closed page or dropped network ends the call, never replays it.
+        const abort = new AbortController();
+        const close = () => abort.abort();
+        res.once('close', close);
+        if (res.destroyed) return;
+        res.writeHead(200, {
+          'Content-Type': 'application/x-ndjson',
+          'Cache-Control': 'no-store, no-transform',
+          'X-Accel-Buffering': 'no'
+        });
+        res.flushHeaders();
+        const emit = event => {
+          if (!abort.signal.aborted) res.write(JSON.stringify(event) + '\n');
+        };
+        try {
+          await trackGptWork(abort, onHost =>
+            runCodexDictation({sdp: data.sdp, openHost: openVoiceHost, signal: abort.signal, emit, onHost})
+          );
+        } catch (error) {
+          // app-server's protocol messages may carry provider data; only K's own Chinese messages reach the page.
+          emit({type: 'error', message: /\p{Script=Han}/u.test(error.message) ? error.message : 'Codex 聽寫連線失敗。'});
+        } finally {
+          res.off('close', close);
+          res.end();
+        }
+        return;
       }
       if (url.pathname === '/api/dictation/prepare') {
         // The request stays open until transcription adopts the preloaded helper or it ends: the

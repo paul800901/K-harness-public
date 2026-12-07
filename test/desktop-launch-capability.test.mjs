@@ -37,6 +37,8 @@ test('isolated desktop does not grant human session via public GET or forged hea
       components: null,
       componentsError: null,
       dictationConfigured: false,
+      gptDictation: false,
+      gptVoiceAvailable: false,
       followUpMode: 'queue',
       sidebarPreferences: null,
       sidebarPreferencesError: null

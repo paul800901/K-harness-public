@@ -285,6 +285,8 @@ const writes = new Set([
   '/api/discussion/message',
   '/api/dictation/prepare',
   '/api/dictation/transcribe',
+  '/api/dictation/provider',
+  '/api/dictation/gpt',
   '/api/open',
   '/api/send',
   '/api/steer',

@@ -344,7 +344,9 @@ export async function startIsolatedDesktop({
       geminiLoginFactory: () => loginGate(geminiLogin),
       grokLoginFactory: () => loginGate(grokLogin),
       pickWorkspace,
-      validateProjectWorkspace: validateSelectableWorkspace
+      validateProjectWorkspace: validateSelectableWorkspace,
+      // GPT dictation uses the owner's real Codex login, so fixture-only runs get no voice host.
+      openVoiceHost: allowLogin ? options => codexHost(options) : undefined
     });
     await app.controller.selectWorkspace({path: selected});
   } catch (error) {

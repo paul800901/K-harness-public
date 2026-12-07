@@ -951,7 +951,7 @@ const ChatView = React.memo(function ChatView({
                           type="button"
                           className="voice-button"
                           aria-label="開始聽寫"
-                          title={voice.needsSetup ? '本機聽寫尚未設定，點選查看說明' : '開始聽寫；停止會填入文字，箭頭會在轉錄後直接送出'}
+                          title={voice.needsSetup ? '聽寫尚未設定，點選查看說明' : '開始聽寫；停止會填入文字，箭頭會在轉錄後直接送出'}
                           disabled={
                             !state.threadId ||
                             blocked ||
@@ -3000,6 +3000,9 @@ function App() {
               onAppearance={setAppearance}
               followUpMode={receivedState.followUpMode ?? 'queue'}
               onFollowUpMode={mode => action(() => api('follow-up-mode', {mode}))}
+              gptDictation={receivedState.gptDictation}
+              gptVoiceAvailable={receivedState.gptVoiceAvailable}
+              onGptDictation={gpt => action(() => api('dictation/provider', {gpt}))}
               mobile={mobile}
               archiveCount={archiveCount}
               components={receivedState.components}

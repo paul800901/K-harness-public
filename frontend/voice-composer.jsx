@@ -4,6 +4,8 @@ import {createDictationSession} from './dictation-session.mjs';
 import {createNativeDictationSession} from './native-dictation.mjs';
 import {AppContext} from './app-common.jsx';
 import {microphone} from './voice-call.mjs';
+import {createGptDictation} from './gpt-dictation.mjs';
+import {normalizeDictationText} from '../shared/dictation-text.mjs';
 
 // Only stopped, in-flight main-composer transcripts outlive their room's view or a hidden window,
 // keeping the stop/send intent chosen in that room. A main-composer recording whose transcription
@@ -13,7 +15,7 @@ const backgroundTranscriptions = new Map(),
   backgroundNotices = new Map(),
   retainedRecordings = new Map();
 
-// Capture stays in memory. Native audio is sent only to K's local transcription endpoint.
+// The waveform uses this recording's in-memory input levels.
 function paintWaveform(canvas, levels) {
   if (!canvas) return;
   const width = canvas.clientWidth,
@@ -54,9 +56,10 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
   scope.current = sessionKey;
   const remote = typeof document !== 'undefined' && document.documentElement.dataset.kRemote === 'true';
   const desktop = typeof window !== 'undefined' && typeof window.kBrowser?.onWindowHidden === 'function';
-  const native = desktop || remote; // Both capture this device and use the computer's local recognizer, never Web Speech.
   const app = React.useContext(AppContext);
-  const needsSetup = native && app?.state?.dictationConfigured !== true;
+  const gpt = app?.state?.gptDictation === true;
+  const native = desktop || remote || gpt;
+  const needsSetup = native && (gpt ? app?.state?.gptVoiceAvailable !== true : app?.state?.dictationConfigured !== true);
   const consentKey = 'k-browser-dictation-consent';
   const setPhase = next => {
     setPhaseState(next);
@@ -117,7 +120,7 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
     release(entry);
     // Only the main composer keeps a failed recording; a quote annotation shares the room key.
     if (error && failed?.audioBase64 && entry.backgroundResult) {
-      retainedRecordings.set(entry.scope, {audioBase64: failed.audioBase64, send: failed.send});
+      retainedRecordings.set(entry.scope, {audioBase64: failed.audioBase64, send: failed.send, gpt: entry.gpt});
       view?.retained();
     }
     if (view?.finish(result, error)) return;
@@ -199,8 +202,8 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
       body: JSON.stringify(body),
       signal
     });
-  const beginNative = phase => {
-    const entry = {scope: scope.current, levels: Array(70).fill(0), backgroundResult: onBackgroundResult};
+  const beginNative = (phase, useGpt = gpt) => {
+    const entry = {scope: scope.current, gpt: useGpt, levels: Array(70).fill(0), backgroundResult: onBackgroundResult};
     job.current = entry;
     attach(entry);
     setPhase(phase);
@@ -208,13 +211,16 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
     const current = () => job.current === entry && entry.scope === scope.current;
     entry.session = createNativeDictationSession({
       ...(remote ? {createAudioContext: () => new AudioContext()} : {}),
-      prepareTranscription: (signal, id) => post('/api/dictation/prepare', {id}, signal),
+      ...(useGpt ? createGptDictation({normalize: async (text, signal) => {
+        signal.throwIfAborted();
+        return {ok: true, text: normalizeDictationText(text)};
+      }}) : {prepareTranscription: (signal, id) => post('/api/dictation/prepare', {id}, signal),
       requestTranscription: async (audioBase64, signal, id) => {
         const response = await post('/api/dictation/transcribe', {id, audioBase64}, signal);
         const payload = await response.json();
         if (!response.ok) throw new Error(payload?.error || '本機語音辨識失敗。');
         return payload;
-      },
+      }}),
       onState: state => entry.view?.state(state),
       onLevel: level => {
         if (current()) {
@@ -234,7 +240,9 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
   const start = async () => {
     if (disabled || job.current) return;
     if (needsSetup) {
-      setNotice('本機聽寫尚未設定。可選 Windows 語音辨識或離線 Whisper。請查看 README 的「本機聽寫」，也可以請你的 AI 協助設定。');
+      setNotice(gpt
+        ? 'GPT 聽寫尚未接通。請選取 Codex 與聽寫元件，從正式 K 開啟並使用自己的訂閱登入。'
+        : '本機聽寫尚未設定。可選 Windows 語音辨識或離線 Whisper，也可在設定改選 GPT 辨識。請查看 README 的「本機聽寫」，也可以請你的 AI 協助設定。');
       activity.current?.(false);
       return;
     }
@@ -351,7 +359,7 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
     if (disabled || !retained || job.current) return;
     retainedRecordings.delete(scope.current);
     setHasRetained(false);
-    const entry = beginNative('transcribing');
+    const entry = beginNative('transcribing', retained.gpt === true);
     entry.send = retained.send;
     void entry.session.retry(retained.audioBase64, retained.send);
   };

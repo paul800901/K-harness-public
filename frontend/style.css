@@ -139,3 +139,7 @@ main>header{height:auto;min-height:52px;padding-block:12px;flex-wrap:wrap}.heade
 .feature-reference table {width:100%;border-collapse:collapse}
 .feature-reference th,.feature-reference td {text-align:left;vertical-align:top;border-bottom:1px solid var(--k-line);padding:6px}
 .feature-reference th:nth-child(2),.feature-reference td:nth-child(2) {white-space:nowrap}
+dialog .dictation-provider-options .setting-row{flex-wrap:nowrap;justify-content:flex-start;align-items:flex-start;gap:10px}
+dialog .dictation-provider-options .setting-row>span{min-width:0;flex:1}
+dialog .dictation-provider-options input{flex:0 0 auto;margin-top:4px}
+.dictation-provider-options small{display:block;margin-top:4px;line-height:1.5;color:var(--k-ink-3)}
