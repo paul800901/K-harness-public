@@ -231,17 +231,21 @@ export function Usage({state, online, onDetails}) {
             </span>
           </span>
         </span>)}
-        {enabled('emma') && state.usage?.emma && (
+        {((enabled('emma') && state.usage?.emma) || enabled('gptSecretary')) && (
           <span className="usage-row">
-            <span className="usage-provider">{SECRETARY_NAME}</span>
+            <span className="usage-provider">秘書室</span>
             <span className="usage-values">
-              {emmaMonthParts(state.usage.emma).map((part, i) => (
+              下一通：{nextSecretary(state, enabled)}
+            </span>
+            {enabled('gptSecretary') && <span className="usage-sub">GPT 秘書：使用 Codex 訂閱</span>}
+            {enabled('emma') && state.usage?.emma && <span className="usage-sub">
+              Gemini {SECRETARY_NAME}：{emmaMonthParts(state.usage.emma).map((part, i) => (
                 <React.Fragment key={i}>
                   {i > 0 ? ' · ' : ''}
                   <span className="usage-nowrap">{part}</span>
                 </React.Fragment>
               ))}
-            </span>
+            </span>}
           </span>
         )}
       </button>
@@ -365,7 +369,9 @@ export function UsageDetails({state, online}) {
           {notice}
         </p>
       )}
-      {enabled('emma') && usage?.emma && <EmmaMonth emma={usage.emma} />}
+      {((enabled('emma') && usage?.emma) || enabled('gptSecretary')) && (
+        <SecretaryUsage emma={enabled('emma') && usage?.emma} provider={nextSecretary(state, enabled)} gptAvailable={enabled('gptSecretary')} />
+      )}
       {enabled('claude') && (<section className="usage-provider-section" aria-label="Claude 訂閱剩餘額度">
         <div className="usage-heading">
           <strong>Claude 訂閱剩餘額度</strong>
@@ -647,19 +653,31 @@ export function UsageDetails({state, online}) {
   );
 }
 
-// Emma (the voice secretary) this month: K's own estimate from Gemini's reported usage at the official prices.
-function EmmaMonth({emma}) {
+// The secretary room has two providers; only Gemini contributes to the monthly API estimate.
+function nextSecretary(state, enabled) {
+  if (state.voiceProvider === null) return '請選擇';
+  return state.voiceProvider === 'gpt'
+    ? enabled('gptSecretary') ? 'GPT 秘書' : '請選擇'
+    : enabled('emma') ? SECRETARY_NAME : '請選擇';
+}
+function SecretaryUsage({emma, provider, gptAvailable}) {
   return (
-    <section className="usage-provider-section" aria-label={`${SECRETARY_NAME}本月費用估算`}>
+    <section className="usage-provider-section" aria-label="秘書室用量">
       <div className="usage-heading">
-        <strong>{SECRETARY_NAME}（K 語音秘書）本月費用估算</strong>
+        <strong>秘書室</strong>
+        <span>下一通：{provider}</span>
+      </div>
+      {gptAvailable && <p className="usage-note">GPT 秘書：使用 Codex 訂閱，不計入 Gemini 費用。</p>}
+      {emma && <>
+      <div className="usage-heading">
+        <strong>Gemini {SECRETARY_NAME} · 本月費用估算</strong>
       </div>
       <div className="quota-line">
         <span>
           <b>{emmaMonthText(emma)}</b>
         </span>
         <span>
-          通話 <b>{emma.calls ?? 0}</b> 通
+          Gemini 通話 <b>{emma.calls ?? 0}</b> 通
         </span>
       </div>
       <details className="usage-more">
@@ -673,6 +691,7 @@ function EmmaMonth({emma}) {
         </div>
         <p className="usage-note">依 Gemini 每輪回報的用量與官方單價估算，實際金額以 AI Studio 為準。</p>
       </details>
+      </>}
     </section>
   );
 }

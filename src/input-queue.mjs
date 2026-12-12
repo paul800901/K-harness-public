@@ -54,6 +54,7 @@ export function createInputQueue({
   const readyState = (s, id) =>
     s.threadId === id &&
     !s.busy &&
+    !(s.status === 'completed' && s.completionPending) &&
     !s.goalPending &&
     !(s.capabilities?.goalContinuesWhileIdle && s.goal?.status === 'active') &&
     !(s.questions ?? []).length &&

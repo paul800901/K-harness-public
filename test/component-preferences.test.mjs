@@ -6,7 +6,7 @@ import {scratchBase} from './scratch.mjs';
 import {createComponentPreferences} from '../src/component-preferences.mjs';
 import {createUnifiedController} from '../src/unified-controller.mjs';
 import {workerPolicyConfig} from '../src/worker-policy.mjs';
-import {componentIds} from '../shared/components.mjs';
+import {legacyComponents} from '../shared/components.mjs';
 
 const fresh = () => mkdtemp(path.join(scratchBase, 'selection-'));
 test('first opening remains pending across restarts and later sidebar initialization', async () => {
@@ -25,10 +25,12 @@ test('installation with existing rooms keeps its components and invalid selectio
   await mkdir(path.join(root, '.runtime/main-sessions'), {recursive: true});
   await writeFile(path.join(root, '.runtime/main-sessions/example.json'), '{}');
   const choices = await createComponentPreferences(root);
-  assert.deepEqual(choices.value, componentIds);
+  assert.deepEqual(choices.value, legacyComponents);
+  assert.ok(!choices.value.includes('external') && !choices.value.includes('gptSecretary'));
+  assert.throws(() => choices.set(['gptSecretary']));
   assert.throws(() => choices.set(['android']));
   assert.throws(() => choices.set(['made-up']));
-  assert.deepEqual((await createComponentPreferences(root)).value, componentIds);
+  assert.deepEqual((await createComponentPreferences(root)).value, legacyComponents);
 });
 test('malformed component preference stays intact and reports an actionable error', async () => {
   const root = await fresh();

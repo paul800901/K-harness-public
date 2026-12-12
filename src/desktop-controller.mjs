@@ -4197,18 +4197,32 @@ export function createDesktopController({
             throw new Error('子代理尚未確認停止，後端保持開啟，請先查詢原工作。');
           await closeFlashGateway();
           const previous = host;
-          host = null;
-          hostEpoch++;
           await previous.close();
+          if (host === previous) {
+            host = null;
+            hostEpoch++;
+          }
         } else await closeFlashGateway();
         await closeBrowser();
         await uiTimingWrite;
         state.status = 'offline';
         state.backgroundWork = null;
         state.busy = false;
-        changed();
+      } catch (error) {
+        if (host) {
+          state.status = 'uncertain';
+          state.error = '主控關閉未確認；請先查明原對話，不要重送訊息。';
+        }
+        throw error;
       } finally {
+        // Host exit can succeed before its close() reports a drain/cleanup error.
+        // Retain an unconfirmed host for cleanup; an exited one must be reconnectable.
+        if (!host) {
+          state.status = 'offline';
+          state.busy = false;
+        }
         closing = false;
+        changed();
       }
     }
   };

@@ -282,6 +282,41 @@ test('running work refuses the update with one short line and never asks the lau
   }
 });
 
+test('the update notice follows room and write activity without starting or reserving an update', async () => {
+  const room = {title: '社群排程', provider: 'claude', busy: true, pendingWorkers: 0};
+  let checks = 0, requests = 0;
+  const sending = Promise.withResolvers(), finishSend = Promise.withResolvers();
+  const {app, call} = await desktop({
+    root: await repo({ready: READY}),
+    controller: {
+      state: {conversationActivity: [room], usage: {claude: {rateLimitStatus: 'rejected'}}},
+      async send() { sending.resolve(); await finishSend.promise; return {}; },
+      async backgroundCommands() { checks++; return 0; }
+    },
+    request: async () => { requests++; }
+  });
+  const send = call('POST', '/api/send', JSON.stringify({text: '測試寫入'}));
+  try {
+    await sending.promise;
+    const refusal = await call('POST');
+    assert.equal(refusal.status, 409);
+    assert.equal(refusal.body.liveBusy, true);
+    assert.deepEqual(refusal.body.busy, ['聊天室：社群排程 工作中', '有操作正在處理']);
+    room.busy = false;
+    assert.deepEqual((await call('GET', '/api/self-update?busy=1')).body.busy, ['有操作正在處理']);
+    finishSend.resolve();
+    await send;
+    assert.deepEqual((await call('GET', '/api/self-update?busy=1')).body.busy, []);
+    assert.deepEqual([checks, requests], [0, 0]);
+    assert.equal((await call('POST')).status, 200);
+    assert.deepEqual([checks, requests], [1, 1]);
+  } finally {
+    finishSend.resolve();
+    await send;
+    await app.close();
+  }
+});
+
 test('no offered version, or a launcher that cannot be asked, leaves K running and the button usable', async () => {
   const none = await desktop({root: await repo({ready: RUNNING})});
   try {

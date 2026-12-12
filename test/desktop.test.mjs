@@ -150,6 +150,29 @@ async function fixture({catalog, modelPages, browser = false, browserState, self
   };
 }
 
+test('failed Codex host termination retains the host for cleanup and refuses new sends', async () => {
+  const f = await fixture();
+  let attempts = 0;
+  try {
+    await f.c.open({model: 'gpt-6-astra'});
+    const close = f.host.close;
+    f.host.close = async () => {
+      attempts++;
+      if (attempts === 1) throw Error('termination not confirmed');
+      await close();
+    };
+    await assert.rejects(f.c.close(), /termination not confirmed/);
+    assert.equal(f.c.state.status, 'uncertain');
+    await assert.rejects(f.c.send({text: 'must not dispatch'}), /請先開啟/);
+    assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 0);
+    await f.c.close();
+    assert.equal(attempts, 2, 'the unconfirmed host remains owned for the next cleanup');
+    assert.equal(f.c.state.status, 'offline');
+  } finally {
+    await f.c.close();
+  }
+});
+
 test('self-hosted Gemma retains native permissions, persisted model identity and normal turn lifecycle without ChatGPT auth', async () => {
   const model = 'gemma-local/gemma-4-12b-it-qat';
   let prepared = 0;

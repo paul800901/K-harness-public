@@ -18,7 +18,7 @@ export function createGptDictation({connect = connectGptVoice, createContext = (
       next: 0,
       peer: null,
       hasSignal: false,
-      pendingUser: false,
+      pendingUsers: new Set(),
       closing: false,
       closed: false,
       error: null,
@@ -40,10 +40,11 @@ export function createGptDictation({connect = connectGptVoice, createContext = (
       return run;
     }
     const fail = error => {
+      if (abort.signal.aborted || (run.closed && !run.pendingUsers.size)) return; // Normal peer teardown after final delivery.
       run.error = error;
       close();
     };
-    run.resuming = Promise.resolve(context.resume()).catch(fail);
+    void context.resume().catch(fail);
     void connect({
       stream: dest.stream,
       signal: abort.signal,
@@ -68,13 +69,21 @@ export function createGptDictation({connect = connectGptVoice, createContext = (
           if (!run.closing) return fail(Error('GPT 聽寫連線提早結束。'));
           run.closed = true;
         }
-        if (event.type === 'input_transcript.added' || (event.type === 'turn.created' && event.turn?.role === 'user'))
-          run.pendingUser = true;
+        if (event.type === 'input_transcript.added') run.pendingUsers.add(null);
+        if (event.type === 'turn.created' && event.turn?.role === 'user') {
+          const id = event.turn.id;
+          if (typeof id !== 'string') run.pendingUsers.add(null);
+          else if (!run.turns.has(id)) {
+            run.pendingUsers.add(id);
+            run.turns.set(id, ''); // Preserve speaking order even if two turns finish out of order.
+          }
+        }
         if (event.type === 'turn.done' && event.turn?.role === 'user') {
           if (typeof event.turn.id !== 'string' || typeof event.turn.transcript !== 'string')
             return fail(Error('GPT 無法確認聽寫段落已完整結束。'));
           run.turns.set(event.turn.id, event.turn.transcript);
-          run.pendingUser = false;
+          run.pendingUsers.delete(event.turn.id);
+          run.pendingUsers.delete(null);
         }
         run.changed?.();
       }
@@ -109,8 +118,6 @@ export function createGptDictation({connect = connectGptVoice, createContext = (
     signal.addEventListener('abort', close, {once: true});
     try {
       signal.throwIfAborted();
-      await run.resuming;
-      signal.throwIfAborted();
       if (retry) {
         const bytes = Uint8Array.from(atob(audioBase64), c => c.charCodeAt(0));
         const clip = await run.context.decodeAudioData(bytes.buffer);
@@ -130,8 +137,23 @@ export function createGptDictation({connect = connectGptVoice, createContext = (
         signal.throwIfAborted();
         if (run.error) throw run.error;
         if (run.abort.signal.aborted) throw Error('已取消 GPT 聽寫。');
-        if (run.closed && !run.pendingUser) break;
-        if (run.context.state !== 'running') throw Error('GPT 聽寫的音訊已暫停，錄音已保留。');
+        if (run.closed && !run.pendingUsers.size) break;
+        if (run.peer && !run.closing && run.context.state !== 'running') {
+          // A user gesture can resume a suspended context. Some browsers leave resume() pending indefinitely.
+          let timer;
+          try {
+            await Promise.race([
+              run.context.resume().catch(() => {}),
+              new Promise(resolve => { timer = setTimeout(resolve, 1000); })
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+          signal.throwIfAborted();
+          if (run.error) throw run.error;
+          if (run.abort.signal.aborted) throw Error('已取消 GPT 聽寫。');
+          if (run.context.state !== 'running') throw Error('GPT 聽寫的音訊已暫停，錄音已保留。');
+        }
         if (run.peer && run.context.currentTime >= run.next) {
           drainStart ??= performance.now();
           const elapsed = performance.now() - drainStart;
@@ -141,7 +163,7 @@ export function createGptDictation({connect = connectGptVoice, createContext = (
               if (priorReport !== undefined && stamp > priorReport) reportChanges++;
               priorReport = stamp;
             }
-            if (reportChanges >= 2 && elapsed >= 2200 && !run.pendingUser) {
+            if (reportChanges >= 2 && elapsed >= 2200 && !run.pendingUsers.size) {
               run.closing = true;
               run.peer.finishInput();
             }

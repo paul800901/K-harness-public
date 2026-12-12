@@ -63,10 +63,48 @@
    actions wrap to their own line instead of squeezing the title to nothing. */
 @media(min-width:701px){main>header .header-title{min-width:min(200px,100%)}}
 /* Emma's notes: a header button beside the call button, and a dialog listing the notes with edit and delete. */
-.secretary-page .schedule-page-header .secretary-notes-button{margin-left:auto}
+.secretary-page .schedule-page-header .secretary-settings-button{margin-left:auto}
 .secretary-page .schedule-page-header .secretary-notes-button+.voice-call-button{margin-left:0}
 .secretary-notes-button{flex:none;min-height:34px;padding:6px 12px;border:1px solid var(--k-line-strong);background:var(--k-raised);color:var(--k-ink);font-size:var(--k-text-sm);font-weight:700;border-radius:999px;white-space:nowrap}
 .secretary-notes-button:disabled{opacity:.55}
+.secretary-settings-button{flex:none;min-height:34px;padding:6px 12px;border:1px solid var(--k-line-strong);background:var(--k-raised);color:var(--k-ink);font:inherit;font-size:var(--k-text-sm);font-weight:700;border-radius:999px;white-space:nowrap}
+.secretary-settings-button:disabled{opacity:.55}
+.secretary-page .schedule-page-header{flex-wrap:wrap}
+.secretary-page .schedule-page-header .voice-call-button{margin-left:0}
+.secretary-voice-dialog{width:min(560px,calc(100vw - 32px))}
+.secretary-voice-dialog select{width:100%;min-width:0;min-height:44px;padding:8px;border:1px solid var(--k-line-strong);border-radius:var(--k-radius-sm);background:var(--k-raised);color:var(--k-ink);font:inherit}
+.voice-provider-list{display:flex;flex-direction:column;gap:16px}
+.voice-provider-card{min-width:0;padding:16px;border:1px solid var(--k-line);border-radius:var(--k-radius-md);background:var(--k-raised)}
+.voice-provider-card.selected{border-color:var(--k-brass-line)}
+.voice-provider-card label{display:flex;flex-direction:column;gap:8px;margin-bottom:12px;min-width:0}
+.voice-provider-card .voice-provider-heading{flex-direction:row;align-items:center;gap:10px;min-height:44px;margin:-8px -8px 4px;padding:8px;border-radius:var(--k-radius-sm);cursor:pointer}
+.voice-provider-card.selected .voice-provider-heading{background:var(--k-selected)}
+.voice-provider-heading input{flex:none;width:18px;height:18px;accent-color:var(--k-brass)}
+.voice-provider-heading strong{font-size:var(--k-text-md)}
+.voice-provider-heading small{margin-left:auto;color:var(--k-ink-3);font-size:var(--k-text-xs);white-space:nowrap}
+.voice-provider-billing,.voice-setting-volume small{color:var(--k-ink-3);font-size:var(--k-text-xs);line-height:1.6}
+.voice-provider-billing{margin:0 0 16px}
+.voice-setting-volume{display:flex;flex-direction:column;align-items:stretch;gap:8px;margin:16px 0}
+.voice-setting-volume .voice-call-volume{margin:0;justify-content:space-between;max-width:240px}
+.voice-advanced{border-top:1px solid var(--k-line);margin-top:12px}
+.voice-advanced summary{min-height:44px;padding:12px 0;cursor:pointer;color:var(--k-ink-2);font-size:var(--k-text-sm)}
+.voice-advanced h3{margin:12px 0 8px;font-size:var(--k-text-sm)}
+.voice-provider-card .voice-setting-switch{flex-direction:row;align-items:center;justify-content:space-between;gap:16px;min-height:44px}
+.voice-setting-switch small{display:block;margin-top:4px;color:var(--k-ink-3);font-size:var(--k-text-xs);line-height:1.6}
+.voice-setting-switch input{flex:none;width:20px;height:20px;accent-color:var(--k-brass)}
+.voice-settings-status{min-height:22px;margin-bottom:8px;color:var(--k-ink-2);font-size:var(--k-text-xs)}
+.voice-reload{display:block;margin-top:8px;padding:6px 12px;min-height:44px;border:1px solid var(--k-line-strong);background:var(--k-raised);color:var(--k-ink)}
+.voice-call-settings{color:var(--k-ink-2);font-size:var(--k-text-xs);overflow-wrap:anywhere}
+@media(max-width:700px){
+ .secretary-page .schedule-page-header h1{flex:1}
+ .secretary-page .schedule-page-header .voice-call-button{order:1;min-height:44px}
+ .secretary-page .schedule-page-header::after{content:'';flex-basis:100%;order:2}
+ .secretary-page .schedule-page-header .secretary-settings-button,.secretary-page .schedule-page-header .secretary-notes-button{order:3;flex:1 1 0;margin:0;min-height:44px}
+ .secretary-voice-dialog .voice-provider-card{border:0;border-top:1px solid var(--k-line);border-radius:0;padding:12px 0}
+ .secretary-voice-dialog .voice-provider-heading{margin:0 0 4px;padding:8px 4px}
+ .voice-setting-volume .voice-call-volume{max-width:none}
+}
+.secretary-voice-description{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;color:var(--k-ink-2)}
 .secretary-notes-help{margin:0 0 12px;color:var(--k-ink-2);font-size:var(--k-text-sm);line-height:1.6}
 .secretary-notes{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
 .secretary-note{display:flex;flex-direction:column;gap:6px;padding:12px 14px;border:1px solid var(--k-line);border-radius:var(--k-radius-sm);background:var(--k-raised);min-width:0}
@@ -82,5 +120,5 @@
 .secretary-note-edit textarea{width:100%;min-width:0;box-sizing:border-box;resize:vertical;font:inherit;line-height:1.6;padding:8px 10px;border:1px solid var(--k-line-strong);border-radius:var(--k-radius-sm);background:var(--k-sheet);color:var(--k-ink)}
 .secretary-card.note{border-left-color:var(--k-ink-3)}
 .secretary-card-previous{color:var(--k-ink-3);font-size:var(--k-text-xs);white-space:pre-wrap;overflow-wrap:anywhere}
-@media(pointer:coarse){.secretary-notes-button,.secretary-note-actions>button{min-height:44px}}
+@media(pointer:coarse){.secretary-notes-button,.secretary-settings-button,.secretary-note-actions>button{min-height:44px}}
 @media(max-width:700px){.secretary-note-actions>button{flex:1 1 auto}}

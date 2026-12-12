@@ -1056,6 +1056,7 @@ function App() {
     [error, setError] = useState(''),
     [selfUpdate, setSelfUpdate] = useState({available: false, updating: false, failed: null}),
     [selfUpdateNotice, setSelfUpdateNotice] = useState(''),
+    [updateBusy, setUpdateBusy] = useState(null),
     [notice, setNotice] = useState(''),
     [archiveMessage, setArchiveMessage] = useState(''),
     [busy, setBusy] = useState(false),
@@ -1071,7 +1072,10 @@ function App() {
     [page, setPage] = useState('chat'),
     // Every reconnect snapshot carries a new but usually equal array.
     enabled = useMemo(() => selectionAllows(receivedState.components), [JSON.stringify(receivedState.components)]),
-    voiceCall = useVoiceCall(online && enabled('emma')),
+    savedVoice = receivedState.voiceProvider === undefined ? 'gemini' : receivedState.voiceProvider,
+    providerForCall = enabled(savedVoice === 'gpt' ? 'gptSecretary' : 'emma') ? savedVoice : null,
+    voiceCall = useVoiceCall(providerForCall, enabled('gptSecretary') && !!receivedState.gptVoiceAvailable,
+      enabled('emma'), enabled('gptSecretary'), online, modal?.type === 'settings'),
     [models, setModels] = useState([]),
     [uploadsByThread, setUploadsByThread] = useState({}),
     [effortDrafts, setEffortDrafts] = useState({}),
@@ -1087,6 +1091,12 @@ function App() {
   const call = {
     ...voiceCall,
     start() {
+      if (!voiceCall.provider) {
+        setPage('secretary');
+        setInspector(false);
+        if (mobile) setSidebar(false);
+        return;
+      }
       if (voiceCall.configured === false) {
         setModal({type: 'settings'});
         return;
@@ -1142,7 +1152,7 @@ function App() {
     setModels([]);
     if (!enabled('browser')) setPanel(p => (p.startsWith('browser:') ? 'artifacts' : p));
   }, [enabled]);
-  const emmaVisible = enabled('emma') || voiceCall.active;
+  const emmaVisible = enabled('emma') || enabled('gptSecretary') || voiceCall.active;
   useEffect(() => {
     if (!emmaVisible) setPage(p => (p === 'secretary' ? 'chat' : p));
   }, [emmaVisible]);
@@ -1385,14 +1395,19 @@ function App() {
   }, []);
   // The update button appears only when AI has marked an accepted version; checked on load, focus and each minute.
   const selfUpdateRead = useRef(0);
+  const watchingUpdateBusy = updateBusy !== null;
   useEffect(() => {
     let cancelled = false;
     const read = () => {
       const sequence = ++selfUpdateRead.current;
-      return api('self-update')
+      return api(watchingUpdateBusy ? 'self-update?busy=1' : 'self-update')
         .then(status => {
           if (cancelled || sequence !== selfUpdateRead.current) return;
           setSelfUpdate(status);
+          if (watchingUpdateBusy) {
+            if (Array.isArray(status.busy)) setUpdateBusy(status.busy.length ? status.busy : null);
+            else if (status.updating || !status.available || status.failed) setUpdateBusy(null);
+          }
           if (!status.updating && status.failed) {
             setSelfUpdateNotice(notice => notice === 'K 更新中…' ? '' : notice);
             sessionStorage.removeItem('k-self-update-at');
@@ -1401,14 +1416,14 @@ function App() {
         .catch(() => {});
     };
     read();
-    const timer = setInterval(read, selfUpdate.updating ? 5000 : 60000);
+    const timer = setInterval(read, selfUpdate.updating || watchingUpdateBusy ? 5000 : 60000);
     window.addEventListener('focus', read);
     return () => {
       cancelled = true;
       clearInterval(timer);
       window.removeEventListener('focus', read);
     };
-  }, [selfUpdate.updating]);
+  }, [selfUpdate.updating, watchingUpdateBusy]);
   const updateStartedAt = Number(sessionStorage.getItem('k-self-update-at') || 0);
   const isUpdatingDisconnect = !online && (selfUpdate.updating || Date.now() - updateStartedAt < 300000);
   // After an update disconnect, keep checking until K answers and no longer reports updating, then
@@ -1438,6 +1453,7 @@ function App() {
   }, [awaitingUpdate, online]);
   const startSelfUpdate = () => {
     ++selfUpdateRead.current;
+    setUpdateBusy(null);
     setSelfUpdateNotice('');
     api('self-update', {})
       .then(() => {
@@ -1446,7 +1462,10 @@ function App() {
         setSelfUpdate(current => ({...current, updating: true}));
         setSelfUpdateNotice('K 更新中…');
       })
-      .catch(e => setSelfUpdateNotice([e.message, ...(e.busy ?? [])].join('\n')));
+      .catch(e => {
+        if (e.liveBusy) setUpdateBusy(e.busy);
+        else setSelfUpdateNotice(e.busy?.length ? ['上次更新未開始，當時的原因如下。', ...e.busy].join('\n') : e.message);
+      });
   };
   useEffect(() => {
     if (!mobile || (!sidebar && !inspector)) return;
@@ -2025,7 +2044,7 @@ function App() {
               <button className="new-chat" onClick={() => createInProject()} disabled={disabled}>
                 <Plus size={18} /> 新對話
               </button>
-              {enabled('emma') && <button
+              {(enabled('emma') || enabled('gptSecretary')) && <button
                 className={`sidebar-secretary-button${page === 'secretary' ? ' selected' : ''}`}
                 onClick={() => {
                   setPage('secretary');
@@ -2161,8 +2180,10 @@ function App() {
                   </button>
                 )}
               </div>
-              {selfUpdate.available && selfUpdateNotice && <div className="self-update-notice">{selfUpdateNotice}</div>}
-              {selfUpdate.available && selfUpdate.failed && !selfUpdateNotice && (
+              {selfUpdate.available && (updateBusy || selfUpdateNotice) && (
+                <div className="self-update-notice">{updateBusy ? ['還有工作在跑，等結束再按。', ...updateBusy].join('\n') : selfUpdateNotice}</div>
+              )}
+              {selfUpdate.available && selfUpdate.failed && !updateBusy && !selfUpdateNotice && (
                 <div className="self-update-failed">上次更新沒成功：{selfUpdate.failed.reason}</div>
               )}
             </div>

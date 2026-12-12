@@ -1,3 +1,4 @@
+import {ExternalAssistants} from './external-assistants.jsx';
 import {componentIds, nativeCores, visibleProviders} from '../shared/components.mjs';
 import {useComponentEnabled} from './component-context.jsx';
 import React, {useState} from 'react';
@@ -159,6 +160,10 @@ export function SettingsDialog({
       {(enabled('api') || enabled('deepseek') || enabled('emma')) && <section className="settings-section">
         <h3 className="settings-section-label">API 連線</h3>
         <DiscussionApiSettings request={api} disabled={remoteClient} />
+      </section>}
+      {enabled('external') && <section className="settings-section">
+        <h3 className="settings-section-label">已連結的外接助理</h3>
+        <ExternalAssistants />
       </section>}
       <section className="settings-section">
         <h3 className="settings-section-label">資料</h3>

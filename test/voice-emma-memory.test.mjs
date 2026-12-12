@@ -7,7 +7,7 @@ import {mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {createVoiceSecretary, MAX_NOTES, MAX_NOTE_LENGTH} from '../src/voice-secretary.mjs';
 import {commonMemoryPath, globalRulesPath} from '../src/common-memory.mjs';
-import {startDesktop} from '../src/desktop-server.mjs';
+import {startConfiguredDesktop} from './configured-desktop.mjs';
 import {remoteRouteAllowed} from '../src/remote-access.mjs';
 import {SECRETARY_NAME} from '../shared/voice-secretary-name.mjs';
 import {scratchBase} from './scratch.mjs';
@@ -264,8 +264,8 @@ test('the instruction lists the notes as dated data and keeps the only-when-aske
   const byName = Object.fromEntries(declarations.map(d => [d.name, d]));
   assert.deepEqual(Object.keys(byName.note_add.parameters.properties), ['text']);
   assert.deepEqual(Object.keys(byName.note_remove.parameters.properties), ['id']);
-  assert.equal(byName.note_add.behavior, undefined);
-  assert.equal(byName.note_remove.behavior, undefined);
+  assert.equal(byName.note_add.behavior, 'BLOCKING');
+  assert.equal(byName.note_remove.behavior, 'BLOCKING');
   assert.match(byName.note_add.description, /不可自己從對話挑內容記，不可記推論/u);
   assert(!declarations.some(d => /memory|common/iu.test(d.name)), 'no tool writes the common memory');
   await voice.close();
@@ -291,7 +291,7 @@ test('note routes are exact on the phone and go only to the edit and delete meth
       entries: async () => ({entries: [], truncated: false, notes: []})
     }
   };
-  const app = await startDesktop({root, executable: 'test', port: 0, controllerFactory: () => controller});
+  const app = await startConfiguredDesktop({root, executable: 'test', port: 0, controllerFactory: () => controller}, ['emma']);
   try {
     const page = await fetch(app.createLaunchUrl(), {redirect: 'manual'});
     const cookie = page.headers.get('set-cookie').split(';')[0];

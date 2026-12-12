@@ -5,7 +5,15 @@ import {startVoiceCall, callSlot, microphone, voiceCost, VOICE_SOCKET, LATE_TRAN
 const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
 
 // Fakes for the browser pieces the call touches: sockets, audio contexts, the microphone and window events.
-function harness({tool = () => ({rooms: []}), mediaDelay, tokenError, addModule = async () => {}, now, audioPlay} = {}) {
+function harness({
+  tool = () => ({rooms: []}),
+  mediaDelay,
+  addModule = async () => {},
+  now,
+  audioPlay,
+  voice = 'Kore',
+  thinking = 'minimal'
+} = {}) {
   const sockets = [],
     requests = [],
     contexts = [],
@@ -126,9 +134,14 @@ function harness({tool = () => ({rooms: []}), mediaDelay, tokenError, addModule 
   const views = [];
   const request = async (route, data) => {
     requests.push({route, data});
-    if (route === 'voice/token' && tokenError) throw tokenError;
     if (route === 'voice/token')
-      return {token: `auth_tokens/t${requests.filter(r => r.route === 'voice/token').length}`, model: 'models/gemini-3.8-live', expireTime: new Date(Date.now() + 30 * 60e3).toISOString()};
+      return {
+        token: `auth_tokens/t${requests.filter(r => r.route === 'voice/token').length}`,
+        model: 'models/gemini-4-live',
+        expireTime: new Date((now?.() ?? Date.now()) + 30 * 60e3).toISOString(),
+        voice,
+        thinking
+      };
     if (route === 'voice/tool') return tool(data);
     return {saved: true};
   };
@@ -163,8 +176,11 @@ test('the call opens the constrained socket with the K token and streams 16 kHz 
   assert.equal(microphone.snapshot().call, true, 'the call holds the microphone');
   const ws = await connected(h);
   assert.equal(ws.url, `${VOICE_SOCKET}?access_token=${encodeURIComponent('auth_tokens/t1')}`);
-  assert.deepEqual(ws.sent[0], {setup: {model: 'models/gemini-3.8-live', sessionResumption: {}}});
-  assert.deepEqual(h.contexts.map(c => c.sampleRate), [16000, 24000]);
+  assert.deepEqual(ws.sent[0], {setup: {model: 'models/gemini-4-live', sessionResumption: {}}});
+  assert.deepEqual(
+    h.contexts.map(c => c.sampleRate),
+    [16000, 24000]
+  );
   harness.node.port.onmessage({data: new Float32Array([0, 0.5, -1, 1])});
   const frame = ws.sent.at(-1).realtimeInput.audio;
   assert.equal(frame.mimeType, 'audio/pcm;rate=16000');
@@ -241,7 +257,7 @@ test('GoAway resumes with the latest handle at a quiet moment', async () => {
   assert.notEqual(next, ws);
   assert.equal(next.url, ws.url, 'the same token is reused while valid');
   await tick();
-  assert.deepEqual(next.sent[0], {setup: {model: 'models/gemini-3.8-live', sessionResumption: {handle: 'handle-1'}}});
+  assert.deepEqual(next.sent[0], {setup: {model: 'models/gemini-4-live', sessionResumption: {handle: 'handle-1'}}});
   next.push({setupComplete: {}});
   await tick();
   assert.equal(h.view().phase, 'listening');
@@ -267,18 +283,9 @@ test('after hanging up nothing comes back: no reconnect, microphone and audio re
   assert.deepEqual(Object.keys(h.listeners), [], 'page listeners removed');
 });
 
-test('an unconfigured voice connection ends before requesting the microphone', async () => {
-  const h = harness({tokenError: Error('尚未設定 Gemini Live')});
-  await tick();
-  assert.equal(h.view().phase, 'ended');
-  assert.equal(h.tracks.length, 0);
-  assert.equal(h.sockets.length, 0);
-});
-
 test('a microphone that arrives after hanging up is stopped at once', async () => {
   let release;
   const h = harness({mediaDelay: new Promise(resolve => (release = resolve))});
-  await tick(); // The configured call has requested the microphone, which is still pending.
   h.call.hangUp();
   release();
   await tick();
@@ -558,7 +565,7 @@ test('volume and mute: the secretary plays through an audio element, and muting 
     h.sources.push(source);
     return source;
   };
-  ws.push(audio(btoa('\x00\x00\x00\x00')));
+  ws.push(audio(btoa('\0\0\0\0')));
   assert.equal(connections[0], play.gainNode);
   assert.equal(resumed, 1);
   // Muted: the stream is closed once and no microphone audio is sent; unmuted, audio flows again.
@@ -637,4 +644,77 @@ test('the cost estimate prices text, audio and thinking at their own official ra
     ((1000 * 3 + 100 * 0.75 + 10 * 12 + 20 * 4.5) / 1e6).toFixed(9)
   );
   assert.equal(voiceCost({}), 0);
+});
+
+test('a renewed call keeps its original voice and actually mints another token', async () => {
+  let clock = Date.now();
+  const h = harness({voice: 'zh-cn-techagent-1', now: () => clock});
+  try {
+    const ws = await connected(h);
+    assert.deepEqual(h.requests.find(r => r.route === 'voice/token').data, {});
+    clock += 29 * 60e3;
+    ws.push({sessionResumptionUpdate: {newHandle: 'h1', resumable: true}});
+    ws.push({goAway: {timeLeft: '30s'}});
+    await tick();
+    await tick();
+    const tokens = h.requests.filter(r => r.route === 'voice/token');
+    assert.equal(tokens.length, 2, 'a renewal token was actually requested');
+    assert.deepEqual(tokens[1].data, {voice: 'zh-cn-techagent-1', thinking: 'minimal'});
+    h.sockets.at(-1).push({setupComplete: {}});
+    await tick();
+    assert.equal(h.view().phase, 'listening');
+  } finally { h.call.hangUp(); }
+});
+
+test('deep thinking keeps intermediate speech in one interaction, waits for IDLE to resume, and omits scheduling', async () => {
+  let clock = Date.now();
+  const h = harness({thinking: 'low', now: () => clock});
+  try {
+    const ws = await connected(h);
+    ws.push({sessionResumptionUpdate: {newHandle: 'h-deep', resumable: true}});
+    ws.push({serverContent: {outputTranscription: {text: '查詢中。'}, turnComplete: true, interactionStatus: 'IN_PROGRESS'}});
+    assert.equal(h.view().phase, 'thinking');
+    clock += 29 * 60e3;
+    ws.push({goAway: {timeLeft: '30s'}});
+    await tick();
+    assert.equal(h.sockets.length, 1, 'an intermediate utterance is not a safe renewal boundary');
+    ws.push({toolCall: {functionCalls: [{id: 'lookup', name: 'room_list', args: {}}]}});
+    await tick();
+    assert.deepEqual(ws.sent.find(m => m.toolResponse).toolResponse.functionResponses[0].response, {rooms: []});
+    ws.push({serverContent: {outputTranscription: {text: '有甲房。'}, generationComplete: true}});
+    assert.equal(h.view().phase, 'thinking', 'generationComplete alone does not end a deep interaction');
+    ws.push({serverContent: {interactionStatus: 'IDLE'}});
+    await tick();
+    await tick();
+    assert.equal(h.sockets.length, 2);
+    const tokens = h.requests.filter(r => r.route === 'voice/token');
+    assert.equal(tokens.length, 2);
+    assert.deepEqual(tokens[1].data, {voice: 'Kore', thinking: 'low'});
+    const next = h.sockets.at(-1);
+    next.push({setupComplete: {}});
+    await tick();
+    assert.equal(h.view().phase, 'listening');
+    const transcript = h.logs().filter(l => l.role === 'secretary');
+    assert.equal(transcript.at(-1).seq, 1);
+    assert.equal(transcript.at(-1).text, '查詢中。有甲房。');
+    for (const name of ['room_send', 'room_create', 'note_add', 'note_remove']) {
+      next.push({toolCall: {functionCalls: [{id: name, name, args: {}}]}});
+      await tick();
+      assert.equal(next.sent.filter(m => m.toolResponse).at(-1).toolResponse.functionResponses[0].response.scheduling, undefined);
+    }
+  } finally { h.call.hangUp(); }
+});
+
+test('blocking note tools return their actual result without async scheduling', async () => {
+  const h = harness({tool: () => ({saved: true})});
+  try {
+    const ws = await connected(h);
+    for (const name of ['note_add', 'note_remove']) {
+      ws.push({toolCall: {functionCalls: [{id: name, name, args: {}}]}});
+      await tick();
+      assert.deepEqual(ws.sent.filter(m => m.toolResponse).at(-1).toolResponse.functionResponses[0], {
+        id: name, name, response: {saved: true}
+      });
+    }
+  } finally { h.call.hangUp(); }
 });

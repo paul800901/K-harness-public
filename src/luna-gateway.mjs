@@ -627,9 +627,14 @@ export async function createLunaGateway({
     closePromise = (async () => {
       try {
         await bridge.close?.();
-        closed = true;
-        await new Promise(resolve => http.close(() => resolve()));
+        // The native client can keep a cancelled MCP request open until its host is closed.
+        // The host waits for this gateway, so release its connections once the bridge has settled.
+        await new Promise(resolve => {
+          http.close(resolve);
+          http.closeAllConnections();
+        });
         await transport.close().catch(() => {});
+        closed = true;
       } finally {
         closing = false;
         if (!closed) closePromise = null;

@@ -25,7 +25,8 @@ import {createStateStream} from '../shared/state-stream.mjs';
 import {remoteStateEvent} from '../shared/remote-state.mjs';
 import {attentionSummary} from './attention-summary.mjs';
 import {createLocalDictation, LocalDictationError, MAX_JSON_BYTES} from './local-dictation.mjs';
-import {runCodexDictation} from './codex-dictation.mjs';
+import {listCodexVoices, runCodexVoice} from './codex-dictation.mjs';
+import {defaultGptVoiceSettings, validateGptVoiceSettings} from '../shared/gpt-voice-settings.mjs';
 import {atomicWrite} from './atomic-write.mjs';
 import {
   readRemoteConfig,
@@ -36,6 +37,7 @@ import {
   remoteLoginJs,
   remoteLoginCss
 } from './remote-access.mjs';
+import {startExternalAssistants, listExternalAssistants, removeExternalAssistant} from './external-assistants.mjs';
 import {openInDefaultBrowser} from './open-url.mjs';
 
 export async function startDesktop({
@@ -75,10 +77,33 @@ export async function startDesktop({
         return 'local';
       })
     ).trim() === 'gpt';
+  const voiceProviderFile = path.join(root, '.runtime', 'voice-provider');
+  let voiceProvider = (await readFile(voiceProviderFile, 'utf8').catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return '';
+  })).trim();
+  if (voiceProvider && !['gemini', 'gpt'].includes(voiceProvider)) throw Error('秘書語音供應商設定無效。');
+  const gptSecretaryReady = () => componentEnabled('gptSecretary') && componentEnabled('codex') && !!openVoiceHost;
+  const nextVoice = () => {
+    const emma = componentEnabled('emma'), gpt = componentEnabled('gptSecretary');
+    // A saved choice never silently changes subscription or billing when components change.
+    if (voiceProvider) return (voiceProvider === 'gpt' ? gpt : emma) ? voiceProvider : null;
+    return emma === gpt ? null : emma ? 'gemini' : 'gpt';
+  };
   let providerWrite = Promise.resolve();
   const gptCanStart = () => Boolean(openVoiceHost) && componentEnabled('codex') && componentEnabled('dictation');
   // A call stays tracked until its run settled and, once a host was opened, that host exited.
   const gptCalls = new Map();
+  const gptSettingsFile = path.join(root, '.runtime', 'gpt-voice-settings.json');
+  async function readGptSettings() {
+    try {
+      const saved = validateGptVoiceSettings(JSON.parse(await readFile(gptSettingsFile, 'utf8')));
+      return {...defaultGptVoiceSettings, ...saved};
+    } catch (error) {
+      if (error.code === 'ENOENT') return {...defaultGptVoiceSettings};
+      throw Error('無法讀取已儲存的 GPT 秘書語音設定。');
+    }
+  }
   function trackGptWork(abort, run) {
     const call = {};
     const release = () => {
@@ -97,7 +122,23 @@ export async function startDesktop({
     });
     return call.running;
   }
+  async function gptVoiceCatalog(res) {
+    if (!gptSecretaryReady())
+      throw Error('GPT 語音元件尚未接通。');
+    if (closing || updating()) throw Error('K 正在關閉或更新，請稍後重試。');
+    const abort = new AbortController(), close = () => abort.abort();
+    res.once('close', close);
+    try {
+      if (res.destroyed) throw Error('連線已中斷。');
+      return await trackGptWork(abort, onHost => listCodexVoices({openHost: openVoiceHost, signal: abort.signal, onHost}));
+    } catch (error) {
+      throw Error(/\p{Script=Han}/u.test(error.message) ? error.message : '無法讀取 Codex 的 GPT 秘書聲音清單。');
+    } finally {
+      res.off('close', close);
+    }
+  }
   const remoteFile = path.join(root, '.local', 'remote-access.json'),
+    externalFile = path.join(root, '.local', 'external-assistants.json'),
     androidShellDir = path.join(root, '.local', 'android-shell');
   let remoteConfig = null,
     remoteError = null;
@@ -108,7 +149,7 @@ export async function startDesktop({
   }
   if (!remoteConfig) await clearRemoteSessions(remoteFile);
   const remote = remoteConfig ? createRemoteAccess(remoteFile, remoteConfig) : null;
-  let remoteServer;
+  let remoteServer, externalAssistants, externalError;
   const cookie = randomBytes(32).toString('hex'),
     clients = new Set(),
     remoteClients = new WeakSet(),
@@ -170,7 +211,7 @@ export async function startDesktop({
     if (codexLogin.progress?.().login?.status === 'running') busy.push('Codex 登入程序執行中');
     if (grokLogin.progress?.().status === 'pending') busy.push('Grok 登入程序執行中');
     if (localDictation.busy) busy.push('語音聽寫進行中');
-    if (gptCalls.size) busy.push('GPT 聽寫進行中或等待程序結束');
+    if (gptCalls.size) busy.push('GPT 聽寫或秘書通話進行中，或正在等待程序結束');
     if (gemini?.checking) busy.push('Gemini 帳號額度查詢中');
     if (gemini?.inspecting) busy.push('Gemini 原生資料查詢中');
     if (gemini?.uncertain) busy.push('Gemini 程序或帳號狀態待確認');
@@ -230,6 +271,7 @@ export async function startDesktop({
       ...controller.state,
       dictationConfigured: localDictation.configured === true,
       gptDictation,
+      voiceProvider: nextVoice(),
       gptVoiceAvailable: Boolean(openVoiceHost) && componentEnabled('codex'),
       components: components.value,
       componentsError: components.error,
@@ -309,7 +351,7 @@ export async function startDesktop({
             for (const [abort] of gptCalls) abort.abort();
             await Promise.allSettled([...gptCalls.values()].map(call => call.running));
             for (const call of gptCalls.values()) if (call.host) await call.host.close();
-            if (gptCalls.size) throw Error('GPT 聽寫程序尚未確認結束。');
+            if (gptCalls.size) throw Error('GPT 語音程序尚未確認結束。');
           }
         ],
         ['本機語音辨識', closeLocalDictation],
@@ -386,8 +428,8 @@ export async function startDesktop({
   const closeServer = () => {
     if (serverClosePromise) return serverClosePromise;
     if (!server.listening) return Promise.resolve();
-    const pending = Promise.all(
-      [server, remoteServer]
+    const pending = Promise.all([
+      ...[server, remoteServer]
         .filter(s => s?.listening)
         .map(
           s =>
@@ -395,8 +437,10 @@ export async function startDesktop({
               s.close(error => (error ? reject(error) : resolve()));
               s.closeAllConnections();
             })
-        )
-    );
+        ),
+      // Also waits for the last-used time it is still writing.
+      externalAssistants?.close()
+    ]);
     // Owned work is already settled; do not let renderer HTTP connections keep shutdown alive.
     server.closeAllConnections();
     serverClosePromise = pending.finally(() => {
@@ -626,6 +670,8 @@ export async function startDesktop({
       if (req.method === 'GET' && url.pathname === '/api/codex/auth') return json(200, await codexLogin.status());
       if (req.method === 'GET' && url.pathname === '/api/discussion/models')
         return json(200, discussionApi && componentEnabled('api') ? await discussionApi.models() : {models: []});
+      if (req.method === 'GET' && url.pathname === '/api/external-assistants')
+        return json(200, {...await listExternalAssistants(externalFile), active: !!externalAssistants && componentEnabled('external'), error: externalError});
       if (req.method === 'GET' && url.pathname === '/api/discussion/connections')
         return json(200, discussionApi ? await discussionApi.list() : {connections: []});
       if (req.method === 'GET' && url.pathname === '/api/gemini/accounts')
@@ -686,9 +732,25 @@ export async function startDesktop({
         const {schedules} = await controller.schedules.list();
         return json(200, {schedules: schedules.map(s => ({...s, upcoming: computeUpcoming(s)}))});
       }
+      if (req.method === 'GET' && url.pathname === '/api/voice/voices' && !componentEnabled('emma'))
+        throw Error('請先選取語音秘書艾瑪。');
+      if (req.method === 'GET' && url.pathname === '/api/voice/voices') {
+        if (!controller.voice) throw Error('此版本未接通語音秘書。');
+        return json(200, await controller.voice.voices());
+      }
+      if (req.method === 'GET' && url.pathname === '/api/voice/gpt/settings') {
+        const settings = await readGptSettings();
+        try {
+          const catalog = await gptVoiceCatalog(res);
+          return json(200, {settings, ...catalog, error: ''});
+        } catch (error) {
+          return json(200, {settings, voices: [], defaultVoice: null, error: error.message});
+        }
+      }
       if (req.method === 'GET' && url.pathname === '/api/voice/status')
-        return json(200, {configured: (await controller.voice?.configured?.()) === true});
+        return json(200, {configured: componentEnabled('emma') && (await controller.voice?.configured?.()) === true});
       if (req.method === 'GET' && url.pathname === '/api/voice/log') {
+        if (!componentEnabled('emma') && !componentEnabled('gptSecretary')) throw Error('請先選取語音秘書。');
         if (!controller.voice) throw Error('此版本未接通語音秘書。');
         return json(200, await controller.voice.entries());
       }
@@ -708,6 +770,9 @@ export async function startDesktop({
         return json(200, {
           available: !!info.available,
           updating: inProgress,
+          ...(url.searchParams.get('busy') === '1' && info.available && !inProgress && !closing
+            ? {busy: selfUpdateSnapshotBusy(controller.state.conversationActivity ?? [], true, geminiAccounts?.activity)}
+            : {}),
           failed: inProgress ? null : (shutdownFailure ?? info.failed)
         });
       }
@@ -829,6 +894,11 @@ export async function startDesktop({
           return json(400, {error: 'Colab 餘額查詢格式無效。'});
         return json(200, await colabBalance.refresh());
       }
+      if (url.pathname === '/api/external-assistants/remove') {
+        if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).join() !== 'name' || typeof data.name !== 'string')
+          return json(400, {error: '移除要求格式無效。'});
+        return json(200, await removeExternalAssistant(externalFile, data.name));
+      }
       if (url.pathname.startsWith('/api/discussion/connections/')) {
         if (!discussionApi) throw Error('此版本未接通 API 連線設定。');
         const operation = {
@@ -851,7 +921,11 @@ export async function startDesktop({
         const rooms = controller.state.conversationActivity ?? [];
         let busy = selfUpdateSnapshotBusy(rooms, false, geminiAccounts?.activity);
         if (busy.length)
-          return json(409, {error: '還有工作在跑，等結束再按。', busy: selfUpdateSnapshotBusy(rooms, true, geminiAccounts?.activity)});
+          return json(409, {
+            error: '還有工作在跑，等結束再按。',
+            busy: selfUpdateSnapshotBusy(rooms, true, geminiAccounts?.activity),
+            ...(!closing && {liveBusy: true})
+          });
         updateChecking = true;
         try {
           busy = await selfUpdateBusy();
@@ -885,8 +959,38 @@ export async function startDesktop({
         await write;
         return json(200, {gpt: data.gpt});
       }
-      if (url.pathname === '/api/dictation/gpt') {
-        if (!gptCanStart()) throw Error('GPT 聽寫需要先勾選 Codex 與語音聽寫元件。');
+      if (url.pathname === '/api/voice/provider') {
+        if (!data || Object.keys(data).length !== 1 || !['gemini', 'gpt'].includes(data.provider))
+          throw Error('請選擇秘書語音供應商。');
+        if (data.provider === 'gpt' ? !gptSecretaryReady() : !componentEnabled('emma'))
+          throw Error('請先選取對應的語音秘書元件並完成設定。');
+        const write = providerWrite.catch(() => {}).then(async () => {
+          await atomicWrite(voiceProviderFile, data.provider);
+          voiceProvider = data.provider;
+          publish();
+        });
+        providerWrite = write;
+        await write;
+        return json(200, {provider: data.provider});
+      }
+      if (url.pathname === '/api/voice/gpt/settings') {
+        if (!gptSecretaryReady()) throw Error('GPT 語音元件尚未接通。');
+        const patch = validateGptVoiceSettings(data);
+        const write = providerWrite.catch(() => {}).then(async () => {
+          if (typeof patch.voice === 'string' && !(await gptVoiceCatalog(res)).voices.some(entry => entry.id === patch.voice))
+            throw Error('請選擇目前 Codex 聲音清單中的 GPT 秘書聲音。');
+          const settings = {...await readGptSettings(), ...patch};
+          await atomicWrite(gptSettingsFile, JSON.stringify(settings));
+          return settings;
+        });
+        providerWrite = write;
+        return json(200, {settings: await write});
+      }
+      if (url.pathname === '/api/dictation/gpt' || url.pathname === '/api/voice/gpt') {
+        const dictating = url.pathname === '/api/dictation/gpt';
+        if (!dictating && (!gptSecretaryReady() || !controller.voice || nextVoice() !== 'gpt'))
+          throw Error('請先啟用 Codex 與 GPT 秘書，並在秘書室選取 GPT 秘書。');
+        if (dictating && !gptCanStart()) throw Error('GPT 聽寫需要先勾選 Codex 與語音聽寫元件。');
         if (
           !data ||
           Array.isArray(data) ||
@@ -894,7 +998,7 @@ export async function startDesktop({
           typeof data.sdp !== 'string' ||
           !data.sdp.startsWith('v=0')
         )
-          throw Error('無法辨識聽寫連線要求。');
+          throw Error('無法辨識語音連線要求。');
         // The connection is the lease: a closed page or dropped network ends the call, never replays it.
         const abort = new AbortController();
         const close = () => abort.abort();
@@ -910,12 +1014,15 @@ export async function startDesktop({
           if (!abort.signal.aborted) res.write(JSON.stringify(event) + '\n');
         };
         try {
-          await trackGptWork(abort, onHost =>
-            runCodexDictation({sdp: data.sdp, openHost: openVoiceHost, signal: abort.signal, emit, onHost})
+          await trackGptWork(abort, async onHost =>
+            runCodexVoice({
+              sdp: data.sdp, openHost: openVoiceHost, signal: abort.signal, emit, onHost,
+              ...(!dictating && {secretary: controller.voice, settings: await readGptSettings()})
+            })
           );
         } catch (error) {
           // app-server's protocol messages may carry provider data; only K's own Chinese messages reach the page.
-          emit({type: 'error', message: /\p{Script=Han}/u.test(error.message) ? error.message : 'Codex 聽寫連線失敗。'});
+          emit({type: 'error', message: /\p{Script=Han}/u.test(error.message) ? error.message : 'Codex 語音連線失敗。'});
         } finally {
           res.off('close', close);
           res.end();
@@ -1113,6 +1220,11 @@ export async function startDesktop({
       }
       if (url.pathname === '/api/components') {
         const selection = await components.set(data.components);
+        if (!selection.includes('external') && externalAssistants) {
+          const previous = externalAssistants;
+          externalAssistants = null;
+          await previous.close();
+        }
         publish();
         return json(200, {components: selection});
       }
@@ -1130,15 +1242,31 @@ export async function startDesktop({
       }
       if (url.pathname === '/api/schedules/remove') return json(200, await controller.schedules.remove({id: data.id}));
       // Voice secretary: a call token, the secretary's tools and transcript lines; nothing else of the controller.
+      if (['/api/voice/notes/update', '/api/voice/notes/remove'].includes(url.pathname) &&
+          !componentEnabled('emma') && !componentEnabled('gptSecretary')) throw Error('請先選取語音秘書。');
+      if (['/api/voice/token', '/api/voice/tool', '/api/voice/thinking', '/api/voice/voice', '/api/voice/log'].includes(url.pathname) &&
+          !componentEnabled('emma')) throw Error('請先選取語音秘書艾瑪。');
       if (['/api/voice/token', '/api/voice/tool', '/api/voice/log'].includes(url.pathname)) {
         if (!controller.voice) throw Error('此版本未接通語音秘書。');
         if (url.pathname === '/api/voice/token') {
-          if (Object.keys(data).length) throw Error('通話權杖要求格式無效。');
-          return json(200, await controller.voice.token());
+          if (nextVoice() !== 'gemini' && !data.voice) throw Error('請先在秘書室選取艾瑪。');
+          if (Object.keys(data).some(key => !['voice', 'thinking'].includes(key)))
+            throw Error('通話權杖要求格式無效。');
+          return json(200, await controller.voice.token(data));
         }
         return json(200, await controller.voice[url.pathname === '/api/voice/tool' ? 'tool' : 'log'](data));
       }
-      // The person's own edits to Emma's notes from the secretary room page; K records them in the room's timeline.
+      // The person's call preferences take effect on the next call.
+      if (url.pathname === '/api/voice/thinking') {
+        if (!controller.voice) throw Error('此版本未接通語音秘書。');
+        if (Object.keys(data).some(key => key !== 'level')) throw Error('思考程度設定要求格式無效。');
+        return json(200, {thinking: await controller.voice.setThinking(data.level)});
+      }
+      if (url.pathname === '/api/voice/voice') {
+        if (!controller.voice) throw Error('此版本未接通語音秘書。');
+        if (Object.keys(data).some(key => key !== 'name')) throw Error('聲音設定要求格式無效。');
+        return json(200, {voice: await controller.voice.setVoice(data.name)});
+      }
       if (url.pathname === '/api/voice/notes/update' || url.pathname === '/api/voice/notes/remove') {
         if (!controller.voice) throw Error('此版本未接通語音秘書。');
         return json(
@@ -1241,6 +1369,25 @@ export async function startDesktop({
     } catch (error) {
       remoteError = error.message;
     }
+  }
+  // Pairing is local and opt-in. Disabling the component also blocks the next request before restart.
+  if (componentEnabled('external')) try {
+    externalAssistants = await startExternalAssistants({
+      file: externalFile,
+      assistant: name => controller.externalAssistant(name),
+      accepting: () => componentEnabled('external') && !closing && !updating(),
+      // Same hold as a local write: an update waits for a running external tool.
+      track: async fn => {
+        writesInProgress++;
+        try {
+          return await fn();
+        } finally {
+          writesInProgress--;
+        }
+      }
+    });
+  } catch {
+    externalError = '外接助理未啟動。請檢查設定檔與連接埠，再重新開啟 K。';
   }
   if (remoteError) console.warn('K 遠端入口未啟動；本機入口維持可用：', remoteError);
   return {

@@ -50,7 +50,10 @@ export const api = async (route, data) => {
   }
   if (!r.ok) {
     const error = Error(v.error ?? '請求失敗');
-    if (r.status === 409 && Array.isArray(v.busy)) error.busy = v.busy;
+    if (r.status === 409 && Array.isArray(v.busy)) {
+      error.busy = v.busy;
+      error.liveBusy = v.liveBusy === true;
+    }
     throw error;
   }
   return v;

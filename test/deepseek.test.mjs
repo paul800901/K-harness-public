@@ -856,6 +856,18 @@ test('the DeepSeek core update: official feed, SHA-512, DeepSeek signature, unpa
   assert.equal(release.version, '0.2.1-rc.5');
   assert.equal(release.digest, digest);
   assert.equal(release.signer, 'Hangzhou DeepSeek Artificial Intelligence Co., Ltd.');
+  // The live feed (2026-11) serves its installer from a channel folder.
+  const channelUrl = 'https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.2.2-rc.5-win-x64.exe';
+  const feedAt = url => feed.replaceAll('https://download.deepseek.com/dsh-desk/bin/win-x64/deepseek-harness-0.2.1-rc.5-win-x64.exe', url);
+  const releaseAt = url =>
+    officialCoreRelease('deepseek', {arch: 'x64', signal: AbortSignal.timeout(5000), request: async () => ({text: async () => feedAt(url)})});
+  assert.equal((await releaseAt(channelUrl)).url, channelUrl);
+  for (const bad of [
+    'https://download.deepseek.com/dsh-desk/bin/win-x64/../x.exe',
+    'https://download.deepseek.com/dsh-desk/bin/win-x64/a/b/x.exe',
+    'https://example.com/dsh-desk/bin/win-x64/stable/x.exe'
+  ])
+    await assert.rejects(releaseAt(bad), /下載位置無效/);
   await assert.rejects(officialCoreRelease('deepseek', {arch: 'arm64', signal: AbortSignal.timeout(5000)}), /只提供 Windows x64/);
   const subject =
     'CN="Hangzhou DeepSeek Artificial Intelligence Co., Ltd.", O="Hangzhou DeepSeek Artificial Intelligence Co., Ltd.", L=Hangzhou, C=CN';

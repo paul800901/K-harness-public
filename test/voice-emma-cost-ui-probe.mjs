@@ -1,5 +1,4 @@
-// Emma's monthly cost estimate in the sidebar "remaining quota" block (2026-11-07): one row under DeepSeek, aligned
-// with the other rows at desktop and phone widths; US$ only without a rate; no row when K sends none.
+// Secretary usage: the next call follows the saved provider; GPT uses the subscription, Gemini has its own estimate.
 // Built UI with fake state; nothing leaves this machine.
 import assert from 'node:assert/strict';
 import {mkdir} from 'node:fs/promises';
@@ -7,7 +6,7 @@ import path from 'node:path';
 import {launchProbeBrowser, probeEvidenceDir} from './ui-probe.mjs';
 import {preview} from 'vite';
 
-const output = probeEvidenceDir('voice-emma-month-cost-20261107');
+const output = probeEvidenceDir('secretary-usage-20261207');
 await mkdir(output, {recursive: true});
 const root = path.resolve(import.meta.dirname, '..');
 const server = await preview({configFile: path.join(root, 'vite.config.mjs'), preview: {host: '127.0.0.1', port: 0}});
@@ -27,10 +26,13 @@ const usage = {
   emma: {month: '2026-11', usd: 1.25, calls: 3, usdToTwd: 4.5 / 0.14, fxUpdatedAt: null}
 };
 const state = {
+  components: ['codex', 'claude', 'gemini', 'grok', 'deepseek', 'emma', 'gptSecretary', 'dictation'],
   threadId: 'room-main',
-  title: '範例官網與社群文案的長標題聊天室',
+  title: '測試網站與社群文案的長標題聊天室',
   workspace: process.cwd(),
   provider: 'claude',
+  voiceProvider: 'gemini',
+  gptVoiceAvailable: true,
   model: 'claude-opus-5-5',
   status: 'ready',
   busy: false,
@@ -82,7 +84,7 @@ try {
   const snapshot = next => page.evaluate(s => window.fixtureEvents.onmessage({data: JSON.stringify({type: 'snapshot', state: s})}), next);
   await page.goto(origin);
   const summary = page.locator('.usage-summary');
-  const emma = summary.locator('.usage-row').filter({hasText: '艾瑪'});
+  const emma = summary.locator('.usage-row').filter({hasText: '秘書室'});
   const text = async () => (await emma.innerText()).replace(/\s+/gu, ' ').trim();
 
   // The quota card starts folded to its title; one click opens it and the chevron folds it again.
@@ -113,7 +115,7 @@ try {
     );
     const box = await summary.boundingBox();
     const last = rows.at(-1);
-    assert.match(last.text, /^艾瑪 /u, `${label}: Emma is the last row`);
+    assert.match(last.text, /^秘書室 /u, `${label}: secretary room is the last row`);
     for (const row of rows) {
       assert(Math.abs(row.nameLeft - rows[0].nameLeft) < 1, `${label}: ${row.text} name aligned`);
       assert(Math.abs(row.valuesRight - rows[0].valuesRight) < 1, `${label}: ${row.text} values aligned`);
@@ -121,7 +123,7 @@ try {
       assert(row.rowRight <= box.x + box.width + 1, `${label}: ${row.text} inside the block`);
     }
     const [emmaBox, deepseekBox] = await Promise.all([emma.boundingBox(), summary.locator('.usage-row').filter({hasText: 'DeepSeek'}).boundingBox()]);
-    assert(emmaBox.height <= deepseekBox.height * 2 + 1, `${label}: Emma row at most two lines (${emmaBox.height}px)`);
+    assert(emmaBox.height <= deepseekBox.height * 4 + 1, `${label}: both providers fit in four lines (${emmaBox.height}px)`);
     // A narrow sidebar may wrap between US$ and NT$, never inside either amount.
     const pieces = await emma.locator('.usage-nowrap').evaluateAll(els => els.map(el => el.getClientRects().length));
     assert(pieces.length >= 1 && pieces.every(n => n === 1), `${label}: each amount stays on one line (${pieces})`);
@@ -129,7 +131,7 @@ try {
   };
 
   await emma.waitFor();
-  assert.equal(await text(), '艾瑪 本月約 US$1.25 · 約 NT$40');
+  assert.equal(await text(), '秘書室 下一通：艾瑪 GPT 秘書：使用 Codex 訂閱 Gemini 艾瑪：本月約 US$1.25 · 約 NT$40');
   await aligned('1280px');
   await summary.screenshot({path: path.join(output, 'desktop-1280-usage.png')});
   await page.screenshot({path: path.join(output, 'desktop-1280.png')});
@@ -139,7 +141,9 @@ try {
   const details = page.locator('.usage-details');
   await details.waitFor();
   const firstSection = details.locator('.usage-provider-section').first();
-  assert.match(await firstSection.getAttribute('aria-label'), /^艾瑪/u, 'Emma is the first section');
+  assert.equal(await firstSection.getAttribute('aria-label'), '秘書室用量');
+  await firstSection.getByText('GPT 秘書：使用 Codex 訂閱，不計入 Gemini 費用。', {exact: true}).waitFor();
+  await firstSection.getByText('Gemini 艾瑪 · 本月費用估算', {exact: true}).waitFor();
   await firstSection.getByText('本月約 US$1.25 · 約 NT$40', {exact: true}).waitFor();
   await firstSection.getByText('通話', {exact: false}).waitFor();
   assert.match(await firstSection.innerText(), /通話\s*3\s*通/u);
@@ -195,10 +199,46 @@ try {
   await snapshot(state);
   // Wait for the NT$ part to go: the US$ part was already on screen before this update.
   await emma.getByText('約 NT$40', {exact: true}).waitFor({state: 'detached'});
-  assert.equal(await text(), '艾瑪 本月約 US$1.25');
+  assert.equal(await text(), '秘書室 下一通：艾瑪 GPT 秘書：使用 Codex 訂閱 Gemini 艾瑪：本月約 US$1.25');
   await summary.screenshot({path: path.join(output, 'desktop-1280-usage-no-rate.png')});
 
-  // K sends no estimate (no voice connection and nothing this month): no row.
+  // Switching the next call never relabels or discards the Gemini month's cost.
+  state.voiceProvider = 'gpt';
+  await snapshot(state);
+  await emma.getByText('下一通：GPT 秘書', {exact: true}).waitFor();
+  assert.match(await text(), /Gemini 艾瑪：本月約 US\$1.25/u);
+  await summary.click();
+  await details.getByText('下一通：GPT 秘書', {exact: true}).waitFor();
+  await details.getByText('Gemini 通話', {exact: false}).waitFor();
+  await page.screenshot({path: path.join(output, 'desktop-gpt-next-call.png')});
+  await page.keyboard.press('Escape');
+  await details.waitFor({state: 'detached'});
+
+  // No Gemini connection/history: GPT-only secretary still has a usage explanation, no fake zero cost.
+  usage.emma = null;
+  await snapshot(state);
+  await emma.getByText('Gemini 艾瑪：', {exact: false}).waitFor({state: 'detached'});
+  assert.equal(await text(), '秘書室 下一通：GPT 秘書 GPT 秘書：使用 Codex 訂閱');
+  await summary.click();
+  await details.getByText('GPT 秘書：使用 Codex 訂閱，不計入 Gemini 費用。', {exact: true}).waitFor();
+  assert.doesNotMatch(await details.locator('[aria-label="秘書室用量"]').innerText(), /US\$|本月費用|通話\s*\d/u);
+  await page.keyboard.press('Escape');
+  await details.waitFor({state: 'detached'});
+
+  // Disabled secretary component hides the whole section even with history and GPT support.
+  usage.emma = {usd: 1.25, calls: 3};
+  state.components = ['codex', 'claude', 'gemini', 'grok', 'deepseek'];
+  await snapshot(state);
+  await emma.waitFor({state: 'detached'});
+  await summary.click();
+  assert.equal(await details.locator('[aria-label="秘書室用量"]').count(), 0);
+  await page.keyboard.press('Escape');
+  await details.waitFor({state: 'detached'});
+
+  // No providers or history: no secretary usage row.
+  delete state.components;
+  state.gptVoiceAvailable = false;
+  state.voiceProvider = 'gemini';
   usage.emma = null;
   await snapshot(state);
   await emma.waitFor({state: 'detached'});

@@ -263,6 +263,45 @@ for (const provider of ['codex', 'claude'])
     }
   });
 
+test('Codex idle release that reports an error after host exit can reopen the same room and send', async () => {
+  const f = await fixture(),
+    model = 'gpt-6-astra',
+    closing = Promise.withResolvers();
+  try {
+    const room = await f.pool.open({model});
+    await f.pool.send({...room, text: 'original request'});
+    const owner = f.owners.get(room.threadId),
+      originalClose = owner.close;
+    const turn = {id: `turn-${room.threadId}`, status: 'completed', items: []};
+    f.history.set(room.threadId, [turn]);
+    owner.options.onEvent({method: 'turn/completed', params: {threadId: room.threadId, turn}});
+    owner.close = async () => {
+      await originalClose.call(owner);
+      closing.resolve();
+      throw Error('native output drain failed after exit');
+    };
+    for (let i = 0; i < 4; i++) await f.pool.open({model});
+    await closing.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.pool.state.conversationActivity.find(row => row.threadId === room.threadId).status, 'offline');
+    await f.pool.open({...room, model});
+    assert.equal(f.pool.state.status, 'ready');
+    const reopened = f.owners.get(room.threadId);
+    assert.notEqual(reopened, owner);
+    assert.equal(owner.calls.filter(x => x.method === 'turn/start').length, 1);
+    assert.equal(reopened.calls.filter(x => x.method === 'turn/start').length, 0, 'reopen does not replay');
+    await f.pool.send({...room, text: 'new explicit request'});
+    assert.equal(reopened.calls.filter(x => x.method === 'turn/start').length, 1);
+    assert.equal((await f.pool.send({...room, text: 'queued followup'})).queued, true);
+    reopened.options.onEvent({method: 'turn/completed', params: {threadId: room.threadId, turn}});
+    for (let i = 0; reopened.calls.filter(x => x.method === 'turn/start').length < 2 && i < 100; i++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(reopened.calls.filter(x => x.method === 'turn/start').length, 2, 'reopen restores queue delivery');
+  } finally {
+    await f.pool.close();
+  }
+});
+
 test('two Claude conversations retain independent native hosts, stream, approval, completion, and stop', async () => {
   const f = await fixture();
   try {

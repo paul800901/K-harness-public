@@ -157,7 +157,7 @@ try {
   // The list: each note with its dates and source, edit and delete.
   await notesButton.click();
   await dialog.waitFor();
-  await dialog.getByText('艾瑪的筆記').waitFor();
+  await dialog.getByText('秘書室筆記').waitFor();
   assert.match(await dialog.locator('.secretary-notes-help').innerText(), /3／50 條.*不構成任何授權/su);
   const items = dialog.locator('.secretary-note');
   assert.equal(await items.count(), 3);

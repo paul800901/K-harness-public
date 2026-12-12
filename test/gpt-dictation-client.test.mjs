@@ -39,13 +39,17 @@ test('dictation waits for receiver progress and a final user turn, then requires
   for (const evidence of ['complete', 'signaling first', 'missing reports', 'missing closure']) {
     let callbacks,
       reports = 0,
-      closes = 0;
+      closes = 0,
+      context;
     const adapter = createGptDictation({
-      createContext: () => ({
-        state: 'running',
+      createContext: () => (context = {
+        state: evidence === 'complete' ? 'suspended' : 'running',
         currentTime: 1,
         createMediaStreamDestination: () => ({stream: {getTracks: () => []}}),
-        resume: async () => {},
+        async resume() {
+          await new Promise(resolve => setImmediate(resolve));
+          this.state = 'running';
+        },
         close: async () => {}
       }),
       connect: async options => {
@@ -62,7 +66,10 @@ test('dictation waits for receiver progress and a final user turn, then requires
       type: 'ready',
       receiverReport: async () => {
         reports++;
-        if (reports === 2) callbacks.onRemoteEvent({type: 'turn.created', turn: {role: 'user'}});
+        if (reports === 2) {
+          for (const id of ['middle', 'last']) callbacks.onRemoteEvent({type: 'turn.created', turn: {role: 'user', id}});
+          turn('middle', 'user', '第二句');
+        }
         if (reports === 4) {
           turn('last', 'user', '最後一句');
           turn('last', 'user', '最後一句');
@@ -74,15 +81,19 @@ test('dictation waits for receiver progress and a final user turn, then requires
         assert(reports >= 4);
         if (evidence === 'signaling first' || evidence === 'missing closure') callbacks.onEvent({type: 'closed'});
         if (evidence === 'signaling first') {
-          turn('last', 'user', '最後一句');
-          callbacks.onRemoteEvent({type: 'session.closed'});
+          context.state = 'suspended';
+          setImmediate(() => {
+            turn('extra', 'user', '收尾');
+            callbacks.onRemoteEvent({type: 'session.closed'});
+            callbacks.onEvent({type: 'error', message: 'GPT 語音連線中斷。'});
+          });
         }
         if (evidence === 'complete') callbacks.onRemoteEvent({type: 'session.closed'});
       }
     });
     const stopped = adapter.requestTranscription('', signal);
     if (evidence === 'complete' || evidence === 'signaling first')
-      assert.deepEqual(await stopped, {ok: true, text: '第一句\n最後一句'});
+      assert.deepEqual(await stopped, {ok: true, text: '第一句\n第二句\n最後一句' + (evidence === 'signaling first' ? '\n收尾' : '')});
     else await assert.rejects(stopped, /錄音已保留/);
     assert.equal(closes, evidence === 'missing reports' ? 0 : 1);
     assert(callbacks.signal.aborted);
@@ -97,7 +108,7 @@ test('paused audio and premature closure fail while retaining the recording', as
         state: failure.includes('close') ? 'running' : failure,
         currentTime: 0,
         createMediaStreamDestination: () => ({stream: {getTracks: () => []}}),
-        resume: async () => {},
+        resume: () => new Promise(() => {}),
         close: async () => {}
       }),
       connect: async options => {
@@ -108,6 +119,7 @@ test('paused audio and premature closure fail while retaining the recording', as
       }
     });
     adapter.prepareTranscription(new AbortController().signal);
+    if (!failure.includes('close')) callbacks.onEvent({type: 'ready'});
     if (failure === 'native close') callbacks.onEvent({type: 'closed'});
     if (failure === 'data close') callbacks.onRemoteEvent({type: 'session.closed'});
     await assert.rejects(adapter.requestTranscription('', new AbortController().signal), /暫停|提早結束/);
@@ -169,4 +181,22 @@ test('normal signaling EOF keeps the peer alive for final data-channel delivery;
 test('public dictation converts script without private phrase rewriting', () => {
   assert.equal(normalizeDictationText('测试支持 GPT\n软件 Python 3.11，123'), '測試支持 GPT\n軟件 Python 3.11，123');
   assert.equal(normalizeDictationText('原草稿\nEnglish 123'), '原草稿\nEnglish 123');
+});
+
+test('cancelling during audio recovery stays cancelled when resume rejects', async () => {
+  const recording = new AbortController(), resumed = Promise.withResolvers();
+  const adapter = createGptDictation({
+    createContext: () => ({
+      state: 'suspended',
+      createMediaStreamDestination: () => ({stream: {getTracks: () => []}}),
+      resume: () => resumed.promise,
+      close: async () => resumed.reject(Error('context closed'))
+    }),
+    connect: async opts => opts.onEvent({type: 'ready'}),
+    normalize: () => assert.fail('no text after cancellation')
+  });
+  adapter.prepareTranscription(recording.signal);
+  const result = adapter.requestTranscription('', new AbortController().signal);
+  recording.abort();
+  await assert.rejects(result, /已取消 GPT 聽寫/);
 });

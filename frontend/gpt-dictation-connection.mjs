@@ -73,7 +73,7 @@ export async function connectGptVoice({
         if (event.type === 'answer') await pc.setRemoteDescription({type: 'answer', sdp: event.sdp});
         else if (event.type === 'error') throw Error(event.message);
         else {
-          if (event.type === 'closed') signalingClosed = true;
+          if (route === 'dictation/gpt' && event.type === 'closed') signalingClosed = true;
           await onEvent(event);
         }
       }

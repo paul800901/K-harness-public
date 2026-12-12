@@ -4,7 +4,8 @@
 
 export const VOICE_SOCKET =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained';
-// Official gemini-3.8-live prices, US$ per million tokens (AI Studio pricing page, 2026-11-07). Each turn reports its
+// Official gemini-4-live prices, US$ per million tokens (AI Studio pricing page, 2026-12-03; same as 3.8 Live).
+// Thinking tokens are billed at the output text rate. Each turn reports its
 // own usage, and its prompt is the whole conversation so far; Google bills that again every turn, so turns add up.
 // The prompt is split by modality where Gemini says so: K's instructions and history are text, far cheaper than
 // audio. Tokens Gemini does not attribute are counted at the audio rate, so the estimate leans high, never low.
@@ -116,12 +117,39 @@ const pcm16 = floats => {
   return new Uint8Array(out.buffer);
 };
 const seconds = value => (typeof value === 'string' ? parseFloat(value) : Number(value?.seconds ?? value)) || 0;
-const stopTracks = stream => stream?.getTracks().forEach(track => track.stop());
+const stopTracks = stream => stream?.getTracks?.().forEach(track => track.stop());
+
+export function createVoiceOutput(context, AudioElement, onFallback) {
+  const gain = context.createGain?.() ?? null;
+  const element = gain && context.createMediaStreamDestination && AudioElement ? new AudioElement() : null;
+  const destination = element ? context.createMediaStreamDestination() : null;
+  gain?.connect(destination ?? context.destination);
+  let closed = false;
+  if (element) {
+    element.srcObject = destination.stream;
+    Promise.resolve(element.play?.()).catch(() => {
+      if (closed) return;
+      gain.disconnect();
+      gain.connect(context.destination);
+      onFallback('手機擋下了擴音播放，已改用一般播放；聲音可能從聽筒出來，請把手機貼近耳朵或調大音量。');
+    });
+  }
+  return {
+    gain, input: gain ?? context.destination,
+    close() {
+      closed = true;
+      element?.pause?.();
+      if (element) element.srcObject = null;
+      stopTracks(destination?.stream);
+    }
+  };
+}
 
 export function startVoiceCall({
   request,
   onUpdate,
   workletUrl,
+  volume = 1,
   WebSocketImpl = globalThis.WebSocket,
   AudioContextImpl = globalThis.AudioContext ?? globalThis.webkitAudioContext,
   AudioWorkletNodeImpl = globalThis.AudioWorkletNode,
@@ -132,11 +160,13 @@ export function startVoiceCall({
   now = () => Date.now(),
   callId = crypto.randomUUID()
 }) {
-  const view = {phase: 'connecting', cost: 0, lastSend: null, notice: '', ended: false, volume: 1, canAdjustVolume: false, muted: false};
+  const view = {phase: 'connecting', cost: 0, lastSend: null, notice: '', ended: false, volume, canAdjustVolume: false, muted: false};
   let ended = false,
     ws = null,
     token = null,
     model = null,
+    voice = null,
+    thinking = null,
     expireAt = 0,
     handle = null,
     resumable = true,
@@ -174,7 +204,7 @@ export function startVoiceCall({
         ? 'connecting'
         : playing.size
           ? 'speaking'
-          : pendingTools || toolTurn
+          : pendingTools || toolTurn || (thinking !== 'minimal' && generating)
             ? 'thinking'
             : 'listening';
     if (next !== view.phase) update({phase: next});
@@ -210,23 +240,10 @@ export function startVoiceCall({
   // straight from the context to the earpiece; an audio element fed from the context plays as media on the
   // loudspeaker. The element is started inside the click. A web page cannot pick the earpiece or the loudspeaker
   // itself, so there is no switch for it.
-  const volumeNode = playContext.createGain?.() ?? null,
-    speakerElement = volumeNode && playContext.createMediaStreamDestination && AudioElementImpl ? new AudioElementImpl() : null,
-    speakerStream = speakerElement ? playContext.createMediaStreamDestination() : null;
-  const output = volumeNode ?? playContext.destination;
-  if (volumeNode) volumeNode.connect(speakerStream ?? playContext.destination);
+  const speaker = createVoiceOutput(playContext, AudioElementImpl, notice => update({notice}));
+  const volumeNode = speaker.gain, output = speaker.input;
   view.canAdjustVolume = !!volumeNode;
-  if (speakerElement) {
-    speakerElement.srcObject = speakerStream.stream;
-    Promise.resolve(speakerElement.play?.()).catch(() => {
-      // The phone refused the media element: play straight from the context instead, which may come out of the
-      // earpiece, and say so rather than showing "speaking" in silence.
-      if (ended) return;
-      volumeNode.disconnect();
-      volumeNode.connect(playContext.destination);
-      update({notice: '手機擋下了擴音播放，已改用一般播放；聲音可能從聽筒出來，請把手機貼近耳朵或調大音量。'});
-    });
-  }
+  if (volumeNode) volumeNode.gain.value = volume;
 
   const play = (data, mimeType) => {
     const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0)),
@@ -388,13 +405,17 @@ export function startVoiceCall({
               {
                 id: call.id,
                 name: call.name,
-                response: RELAY_TOOLS.has(call.name) ? response : {...response, scheduling: 'WHEN_IDLE'}
+                // Deep thinking does not support scheduling; fast mode uses it only for read tools.
+                response:
+                  thinking !== 'minimal' || RELAY_TOOLS.has(call.name) || ['note_add', 'note_remove'].includes(call.name)
+                    ? response
+                    : {...response, scheduling: 'WHEN_IDLE'}
               }
             ]
           }
         });
-        if (toolTurn) {
-          toolTurn.responded = true;
+        if (toolTurn) toolTurn.responded = true;
+        if (toolTurn && thinking === 'minimal') {
           // A non-blocking answer may be folded in silently; do not wait for it forever.
           if (toolTurn.timer) cancelTimer(toolTurn.timer);
           toolTurn.timer = later(() => {
@@ -443,6 +464,7 @@ export function startVoiceCall({
     }
     const content = message.serverContent;
     if (content) {
+      if (thinking !== 'minimal' && content.interactionStatus === 'IN_PROGRESS') generating = true;
       if (content.interrupted) {
         clearPlayback();
         generating = false;
@@ -463,40 +485,39 @@ export function startVoiceCall({
       if (spoken) segment(turn, 'secretary').text += spoken;
       if ((spoken || audio.length) && toolTurn?.responded) toolTurn.answered = true;
       for (const part of audio) play(part.inlineData.data, part.inlineData.mimeType);
-      if (content.turnComplete) {
+      if (thinking === 'minimal' ? content.turnComplete : content.interactionStatus === 'IDLE') {
         generating = false;
-        if (!toolTurn || toolTurn.answered) endTurn();
-        phase();
+        if (thinking !== 'minimal' || !toolTurn || toolTurn.answered) endTurn();
       }
+      phase();
     }
     maybeReconnect();
-  };
-
-  const refreshToken = async () => {
-    const minted = await request('voice/token', {});
-    if (ended) throw Error('已掛斷。');
-    ({token, model} = minted);
-    expireAt = Date.parse(minted.expireTime);
-    // Renew before the token expires: a new token resumes the same session with the handle.
-    if (renewTimer) cancelTimer(renewTimer);
-    renewTimer = later(() => {
-      renewTimer = null;
-      pendingReconnect ??= 'token';
-      forceResumeIn(90e3);
-      maybeReconnect();
-    }, Math.max(0, expireAt - now() - 120e3));
   };
 
   const open = fresh =>
     new Promise(async (resolve, reject) => {
       try {
         if (fresh || !token || now() > expireAt - 120e3) {
-          await refreshToken();
+          // The first token takes the saved voice; renewals keep this call's voice.
+          const minted = await request('voice/token', voice ? {voice, thinking} : {});
+          if (ended) return reject(Error('已掛斷。'));
+          ({token, model} = minted);
+          voice ??= minted.voice ?? 'Kore';
+          thinking ??= minted.thinking ?? 'minimal';
+          update({voice, thinking});
+          expireAt = Date.parse(minted.expireTime);
+          // Renew before the token expires: a new token resumes the same session with the handle.
+          if (renewTimer) cancelTimer(renewTimer);
+          renewTimer = later(() => {
+            renewTimer = null;
+            pendingReconnect ??= 'token';
+            forceResumeIn(90e3);
+            maybeReconnect();
+          }, Math.max(0, expireAt - now() - 120e3));
         }
       } catch (error) {
         return reject(error);
       }
-      if (ended) return reject(Error('已掛斷。'));
       setupDone = false;
       audioSent = 0;
       const socket = new WebSocketImpl(`${VOICE_SOCKET}?access_token=${encodeURIComponent(token)}`);
@@ -606,10 +627,7 @@ export function startVoiceCall({
     worklet?.disconnect();
     void captureContext.close?.().catch?.(() => {});
     void playContext.close?.().catch?.(() => {});
-    if (speakerElement) {
-      speakerElement.pause?.();
-      speakerElement.srcObject = null;
-    }
+    speaker.close();
     // The turn that was still going is saved as far as it got and marked incomplete.
     for (const [seq, s] of segments) if (seq >= turn * 2 && s.text.trim()) s.incomplete = true;
     void flush();
@@ -627,8 +645,6 @@ export function startVoiceCall({
   (async () => {
     try {
       if (typeof media?.getUserMedia !== 'function') throw Error('這個裝置無法使用麥克風。');
-      await refreshToken();
-      if (ended) return;
       // The microphone is registered the moment it arrives, so a hang-up or a failed step can always stop it,
       // even when it arrives after the call already ended.
       const captured = media

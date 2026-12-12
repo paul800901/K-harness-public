@@ -4,10 +4,11 @@ import {mkdtemp, mkdir, writeFile, readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import {createDesktopController} from '../src/desktop-controller.mjs';
+import {createUnifiedController} from '../src/unified-controller.mjs';
 import {listMainSessions} from '../src/main-sessions.mjs';
 import {scratchBase} from './scratch.mjs';
 
-async function fixture({reject, history = []} = {}) {
+async function fixture({reject, history = [], unified = false} = {}) {
   const base = scratchBase;
   await mkdir(base, {recursive: true});
   const root = await mkdtemp(path.join(base, 'native-wakeup-')),
@@ -19,7 +20,8 @@ async function fixture({reject, history = []} = {}) {
     readGate,
     rejection = reject,
     sendGate,
-    readMode;
+    readMode,
+    notificationGate;
   const host = {
     closed: new Promise(r => (close = r)),
     notify() {},
@@ -66,6 +68,7 @@ async function fixture({reject, history = []} = {}) {
         if (p.toolOutput && rejection) throw rejection;
         const id = `parent-turn-${++turn}`;
         emit('turn/started', 'parent', {turn: {id}});
+        if (p.toolOutput && notificationGate) await notificationGate;
         if (!p.toolOutput && sendGate) await sendGate;
         return {turn: {id}};
       }
@@ -81,7 +84,7 @@ async function fixture({reject, history = []} = {}) {
       return {};
     }
   };
-  const c = createDesktopController({
+  const c = (unified ? createUnifiedController : createDesktopController)({
     root,
     executable: 'fixture',
     hostFactory: o => {
@@ -134,9 +137,114 @@ async function fixture({reject, history = []} = {}) {
     setReadMode: value => (readMode = value),
     setReadGate: value => (readGate = value),
     setReject: value => (rejection = value),
+    setNotificationGate: value => (notificationGate = value),
     setSendGate: value => (sendGate = value)
   };
 }
+
+for (const enqueueAt of ['before-completion', 'after-completion'])
+  test(`human input ${enqueueAt} waits for notification acknowledgement and sends once`, async () => {
+    const f = await fixture({unified: true});
+    let release;
+    try {
+      f.setNotificationGate(
+        new Promise(resolve => {
+          release = resolve;
+        })
+      );
+      f.child();
+      f.finish();
+      await f.tick();
+      f.terminal();
+      await waitRecheck(() => f.delivered().length === 1);
+      let sent;
+      if (enqueueAt === 'before-completion') sent = await f.c.send({text: 'human followup'});
+      f.finish();
+      await f.tick();
+      assert.equal(f.c.state.busy, false);
+      assert.equal(f.c.state.status, 'completed');
+      assert.equal(f.c.state.completionPending, true);
+      if (enqueueAt === 'after-completion') sent = await f.c.send({text: 'human followup'});
+      assert.equal(sent.queued, true);
+      await new Promise(resolve => setTimeout(resolve, 180));
+      assert.equal(f.c.state.queuePaused, false);
+      assert.equal(f.c.state.queuedMessages[0].status, 'queued');
+      release();
+      await waitRecheck(() =>
+        f.calls.some(x => x.method === 'turn/start' && x.p.input?.some(i => i.text === 'human followup'))
+      );
+      assert.equal(
+        f.calls.filter(x => x.method === 'turn/start' && x.p.input?.some(i => i.text === 'human followup')).length,
+        1
+      );
+      assert.equal(f.delivered().length, 1);
+    } finally {
+      release?.();
+      await f.tick();
+      await f.c.close();
+    }
+  });
+
+for (const terminalStatus of ['failed', 'interrupted'])
+  for (const enqueueAt of ['before-completion', 'after-completion'])
+    test(`human input ${enqueueAt} remains sendable after ${terminalStatus} parent and settled child`, async () => {
+      const f = await fixture({unified: true});
+      try {
+        f.child();
+        if (enqueueAt === 'before-completion') assert.equal((await f.c.send({text: 'human followup'})).queued, true);
+        f.emit('turn/completed', 'parent', {turn: {id: 'parent-turn-1', status: terminalStatus}});
+        f.terminal();
+        await f.c.workers();
+        await f.tick();
+        assert.equal(f.c.state.completionPending, true);
+        if (enqueueAt === 'after-completion') await f.c.send({text: 'human followup'});
+        await waitRecheck(() =>
+          f.calls.some(x => x.method === 'turn/start' && x.p.input?.some(i => i.text === 'human followup'))
+        );
+        assert.equal(
+          f.calls.filter(x => x.method === 'turn/start' && x.p.input?.some(i => i.text === 'human followup')).length,
+          1
+        );
+        assert.equal(f.delivered().length, 0, 'terminal notifications never restart a failed or interrupted parent');
+      } finally {
+        await f.c.close();
+      }
+    });
+
+test('stop keeps human input queued while a completed notification is still acknowledging', async () => {
+  const f = await fixture({unified: true});
+  let release;
+  try {
+    f.setNotificationGate(
+      new Promise(resolve => {
+        release = resolve;
+      })
+    );
+    f.child();
+    f.finish();
+    await f.tick();
+    f.terminal();
+    await waitRecheck(() => f.delivered().length === 1);
+    f.finish();
+    await f.c.send({text: 'human followup'});
+    const stopping = f.c.stop();
+    await f.tick();
+    release();
+    await stopping;
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assert.equal(f.c.state.queuePaused, true);
+    assert.equal(f.c.state.queuedMessages[0].text, 'human followup');
+    assert.equal(f.c.state.queuedMessages[0].status, 'queued');
+    assert.equal(
+      f.calls.filter(x => x.method === 'turn/start' && x.p.input?.some(i => i.text === 'human followup')).length,
+      0
+    );
+  } finally {
+    release?.();
+    await f.tick();
+    await f.c.close();
+  }
+});
 
 test('idle native refusal/completed wakes once, using IDs not body and unchanged model/permissions', async () => {
   const f = await fixture();

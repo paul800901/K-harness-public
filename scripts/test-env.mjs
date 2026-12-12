@@ -11,7 +11,8 @@ const LIVE_POINTERS = [
   'K_DSH_HOME',
   'K_GEMINI_EXECUTABLE',
   'K_CANDIDATE_ROOT',
-  'K_INCIDENT_PROJECTION'
+  'K_INCIDENT_PROJECTION',
+  'K_ATTACHMENT_ROOT'
 ];
 // Claude's pre-launch check reads settings.json from CLAUDE_CONFIG_DIR, else ~/.claude, so removing the
 // variable is not enough. This folder is never created: the check finds nothing there and moves on.

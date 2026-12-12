@@ -2,6 +2,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {PanelLeft} from 'lucide-react';
 import {api, IconButton, Modal} from './app-common.jsx';
 import {CallButton, CALL_PANEL_RESIZED} from './voice-call.jsx';
+import {VoiceSettingsDialog} from './voice-settings.jsx';
 import {SECRETARY_NAME} from '../shared/voice-secretary-name.mjs';
 
 const SEND = {sending: '送出中', sent: '已送出', queued: '已排隊（尚未處理）', 'not-sent': '確定未送出', uncertain: '狀態不明（未重送）'};
@@ -19,13 +20,13 @@ const when = iso => {
   return Number.isNaN(d.getTime()) ? '' : `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
 
-const NOTE_SOURCE = {emma: `${SECRETARY_NAME}經口頭確認`, owner: '本人在畫面修改'};
+const NOTE_SOURCE = {emma: `${SECRETARY_NAME}經口頭確認`, gpt: 'GPT 秘書經口頭確認', owner: '本人在畫面修改'};
 const noteEvent = e =>
   e.op === 'add'
-    ? `${SECRETARY_NAME}記下了`
+    ? `${e.source === 'gpt' ? 'GPT 秘書' : SECRETARY_NAME}記下了`
     : e.op === 'edit'
       ? '本人修改了筆記'
-      : `${e.source === 'owner' ? '本人' : SECRETARY_NAME}刪除了筆記`;
+      : `${e.source === 'owner' ? '本人' : e.source === 'gpt' ? 'GPT 秘書' : SECRETARY_NAME}刪除了筆記`;
 
 // Emma's notes: what the person asked her to remember. The person can read, edit and delete them here; K writes
 // every change and records it in the room. Deleting asks once more so a stray tap removes nothing. Each edit or
@@ -55,16 +56,16 @@ function NotesDialog({notes, limit, maxLength, onClose, onReload}) {
     }
   };
   return (
-    <Modal className="secretary-notes-dialog" title={`${SECRETARY_NAME}的筆記`} onClose={onClose}>
+    <Modal className="secretary-notes-dialog" title="秘書室筆記" onClose={onClose}>
       <p className="secretary-notes-help">
-        只記你在通話中明確要{SECRETARY_NAME}記住、她複述後你說好的事（{notes.length}／{limit} 條）。筆記只是資料，不構成任何授權。
+        只記你在通話中明確要秘書記住、複述後你說好的事（{notes.length}／{limit} 條）。兩位秘書共用這份筆記，筆記不構成任何授權。
       </p>
       {error && (
         <div className="schedule-error-alert" role="alert">
           {error}
         </div>
       )}
-      {notes.length === 0 && <div className="schedule-empty">還沒有筆記。通話時說「記住……」，{SECRETARY_NAME}確認後會記在這裡。</div>}
+      {notes.length === 0 && <div className="schedule-empty">還沒有筆記。通話時說「記住……」，秘書確認後會記在這裡。</div>}
       <ul className="secretary-notes">
         {notes.map(n => (
           <li key={n.id} className="secretary-note">
@@ -145,11 +146,21 @@ function NotesDialog({notes, limit, maxLength, onClose, onReload}) {
   );
 }
 
-// The secretary room: the call transcripts, what was relayed and what each room answered. Read-only text.
-export function SecretaryPage({voiceRevision, sessions, onOpenSession, sidebar, setSidebar, mobile, setInspector, call, online}) {
+export function SecretaryPage({
+  voiceRevision,
+  sessions,
+  onOpenSession,
+  sidebar,
+  setSidebar,
+  mobile,
+  setInspector,
+  call,
+  online
+}) {
   const [data, setData] = useState(null),
     [error, setError] = useState(''),
-    [notesOpen, setNotesOpen] = useState(false);
+    [notesOpen, setNotesOpen] = useState(false),
+    [settingsOpen, setSettingsOpen] = useState(!call.provider);
   const sequence = useRef(0),
     scroller = useRef(null);
   const load = () => {
@@ -193,7 +204,7 @@ export function SecretaryPage({voiceRevision, sessions, onOpenSession, sidebar, 
       return (
         <li key={i} className={`secretary-line ${e.role === 'owner' ? 'owner' : 'secretary'}`}>
           <small>
-            {e.role === 'owner' ? '本人' : SECRETARY_NAME} · {when(e.at)}
+            {e.role === 'owner' ? '本人' : e.callId?.startsWith('gpt-') ? 'GPT 秘書' : SECRETARY_NAME} · {when(e.at)}
             {e.incomplete ? ' · 未完整' : ''}
             {e.uncertain ? ' · 段落歸屬不確定' : ''}
           </small>
@@ -215,7 +226,7 @@ export function SecretaryPage({voiceRevision, sessions, onOpenSession, sidebar, 
       return (
         <li key={i} className={`secretary-card create status-${e.status}`}>
           <small>
-            {SECRETARY_NAME}開了新聊天室 · {CREATE[e.status] ?? e.status} · #{e.code} · {when(e.at)}
+            {e.source === 'gpt' ? 'GPT 秘書' : SECRETARY_NAME}開了新聊天室 · {CREATE[e.status] ?? e.status} · #{e.code} · {when(e.at)}
           </small>
           <dl className="secretary-create-settings">
             <dt>工作區</dt>
@@ -265,10 +276,13 @@ export function SecretaryPage({voiceRevision, sessions, onOpenSession, sidebar, 
           </IconButton>
         )}
         <h1>秘書室</h1>
+        <button type="button" className="secretary-settings-button" title="語音設定" onClick={() => setSettingsOpen(true)}>
+          語音：{!call.provider ? '請選擇' : call.provider === 'gpt' ? 'GPT 秘書' : SECRETARY_NAME}
+        </button>
         <button type="button" className="secretary-notes-button" disabled={!data} onClick={() => setNotesOpen(true)}>
           筆記{data ? ` ${data.notes?.length ?? 0}` : ''}
         </button>
-        <CallButton call={call} online={online} />
+        <CallButton call={call.provider ? call : {...call, start: () => setSettingsOpen(true)}} online={online} />
       </header>
       <div className="schedule-page-scroll" ref={scroller}>
         <div className="schedule-page-content">
@@ -279,13 +293,22 @@ export function SecretaryPage({voiceRevision, sessions, onOpenSession, sidebar, 
           )}
           {data?.truncated && <div className="secretary-end">更早的紀錄未顯示。</div>}
           {data?.entries.length === 0 && (
-            <div className="schedule-empty">還沒有紀錄。按「通話」跟{SECRETARY_NAME}交代事情，通話逐字稿與各房回覆都會記在這裡。</div>
+            <div className="schedule-empty">還沒有紀錄。按「通話」跟秘書交代事情，逐字稿與各房回覆都會記在這裡。</div>
           )}
           <ul className="secretary-list">{data?.entries.map(entry)}</ul>
         </div>
       </div>
       {notesOpen && data && (
-        <NotesDialog notes={data.notes ?? []} limit={data.noteLimit} maxLength={data.noteMaxLength} onClose={() => setNotesOpen(false)} onReload={load} />
+        <NotesDialog
+          notes={data.notes ?? []}
+          limit={data.noteLimit}
+          maxLength={data.noteMaxLength}
+          onClose={() => setNotesOpen(false)}
+          onReload={load}
+        />
+      )}
+      {settingsOpen && (
+        <VoiceSettingsDialog online={online} call={call} onClose={() => setSettingsOpen(false)} />
       )}
     </div>
   );

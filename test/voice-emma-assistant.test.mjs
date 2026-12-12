@@ -182,6 +182,13 @@ test('web search and read-only folders follow the person\'s settings file; folde
   assert.match(instruction, /一定先用 Google 搜尋/);
   assert.match(instruction, /另外只開放讀取.*"桌面","下載"/u);
 
+  for (const source of ['gpt', 'external']) {
+    const result = await voice.tool({name: 'file_read', args: {workspace: '桌面', path: '確認.txt'}}, source);
+    assert.match(result.error, /找不到/);
+  }
+  const setup = await voice.gptSetup();
+  assert.doesNotMatch(setup.instructions, /Google 搜尋|另外只開放讀取/);
+  assert.match(setup.instructions, /當下由本人口頭確認/);
   // Turning search off again needs no restart.
   await writeSettings(root, {googleSearch: false});
   await voice.token();

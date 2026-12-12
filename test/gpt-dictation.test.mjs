@@ -5,7 +5,7 @@ import path from 'node:path';
 import {scratchBase} from './scratch.mjs';
 import {startDesktop} from '../src/desktop-server.mjs';
 import {startIsolatedDesktop} from '../src/isolated-desktop.mjs';
-import {runCodexDictation} from '../src/codex-dictation.mjs';
+import {runCodexVoice} from '../src/codex-dictation.mjs';
 import {remoteRouteAllowed} from '../src/remote-access.mjs';
 
 // A fake Codex app-server: records requests, never contacts a real service.
@@ -114,7 +114,7 @@ test('dictation thread grants no tools, search, MCP or fallback, and stops once 
   const abort = new AbortController(),
     f = hostFixture({stopError: true}),
     events = [];
-  const running = runCodexDictation({openHost: f.openHost, signal: abort.signal, sdp: 'v=0 offer', emit: e => events.push(e)});
+  const running = runCodexVoice({openHost: f.openHost, signal: abort.signal, sdp: 'v=0 offer', emit: e => events.push(e)});
   await f.started.promise;
   const [initialize] = f.requests;
   assert.equal(initialize[0], 'initialize');
@@ -156,7 +156,7 @@ test('an API key or missing login is refused before any thread starts', async ()
   for (const account of ['apiKey', null]) {
     const f = hostFixture({account});
     await assert.rejects(
-      runCodexDictation({openHost: f.openHost, signal: new AbortController().signal, sdp: 'v=0', emit() {}}),
+      runCodexVoice({openHost: f.openHost, signal: new AbortController().signal, sdp: 'v=0', emit() {}}),
       /ChatGPT 訂閱/
     );
     assert.equal(f.count('thread/start'), 0);
@@ -168,7 +168,7 @@ test('an API key or missing login is refused before any thread starts', async ()
 test('native signaling closure is distinct from failure and is never replayed', async () => {
   const f = hostFixture(),
     events = [];
-  const running = runCodexDictation({openHost: f.openHost, signal: new AbortController().signal, sdp: 'v=0', emit: e => events.push(e)});
+  const running = runCodexVoice({openHost: f.openHost, signal: new AbortController().signal, sdp: 'v=0', emit: e => events.push(e)});
   await f.started.promise;
   f.handlers.onEvent({method: 'thread/realtime/closed', params: {threadId: 'dictation'}});
   await running;
@@ -183,7 +183,7 @@ test('phone access lists exactly the two GPT dictation writes', () => {
     assert.equal(remoteRouteAllowed('POST', route), true);
     assert.equal(remoteRouteAllowed('GET', route), false);
   }
-  for (const route of ['/api/dictation/text', '/api/dictation/gpt/start', '/api/voice/gpt', '/api/voice/provider'])
+  for (const route of ['/api/dictation/text', '/api/dictation/gpt/start', '/api/voice/gpt/start'])
     assert.equal(remoteRouteAllowed('POST', route), false, route);
 });
 

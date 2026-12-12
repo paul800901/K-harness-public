@@ -51,13 +51,19 @@ const groups = [
         'dictation',
         '聽寫',
         '把說的話轉成文字草稿。',
-        '安裝 Windows 繁體中文語音辨識，再於安裝資料夾執行 .\\Setup-K.ps1 -DictationProvider windows。也可依安裝說明選用 Whisper。'
+        '選 Codex 並登入自己的訂閱，可在「設定 → 聽寫」選 GPT 辨識。要在本機辨識，可依安裝說明設定 Windows 繁中語音辨識或 Whisper。'
+      ],
+      [
+        'gptSecretary',
+        'GPT 秘書',
+        '用自己的 Codex 訂閱通話，與艾瑪共用秘書室紀錄及筆記。',
+        '登入 Codex，在秘書室選擇語音。通話內容、共用紀錄及讀取的資料會送往 OpenAI。'
       ],
       [
         'emma',
         '語音秘書艾瑪',
         '通話聊天、唯讀查看聊天室與工作區文字檔、轉達訊息和記事。',
-        '在 API 連線設定自己的 Gemini Live 金鑰。通話需要麥克風，依用量付費。Google 搜尋與工作區以外的唯讀資料夾預設關閉，可寫入私有狀態的 .runtime/voice-emma.json 開啟。'
+        '在 API 連線設定自己的 Gemini Live 金鑰。通話需要麥克風，依用量付費。語音、共用紀錄及讀取的資料會送往 Google。Google 搜尋與工作區以外的唯讀資料夾預設關閉，可寫入私有狀態的 .runtime/voice-emma.json 開啟。'
       ]
     ]
   ],
@@ -65,6 +71,12 @@ const groups = [
     '操作這台電腦',
     '讓 AI 操作網頁或桌面程式。',
     [
+      [
+        'external',
+        '外接助理（Muse／MCP）',
+        '配對後可讀取聊天室與工作區文字檔。轉達、開房須另外授權。',
+        '請依 docs/external-assistants.md 在電腦配對，重新開啟 K 後可在設定查看或移除連結。'
+      ],
       [
         'browser',
         'K 專用瀏覽器',
@@ -125,9 +137,11 @@ export function ComponentPicker({selection, firstRun, readError, onSaved, onSett
       const next = new Set(previous);
       if (next.delete(id)) {
         if (id === 'remote') next.delete('android');
+        if (id === 'codex') next.delete('gptSecretary');
       } else {
         next.add(id);
         if (id === 'android') next.add('remote');
+        if (id === 'gptSecretary') next.add('codex');
       }
       return [...next];
     });
@@ -176,6 +190,7 @@ export function ComponentPicker({selection, firstRun, readError, onSaved, onSett
               </div>
             </fieldset>
           ))}
+          {has('gptSecretary') && <p>GPT 秘書需要 Codex，已一併選取。</p>}
           {has('android') && <p>Android App 需要手機遠端，已一併選取。</p>}
           {!visibleProviders(has).length && <p>還沒選 AI，可以先看看，暫時不能開始聊天。</p>}
           {billable.some(has) && <p>API 費用由你的帳戶支付。</p>}

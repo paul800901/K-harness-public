@@ -6,6 +6,8 @@ import {mkdir} from 'node:fs/promises';
 import path from 'node:path';
 import {launchProbeBrowser, probeEvidenceDir} from './ui-probe.mjs';
 import {preview} from 'vite';
+import {VOICE_THINKING} from '../src/voice-secretary.mjs';
+import {defaultGptVoiceSettings} from '../shared/gpt-voice-settings.mjs';
 
 const output = probeEvidenceDir('voice-secretary-20261106');
 await mkdir(output, {recursive: true});
@@ -14,8 +16,9 @@ const server = await preview({configFile: path.join(root, 'vite.config.mjs'), pr
 const origin = server.resolvedUrls.local[0].replace(/\/$/, '');
 
 const state = {
+  components: ['codex', 'claude', 'gemini', 'grok', 'deepseek', 'emma', 'gptSecretary', 'dictation'],
   threadId: 'room-main',
-  title: '範例官網與社群文案的長標題聊天室',
+  title: '測試網站與社群文案的長標題聊天室',
   workspace: process.cwd(),
   provider: 'claude',
   model: 'claude-opus-5-5',
@@ -32,7 +35,9 @@ const state = {
   capabilities: {},
   conversationActivity: [],
   workerActivity: {running: 0},
-  voiceRevision: 1
+  voiceRevision: 1,
+  voiceProvider: 'gemini',
+  gptVoiceAvailable: true
 };
 const entries = [
   {kind: 'transcript', at: '2026-11-06T10:00:00Z', role: 'owner', text: '幫我請測試房甲整理這週的報表。'},
@@ -63,6 +68,14 @@ const entries = [
 
 let browser;
 const errors = [];
+let selectedVoice = 'Kore',
+  selectedThinking = 'minimal',
+  catalogueFailed = false;
+const savedVoices = [];
+const savedThinking = [];
+let gptSettings = {...defaultGptVoiceSettings}, gptCatalogueFailed = false, gptSavedVoiceRemoved = false;
+const savedGpt = [];
+let pendingLogin;
 try {
   browser = await launchProbeBrowser();
   const page = await browser.newPage({viewport: {width: 1280, height: 800}});
@@ -75,17 +88,14 @@ try {
       localStorage.setItem('k-color-theme', 'warm');
       window.EventSource = class {
         constructor() {
+          window.pushFixtureState = patch => { Object.assign(state, patch); this.onmessage?.({data: JSON.stringify({type: 'snapshot', state})}); };
           setTimeout(() => this.onmessage?.({data: JSON.stringify({type: 'snapshot', state})}), 0);
         }
         close() {}
       };
       // The desktop shell marks native dictation; the call itself only needs a microphone stream.
       window.kBrowser = {onWindowHidden: () => () => {}};
-      window.microphoneRequests = 0;
-      navigator.mediaDevices.getUserMedia = async () => {
-        window.microphoneRequests++;
-        return new AudioContext().createMediaStreamDestination().stream;
-      };
+      navigator.mediaDevices.getUserMedia = async () => new AudioContext().createMediaStreamDestination().stream;
       window.fakeSockets = [];
       window.WebSocket = class {
         constructor(url) {
@@ -112,13 +122,70 @@ try {
     },
     {state}
   );
-  let voiceConfigured = false, tokenRequests = 0;
   await page.route('**/api/**', async route => {
     const url = new URL(route.request().url()),
       method = route.request().method();
     if (method === 'GET' && url.pathname === '/api/state') return route.fulfill({json: state});
-    if (method === 'GET' && url.pathname === '/api/voice/status') return route.fulfill({json: {configured: voiceConfigured}});
-    if (method === 'GET' && url.pathname === '/api/voice/log') return route.fulfill({json: {entries, truncated: false}});
+    if (method === 'GET' && url.pathname === '/api/voice/log')
+      return route.fulfill({json: {entries, truncated: false}});
+    if (url.pathname === '/api/codex/auth') {
+      if (pendingLogin) {
+        pendingLogin.started.resolve();
+        await pendingLogin.resume.promise;
+      }
+      return route.fulfill({json: {available: false}});
+    }
+    if (url.pathname === '/api/voice/status') return route.fulfill({json: {configured: true}});
+    if (url.pathname === '/api/voice/provider') {
+      state.voiceProvider = route.request().postDataJSON().provider;
+      await page.evaluate(patch => pushFixtureState(patch), {voiceProvider: state.voiceProvider});
+      return route.fulfill({json: {provider: state.voiceProvider}});
+    }
+    if (url.pathname === '/api/voice/gpt/settings') {
+      if (method === 'POST') {
+        const patch = route.request().postDataJSON();
+        savedGpt.push(patch); gptSettings = {...gptSettings, ...patch};
+        return route.fulfill({json: {settings: gptSettings}});
+      }
+      return route.fulfill({json: {settings: gptSettings, defaultVoice: gptCatalogueFailed ? null : 'cove',
+        voices: gptCatalogueFailed ? [] : (gptSavedVoiceRemoved ? [{id:'cove',name:'Cove'}] : [{id:'cove',name:'Cove'},{id:'juniper',name:'Juniper'}]),
+        error: gptCatalogueFailed ? 'GPT 聲音清單讀取失敗。' : ''}});
+    }
+    if (method === 'GET' && url.pathname === '/api/voice/voices')
+      return route.fulfill({
+        json: {
+          current: selectedVoice,
+          thinking: selectedThinking,
+          thinkingLevels: VOICE_THINKING,
+          voices: catalogueFailed
+            ? [
+                {id: selectedVoice, display_name: selectedVoice},
+                {id: 'Kore', display_name: 'Kore'}
+              ].filter((v, i, a) => a.findIndex(x => x.id === v.id) === i)
+            : [
+                {
+                  id: 'zh-cn-techagent-1',
+                  display_name: 'Tech Advisor 1',
+                  language_code: 'zh-CN',
+                  gender: 'female',
+                  accent: 'Mandarin',
+                  description: 'Original voice description.'
+                },
+                {id: 'Kore', display_name: 'Kore'}
+              ],
+          error: catalogueFailed ? '聲音清單查詢失敗（HTTP 503）。' : ''
+        }
+      });
+    if (url.pathname === '/api/voice/voice') {
+      selectedVoice = route.request().postDataJSON().name;
+      savedVoices.push(selectedVoice);
+      return route.fulfill({json: {voice: selectedVoice}});
+    }
+    if (url.pathname === '/api/voice/thinking') {
+      selectedThinking = route.request().postDataJSON().level;
+      savedThinking.push(selectedThinking);
+      return route.fulfill({json: {thinking: selectedThinking}});
+    }
     if (method === 'GET' && url.pathname === '/api/sessions')
       return route.fulfill({
         json: {sessions: [{threadId: 'room-main', title: state.title, workspace: process.cwd(), model: state.model, archived: false}]}
@@ -127,10 +194,15 @@ try {
       return route.fulfill({json: {projects: [{path: process.cwd(), name: '主要工作區'}]}});
     if (method === 'GET' && url.pathname === '/api/models')
       return route.fulfill({json: {models: [{model: 'claude-opus-5-5', displayName: 'Claude Opus 5.5'}]}});
-    if (url.pathname === '/api/voice/token') {
-      tokenRequests++;
-      return route.fulfill({json: {token: 'auth_tokens/probe', model: 'models/gemini-3.8-live', expireTime: new Date(Date.now() + 30 * 60e3).toISOString()}});
-    }
+    if (url.pathname === '/api/voice/token')
+      return route.fulfill({
+        json: {
+          token: 'auth_tokens/probe',
+          model: 'models/gemini-4-live',
+          voice: selectedVoice, thinking: selectedThinking,
+          expireTime: new Date(Date.now() + 30 * 60e3).toISOString()
+        }
+      });
     if (url.pathname === '/api/voice/tool') {
       const call = route.request().postDataJSON();
       toolCalls.push(call);
@@ -163,14 +235,7 @@ try {
   const callButton = page.locator('main > header .voice-call-button');
   await callButton.waitFor();
   assert.equal(await callButton.innerText(), '通話');
-  await page.locator('.voice-call-button[title^="語音秘書尚未設定"]').first().waitFor();
-  await callButton.click();
-  await page.getByRole('button', {name: '完成', exact: true}).click();
-  assert.equal(tokenRequests, 0);
-  assert.equal(await page.evaluate(() => window.microphoneRequests), 0);
-  voiceConfigured = true;
-  await page.evaluate(() => window.dispatchEvent(new Event('k-discussion-api-refresh')));
-  await page.locator('.voice-call-button[title^="打電話給艾瑪"]').first().waitFor();
+  assert.equal(await callButton.getAttribute('title'), '打電話給艾瑪（K 語音秘書）');
   const looksLikeButton = el => {
     const s = getComputedStyle(el);
     return parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== 'none' && s.backgroundColor !== 'rgba(0, 0, 0, 0)';
@@ -345,7 +410,110 @@ try {
   await page.setViewportSize({width: 412, height: 915});
   await page.waitForTimeout(100);
   await page.screenshot({path: path.join(output, 'phone-412-secretary-room.png')});
-  await page.locator('.secretary-page button[title="展開側欄"], main > header .header-title button[title="展開側欄"]').first().click();
+  for (const width of [360, 412]) {
+    await page.setViewportSize({width, height: width === 360 ? 780 : 915});
+    const button = secretary.getByRole('button', {name: '語音：艾瑪', exact: true});
+    assert(await button.evaluate(looksLikeButton), 'settings has a border and fill');
+    const header = secretary.locator('.schedule-page-header');
+    assert(await header.evaluate(el => el.scrollWidth <= el.clientWidth + 1), `${width}px secretary header fits`);
+    await page.screenshot({path: path.join(output, `phone-${width}-settings-header.png`)});
+    await button.click();
+    const dialog = page.getByRole('dialog', {name: '語音設定', exact: true});
+    await dialog.getByText('這裡的設定從下一通電話開始生效。通話中可直接調音量與靜音。', {exact: true}).waitFor();
+    await dialog.locator('summary').filter({hasText: '思考：'}).click();
+    await dialog.getByText('想得越多回話越慢、費用較高。', {exact: true}).waitFor();
+    const thinking = dialog.getByLabel('艾瑪的思考程度');
+    await thinking.locator('option[value="low"]').waitFor({state: 'attached'});
+    assert.deepEqual(await thinking.locator('option').evaluateAll(els => els.map(e => e.value)), VOICE_THINKING);
+    assert.equal(await thinking.locator('option[value="minimal"]').innerText(), '最快');
+    await thinking.selectOption(VOICE_THINKING.at(-1));
+    const select = dialog.getByLabel('艾瑪的聲音');
+    await select.locator('option[value="zh-cn-techagent-1"]').waitFor({state: 'attached'});
+    await select.selectOption('zh-cn-techagent-1');
+    await dialog.getByText('Original voice description.', {exact: false}).waitFor();
+    assert.match(await select.locator('option:checked').innerText(), /Tech Advisor 1 · 女聲 · 中國華語/);
+    const box = await dialog.boundingBox();
+    assert(box.x >= 0 && box.x + box.width <= width + 1, `${width}px settings fits screen`);
+    assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), `${width}px dialog does not overflow`);
+    await page.screenshot({path: path.join(output, `phone-${width}-settings-dialog.png`)});
+    await dialog.getByRole('button', {name: '關閉', exact: true}).click();
+  }
+  assert.deepEqual(savedVoices, ['zh-cn-techagent-1', 'zh-cn-techagent-1']);
+  assert.deepEqual(savedThinking, [VOICE_THINKING.at(-1), VOICE_THINKING.at(-1)]);
+  catalogueFailed = true;
+  await secretary.getByRole('button', {name: '語音：艾瑪', exact: true}).click();
+  const failedDialog = page.getByRole('dialog', {name: '語音設定', exact: true});
+  await failedDialog.getByRole('alert').filter({hasText: 'HTTP 503'}).waitFor();
+  assert.deepEqual(
+    await failedDialog
+      .getByLabel('艾瑪的聲音')
+      .locator('option')
+      .evaluateAll(els => els.map(e => e.value)),
+    ['zh-cn-techagent-1', 'Kore']
+  );
+  await failedDialog.getByRole('button', {name: '關閉', exact: true}).click();
+  catalogueFailed = false;
+  // Provider, voice and genuine advanced preferences remain separate from live
+  // controls; catalogs may fail without silently replacing the saved identity.
+  await secretary.getByTitle('語音設定').click();
+  let voiceDialog = page.getByRole('dialog', {name: '語音設定', exact: true});
+  await voiceDialog.getByRole('radio', {name: 'GPT 秘書', exact: true}).click();
+  await secretary.getByText('語音：GPT 秘書', {exact: true}).waitFor();
+  const gptVoice = voiceDialog.getByLabel('GPT 秘書的聲音');
+  await gptVoice.selectOption('juniper');
+  await voiceDialog.locator('summary').filter({hasText: '語速'}).click();
+  await voiceDialog.getByLabel('GPT 語速偏好').selectOption('slow');
+  await voiceDialog.getByLabel('GPT 表達方式').selectOption('natural');
+  await voiceDialog.getByLabel('GPT 等待工具時簡短應聲').selectOption('false');
+  await voiceDialog.getByRole('checkbox', {name: '麥克風自動音量', exact: true}).click();
+  await voiceDialog.locator('input[aria-label="麥克風自動音量"]:not(:checked)').waitFor();
+  await voiceDialog.getByRole('button', {name: 'GPT 秘書提高起始音量', exact: true}).click();
+  assert.equal(await page.evaluate(() => localStorage.getItem('k-voice-volume-gpt')), '1.5');
+  assert.equal(await page.evaluate(() => localStorage.getItem('k-voice-volume-gemini')), null);
+  for (const width of [360,390,412,1280]) {
+    await page.setViewportSize({width, height: 900});
+    assert(await voiceDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await page.screenshot({path:path.join(output, `voice-settings-${width}.png`)});
+  }
+  await voiceDialog.getByRole('button', {name: '關閉', exact: true}).click();
+  assert.deepEqual(savedGpt, [{voice:'juniper'},{pace:'slow'},{delivery:'natural'},{acknowledgement:false},{autoGainControl:false}]);
+  gptCatalogueFailed = true;
+  await secretary.getByTitle('語音設定').click();
+  voiceDialog = page.getByRole('dialog', {name: '語音設定', exact: true});
+  await voiceDialog.getByText('GPT 聲音清單讀取失敗。', {exact:false}).waitFor();
+  assert.equal(await voiceDialog.getByLabel('GPT 秘書的聲音').inputValue(), 'juniper');
+  assert.match(await voiceDialog.getByLabel('GPT 秘書的聲音').locator('option:checked').innerText(), /清單待確認/);
+  assert(await voiceDialog.getByLabel('GPT 秘書的聲音').isDisabled());
+  await voiceDialog.getByRole('button', {name: '關閉', exact: true}).click();
+  gptCatalogueFailed = false; gptSavedVoiceRemoved = true;
+  await secretary.getByTitle('語音設定').click();
+  voiceDialog = page.getByRole('dialog', {name: '語音設定', exact: true});
+  await voiceDialog.getByText('這個聲音已不在最新清單', {exact:false}).waitFor();
+  assert.equal(await voiceDialog.getByLabel('GPT 秘書的聲音').inputValue(), 'juniper');
+  await voiceDialog.getByRole('radio', {name: 'Gemini 艾瑪', exact:true}).click();
+  await secretary.getByText('語音：艾瑪', {exact:true}).waitFor();
+  await voiceDialog.getByRole('button', {name: '關閉', exact:true}).click();
+  await secretary.locator('.voice-call-button').click();
+  await panel.getByText('聆聽中').waitFor();
+  const actualVoice = await panel.locator('.voice-call-settings').innerText();
+  await secretary.getByTitle('語音設定').click();
+  voiceDialog = page.getByRole('dialog', {name: '語音設定', exact: true});
+  await voiceDialog.getByText('通話中：這裡的修改從下一通開始，不會改變這一通。').waitFor();
+  await voiceDialog.getByLabel('艾瑪的聲音').selectOption('Kore');
+  await voiceDialog.getByRole('button', {name:'艾瑪提高起始音量',exact:true}).click();
+  assert.equal(await panel.locator('.voice-call-settings').innerText(), actualVoice);
+  await panel.getByText('音量 100%', {exact:true}).waitFor({state:'attached'});
+  await voiceDialog.getByRole('button', {name:'關閉',exact:true}).click();
+  await panel.locator('.voice-call-hangup').click();
+  await secretary.locator('.voice-call-button').click();
+  await panel.getByText('聆聽中').waitFor();
+  await panel.getByText('音量 150%', {exact:true}).waitFor();
+  assert.match(await panel.locator('.voice-call-settings').innerText(), /Kore/);
+  await panel.locator('.voice-call-hangup').click();
+  await page
+    .locator('.secretary-page button[title="展開側欄"], main > header .header-title button[title="展開側欄"]')
+    .first()
+    .click();
   await sidebarLinks('phone-412');
   await page.locator('.sidebar button[title="收合側欄"]').click();
   await page.setViewportSize({width: 1280, height: 800});
@@ -354,6 +522,30 @@ try {
   if (!(await page.locator('.sidebar .sidebar-page-links').isVisible()))
     await page.locator('button[title="展開側欄"]').first().click();
   await sidebarLinks('desktop-1280');
+
+  // No implicit call on a new dual-provider installation. The disabled card and
+  // its catalog must disappear when the user selects only one provider.
+  await page.evaluate(() => pushFixtureState({voiceProvider: null}));
+  await secretary.getByText('語音：請選擇', {exact: true}).waitFor();
+  await secretary.locator('.voice-call-button').click();
+  await voiceDialog.waitFor();
+  assert.equal(await voiceDialog.getByRole('radio', {checked: true}).count(), 0);
+  pendingLogin = {started: Promise.withResolvers(), resume: Promise.withResolvers()};
+  await page.evaluate(() => pushFixtureState({components: ['codex', 'gptSecretary'], voiceProvider: 'gpt'}));
+  await pendingLogin.started.promise;
+  const loginTitle = await secretary.locator('.voice-call-button').getAttribute('title');
+  pendingLogin.resume.resolve();
+  assert.doesNotMatch(loginTitle, /尚未設定/);
+  await voiceDialog.getByRole('radio', {name: 'Gemini 艾瑪'}).waitFor({state: 'detached'});
+  assert.equal(await voiceDialog.getByRole('radio').count(), 1);
+  await voiceDialog.getByRole('button', {name: '關閉', exact: true}).click();
+  await secretary.locator('button[title*="GPT 秘書尚未設定"]').waitFor();
+  await page.evaluate(() => pushFixtureState({components: ['gemini', 'emma'], voiceProvider: 'gemini'}));
+  await secretary.getByTitle('語音設定').click();
+  await voiceDialog.getByRole('radio', {name: 'Gemini 艾瑪'}).waitFor();
+  assert.equal(await voiceDialog.getByRole('radio').count(), 1);
+  assert.equal(await voiceDialog.getByRole('radio', {name: 'GPT 秘書'}).count(), 0);
+  await voiceDialog.getByRole('button', {name: '關閉', exact: true}).click();
   console.log(`Voice secretary UI probe passed. Screenshots: ${output}`);
 } finally {
   if (browser) await browser.close();

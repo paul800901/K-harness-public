@@ -779,7 +779,11 @@ export function createUnifiedController(options) {
   };
   api.send = async ({followUpMode, ...data}) => {
     if (changing) throw Object.assign(Error('正在切換對話。'), {notSent: true});
-    if (active.state.busy || queue.state.queuedMessages.length) {
+    if (
+      active.state.busy ||
+      (active.state.status === 'completed' && active.state.completionPending) ||
+      queue.state.queuedMessages.length
+    ) {
       if (!data.text?.trim() && !data.attachmentIds?.length && roomNotes?.pending(active.state.threadId).length)
         throw Object.assign(
           Error('工作進行中或仍有待送訊息；協調訊息會隨下一則送出帶入，請輸入文字排隊或等工作結束。'),

@@ -261,7 +261,10 @@ const reads = new Set([
   '/api/schedules',
   '/api/self-update',
   '/api/voice/log',
-  '/api/voice/status'
+  '/api/voice/status',
+  '/api/voice/voices',
+  '/api/voice/gpt/settings',
+  '/api/external-assistants'
 ]);
 const writes = new Set([
   '/api/codex/login',
@@ -311,6 +314,12 @@ const writes = new Set([
   '/api/schedules/update',
   '/api/schedules/remove',
   '/api/self-update',
+  '/api/external-assistants/remove',
+  '/api/voice/provider',
+  '/api/voice/gpt',
+  '/api/voice/gpt/settings',
+  '/api/voice/voice',
+  '/api/voice/thinking',
   '/api/voice/token',
   '/api/voice/tool',
   '/api/voice/log',

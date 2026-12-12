@@ -9,12 +9,13 @@ import {
   HISTORY_LIMIT,
   NEW_ROOM_PERMISSIONS,
   SECRETARY_VOICE,
+  VOICE_THINKING,
   taiwanText
 } from '../src/voice-secretary.mjs';
 import {SECRETARY_NAME} from '../shared/voice-secretary-name.mjs';
 import {createConversationController} from '../src/conversation-controller.mjs';
 import {saveMainSession} from '../src/main-sessions.mjs';
-import {startDesktop} from '../src/desktop-server.mjs';
+import {startConfiguredDesktop as startDesktop} from './configured-desktop.mjs';
 import {remoteRouteAllowed} from '../src/remote-access.mjs';
 import {scratchBase} from './scratch.mjs';
 
@@ -422,7 +423,7 @@ test('the token locks every setup field except resumption and fences history fro
   // A long history is cut by whole entries at the limit, newest kept.
   for (let i = 0; i < 40; i++) await voice.log({callId: 'call-history', seq: i, role: 'owner', text: `第${i}段` + '話'.repeat(300)});
   const result = await voice.token();
-  assert.deepEqual(Object.keys(result).sort(), ['expireTime', 'model', 'token']);
+  assert.deepEqual(Object.keys(result).sort(), ['expireTime', 'model', 'thinking', 'token', 'voice']);
   assert.equal(result.token, 'auth_tokens/fake');
   const [{url, options, body}] = calls;
   assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/auth_tokens');
@@ -450,6 +451,8 @@ test('the token locks every setup field except resumption and fences history fro
   );
   // Without the person's own settings file there is no web search (Google bills it separately).
   assert.equal(body.bidiGenerateContentSetup.tools.length, 1);
+  assert.equal(body.bidiGenerateContentSetup.model, 'models/gemini-4-live');
+  assert.match(body.bidiGenerateContentSetup.systemInstruction.parts[0].text, /口譯期間/);
   assert.equal(body.bidiGenerateContentSetup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, SECRETARY_VOICE);
   const text = body.bidiGenerateContentSetup.systemInstruction.parts[0].text;
   assert.match(text, /不構成這次送出的授權/);
@@ -465,11 +468,13 @@ test('the token locks every setup field except resumption and fences history fro
   connections.rows = [];
   assert.equal(await voice.configured(), false);
   await assert.rejects(voice.token(), /尚未設定 Gemini 語音金鑰/);
+  assert.match((await voice.voices()).error, /尚未設定 Gemini 語音金鑰/);
   connections.rows = [
     {id: 'a'.repeat(32), baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', keyConfigured: true},
     {id: 'b'.repeat(32), baseUrl: 'https://generativelanguage.googleapis.com/v1beta', keyConfigured: true}
   ];
   await assert.rejects(voice.token(), /多組/);
+  assert.match((await voice.voices()).error, /找到多組 Gemini/);
   assert.equal(await voice.configured(), false);
   connections.rows = [{baseUrl: 'https://generativelanguage.googleapis.com', keyConfigured: false}];
   assert.equal(await voice.configured(), false);
@@ -551,15 +556,32 @@ test('the conversation controller relays through the schedule send path and repo
     const {entries} = await cc.voice.entries();
     assert.equal(entries.find(e => e.kind === 'report')?.text, '帳查好了');
     assert(cc.state.voiceRevision > before);
+    // An external assistant (外接助理) takes the same send path under its own name, outside the secretary room.
+    const muse = await cc.externalAssistant('Muse').tool({name: 'room_send', args: {threadId: 'room-target', text: '順便看排程'}}, 'external');
+    assert.equal(muse.status, 'sent');
+    assert(target.state.messages.at(-1).text.startsWith(relayMarker(muse.code, 'Muse 轉達')));
+    assert(!(await cc.voice.entries()).entries.some(e => e.code === muse.code));
+    assert.match(await readFile(path.join(root, '.runtime/external-assistants/Muse.jsonl'), 'utf8'), new RegExp(muse.code));
   } finally {
     await cc.close();
   }
 });
 
-test('voice routes are exact on the phone, token takes no input, and CSP opens only the Gemini socket', async () => {
-  for (const route of ['/api/voice/token', '/api/voice/tool', '/api/voice/log'])
+test('voice routes are exact on the phone, token accepts call preferences, and CSP opens only the Gemini socket', async () => {
+  for (const route of [
+    '/api/voice/token',
+    '/api/voice/tool',
+    '/api/voice/log',
+    '/api/voice/voice',
+    '/api/voice/thinking'
+  ])
     assert.equal(remoteRouteAllowed('POST', route), true, route);
   assert.equal(remoteRouteAllowed('GET', '/api/voice/log'), true);
+  assert.equal(remoteRouteAllowed('GET', '/api/voice/voices'), true);
+  assert.equal(remoteRouteAllowed('POST', '/api/voice/voices'), false);
+  assert.equal(remoteRouteAllowed('GET', '/api/voice/voice'), false);
+  assert.equal(remoteRouteAllowed('GET', '/api/voice/thinking'), false);
+  assert.equal(remoteRouteAllowed('POST', '/api/voice/thinking/x'), false);
   for (const route of ['/api/voice', '/api/voice/', '/api/voice/send', '/api/voice/token/x'])
     assert.equal(remoteRouteAllowed('POST', route), false, route);
   assert.equal(remoteRouteAllowed('GET', '/api/voice/token'), false);
@@ -570,7 +592,10 @@ test('voice routes are exact on the phone, token takes no input, and CSP opens o
     historyVersion: {},
     async close() {},
     voice: {
-      token: async () => (seen.push('token'), {token: 't', model: 'm', expireTime: 'e'}),
+      token: async data => (seen.push(['token', data]), {token: 't', model: 'm', expireTime: 'e'}),
+      setVoice: async name => (seen.push(['voice', name]), name),
+      setThinking: async level => (seen.push(['thinking', level]), level),
+      voices: async () => ({voices: [{id: 'Kore'}], current: 'Kore', error: ''}),
       tool: async data => (seen.push(['tool', data]), {rooms: []}),
       log: async data => (seen.push(['log', data]), {saved: true}),
       entries: async () => ({entries: [], truncated: false})
@@ -590,12 +615,28 @@ test('voice routes are exact on the phone, token takes no input, and CSP opens o
     assert.equal(log.status, 200);
     const csp = log.headers.get('content-security-policy');
     assert.match(csp, /connect-src 'self' wss:\/\/generativelanguage\.googleapis\.com;/);
+    assert.equal((await post('/api/voice/token', {})).status, 400);
+    assert.equal((await post('/api/voice/provider', {provider: 'gemini'})).status, 200);
     assert.equal((await post('/api/voice/token', {})).status, 200);
     assert.equal((await post('/api/voice/token', {model: 'other'})).status, 400);
+    assert.equal((await post('/api/voice/token', {voice: 'Kore', thinking: 'low'})).status, 200);
+    assert.equal((await post('/api/voice/thinking', {level: 'low'})).status, 200);
+    assert.equal((await post('/api/voice/thinking', {level: 'low', extra: true})).status, 400);
     assert.equal((await post('/api/voice/tool', {name: 'room_list', args: {}})).status, 200);
     assert.equal((await post('/api/voice/log', {callId: 'c', seq: 0, role: 'owner', text: 'x'})).status, 200);
     assert.equal((await post('/api/voice/other', {})).status, 404);
-    assert.deepEqual(seen.map(s => (Array.isArray(s) ? s[0] : s)), ['token', 'tool', 'log']);
+    assert.equal((await post('/api/voice/token', {voice: 'Kore'})).status, 200);
+    assert.equal((await post('/api/voice/voice', {name: 'Kore'})).status, 200);
+    assert.equal((await post('/api/voice/voice', {name: 'Kore', extra: true})).status, 400);
+    assert.equal((await fetch(app.origin + '/api/voice/voices', {headers: {cookie}})).status, 200);
+    assert.deepEqual(
+      seen.map(s => s[0]),
+      ['token', 'token', 'thinking', 'tool', 'log', 'token', 'voice']
+    );
+    assert.deepEqual(
+      seen.filter(s => s[0] === 'token').map(s => s[1]),
+      [{}, {voice: 'Kore', thinking: 'low'}, {voice: 'Kore'}]
+    );
   } finally {
     await app.close();
   }

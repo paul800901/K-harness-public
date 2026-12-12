@@ -165,7 +165,8 @@ export async function officialCoreRelease(provider, {signal, arch = process.arch
       url = field('path'),
       digest = field('sha512');
     if (!VERSION.test(version ?? '')) throw Error('官方 DeepSeek Harness 版本資料無效。');
-    if (!/^https:\/\/download\.deepseek\.com\/dsh-desk\/bin\/win-x64\/[\w.-]+\.exe$/u.test(url ?? ''))
+    // Since 2026-11 the feed points into a channel folder (bin/win-x64/stable/…).
+    if (!/^https:\/\/download\.deepseek\.com\/dsh-desk\/bin\/win-x64\/(?:[\w-]+\/)?[\w.-]+\.exe$/u.test(url ?? ''))
       throw Error('官方 DeepSeek Harness 下載位置無效。');
     return {
       version,

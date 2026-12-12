@@ -137,6 +137,31 @@ async function body(response) {
   return JSON.parse(data || text);
 }
 
+test('closing a settled worker bridge releases the native client still waiting for a list response', async () => {
+  const {bridge} = fixture();
+  const reading = Promise.withResolvers(), finishRead = Promise.withResolvers();
+  bridge.list = () => {
+    reading.resolve();
+    return finishRead.promise;
+  };
+  const gateway = await createLunaGateway({bridge});
+  const {url, headers} = gateway.mcpConfig.mcpServers.k_luna;
+  const read = post(url, headers.Authorization.slice(7), {
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: {name: 'luna_list', arguments: {}}
+  }).then(body).then(() => 'delivered', () => 'disconnected');
+  await reading.promise;
+  // Let the old gateway drain normally on failure so the test never strands a client or server.
+  const release = setTimeout(() => finishRead.resolve([]), 2000);
+  try {
+    await gateway.close();
+    assert.equal(await read, 'disconnected');
+  } finally {
+    clearTimeout(release);
+    finishRead.resolve([]);
+    await gateway.close();
+  }
+});
+
 test('main-conversation MCP exposes distinct fresh and history-branch tools with fixed modes', async () => {
   const f = fixture(),
     seen = [],

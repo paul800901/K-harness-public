@@ -27,6 +27,7 @@
 .usage-bar{grid-column:1/-1;display:block;height:3px;border-radius:2px;background:var(--k-line);overflow:hidden}.usage-bar>span{display:block;height:100%;border-radius:2px;background:var(--k-ink-3)}.usage-bar.warning>span{background:var(--k-warn)}
 .usage-sub{grid-column:1/-1;min-width:0;color:var(--k-ink-3);text-align:left;line-height:1.4}
 .usage-summary .usage-values>span{white-space:nowrap}
+.usage-summary .usage-sub .usage-nowrap{white-space:nowrap}
 /* Fold: the card starts as its title only; the corner chevron folds it again. */
 .usage-compact{position:relative}.usage-summary.usage-folded{display:flex;align-items:center;justify-content:space-between;min-height:44px}.usage-folded>.usage-label{margin:0}
 .usage-fold{position:absolute;top:2px;right:2px;display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;color:var(--k-ink-3)}.usage-fold>svg{transform:rotate(180deg)}

@@ -101,6 +101,11 @@ export function createConversationController({
     });
   };
   let roomSchedules, voiceSecretary;
+  const externalAssistants = new Map(); // name -> its own secretary-tool instance, created on first use
+  // Relay replies are tracked by the secretary and by every external assistant.
+  const observeRelays = (threadId, getState) => {
+    for (const relays of [voiceSecretary, ...externalAssistants.values()]) relays?.observe(threadId, getState);
+  };
   let accountChanging = false;
   const requireAccountStable = () => {
     if (accountChanging)
@@ -300,7 +305,7 @@ export function createConversationController({
             // Only a fully opened room is checked: while opening or reconnecting its history and queue are partial.
             const id = controller.state.threadId;
             if (id && rooms.get(id) === controller && !locked.has(controller))
-              voiceSecretary?.observe(id, () => projected(controller));
+              observeRelays(id, () => projected(controller));
           }
           onChange();
         }
@@ -445,7 +450,7 @@ export function createConversationController({
       rooms.set(controller.state.threadId, controller);
       openedOrder.set(controller, ++openSequence);
       // A room opened after a restart may already hold the reply to a relay.
-      voiceSecretary?.observe(controller.state.threadId, () => projected(controller));
+      observeRelays(controller.state.threadId, () => projected(controller));
     }
   };
   const workerRows = async controller => {
@@ -1292,32 +1297,49 @@ export function createConversationController({
   };
   // The voice secretary relays through the same send path; its result wording and notes live in its module.
   let voiceRevision = 0;
+  // The secretary's room tools, shared with the external assistants; fromThreadId/fromTitle name who left a note.
+  const secretaryRooms = (fromThreadId, fromTitle) => ({
+    list: async () => (await roomTools.list()).rooms,
+    session: async threadId => (await listMainSessions(root, {threadId})).sessions[0] ?? null,
+    async read(threadId) {
+      if (closing) throw Error('K 正在關閉。');
+      const session = (await listMainSessions(root, {threadId})).sessions[0];
+      if (!session || session.archived) throw Error('找不到這個聊天室或已封存。');
+      return projected(await openInBackground(threadId, session));
+    },
+    peek: threadId => (ownRoom(threadId) ? projected(ownRoom(threadId)) : null),
+    send: sendScheduled,
+    create: createInBackground,
+    workspaces: async () => (await listProjects(root, (await listMainSessions(root)).sessions)).projects,
+    models: async () => (await api.models()).models,
+    note: (threadId, text) => roomNotes.add(threadId, {fromThreadId, fromTitle, fromProvider: null, text})
+  });
   voiceSecretary = createVoiceSecretary({
+    enabled: (source = 'emma') => options.componentEnabled?.(source === 'gpt' ? 'gptSecretary' : 'emma') !== false,
     root,
     connections: discussionApi,
-    enabled: () => options.componentEnabled?.('emma') !== false,
-    rooms: {
-      list: async () => (await roomTools.list()).rooms,
-      session: async threadId => (await listMainSessions(root, {threadId})).sessions[0] ?? null,
-      async read(threadId) {
-        if (closing) throw Error('K 正在關閉。');
-        const session = (await listMainSessions(root, {threadId})).sessions[0];
-        if (!session || session.archived) throw Error('找不到這個聊天室或已封存。');
-        return projected(await openInBackground(threadId, session));
-      },
-      peek: threadId => (ownRoom(threadId) ? projected(ownRoom(threadId)) : null),
-      send: sendScheduled,
-      create: createInBackground,
-      workspaces: async () => (await listProjects(root, (await listMainSessions(root)).sessions)).projects,
-      models: async () => (await api.models()).models,
-      note: (threadId, text) =>
-        roomNotes.add(threadId, {fromThreadId: 'k-voice-secretary', fromTitle: 'K 語音秘書', fromProvider: null, text})
-    },
+    rooms: secretaryRooms('k-voice-secretary', 'K 語音秘書'),
     onChange: () => {
       voiceRevision++;
       if (!closing) onChange();
     }
   });
+  // External assistants (外接助理, e.g. Muse) reach the same tools through K's MCP entry, each under its own
+  // relay label and log, outside the secretary room: no room page, no notes (they keep their own memory).
+  const externalAssistant = name => {
+    if (!externalAssistants.has(name))
+      externalAssistants.set(
+        name,
+        createVoiceSecretary({
+          root,
+          rooms: secretaryRooms(`k-external-assistant:${name}`, name),
+          logFile: path.join('.runtime', 'external-assistants', `${name}.jsonl`),
+          relayLabel: `${name} 轉達`,
+          relayNote: `${name} 的轉達`
+        })
+      );
+    return externalAssistants.get(name);
+  };
   // The schedule page refetches when this changes instead of polling.
   let scheduleRevision = 0;
   roomSchedules = createRoomSchedules({
@@ -1335,6 +1357,7 @@ export function createConversationController({
     // Internal handle for tests and diagnostics; AI tools reach schedules through roomTools.
     schedules: roomSchedules,
     voice: voiceSecretary,
+    externalAssistant,
     concurrentConversations: true,
     async withAccountChange(provider, change) {
       requireAccountStable();
@@ -1551,7 +1574,7 @@ export function createConversationController({
         const result = await controller.metadata(data);
         if (data.archived) {
           attention.forget(data.threadId);
-          void voiceSecretary.archived(data.threadId).catch(() => {});
+          for (const relays of [voiceSecretary, ...externalAssistants.values()]) void relays.archived(data.threadId).catch(() => {});
         }
         return result;
       } finally {
@@ -1702,7 +1725,7 @@ export function createConversationController({
       }
       // Stopped only once every room closed, so a failed close keeps schedules running.
       await roomSchedules.close();
-      await voiceSecretary.close();
+      await Promise.all([voiceSecretary, ...externalAssistants.values()].map(relays => relays.close()));
       rooms.clear();
       controllers.clear();
     }

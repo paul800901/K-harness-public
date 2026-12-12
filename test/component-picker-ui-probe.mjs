@@ -64,6 +64,15 @@ try {
   assert.equal(await picker.getByRole('checkbox', {name: '手機遠端'}).isChecked(), true);
   await picker.getByRole('checkbox', {name: '手機遠端'}).uncheck();
   assert.equal(await picker.getByRole('checkbox', {name: 'Android App', exact: true}).isChecked(), false);
+  const gpt = picker.getByRole('checkbox', {name: 'GPT 秘書', exact: true});
+  const codex = picker.getByRole('checkbox', {name: 'Codex', exact: true});
+  assert.equal(await gpt.isChecked(), false);
+  assert.equal(await picker.getByRole('checkbox', {name: '外接助理（Muse／MCP）'}).isChecked(), false);
+  await gpt.check();
+  assert.equal(await codex.isChecked(), true);
+  assert.equal(await picker.getByRole('checkbox', {name: '語音秘書艾瑪'}).isChecked(), false);
+  await codex.uncheck();
+  assert.equal(await gpt.isChecked(), false);
   await picker.getByRole('checkbox', {name: 'Gemini（Antigravity）'}).check();
   await picker.getByRole('button', {name: '下一步'}).click();
   const next = page.getByRole('dialog', {name: '完成設定'});

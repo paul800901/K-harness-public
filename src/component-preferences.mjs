@@ -1,7 +1,7 @@
 import path from 'node:path';
 import {readFile, readdir, stat} from 'node:fs/promises';
 import {atomicWrite} from './atomic-write.mjs';
-import {componentIds, validateComponents} from '../shared/components.mjs';
+import {legacyComponents, validateComponents} from '../shared/components.mjs';
 
 async function ifPresent(operation, fallback) {
   try {
@@ -24,16 +24,16 @@ export async function createComponentPreferences(root) {
         (await ifPresent(stat(path.join(directory, 'sidebar-preferences.json')), null)) ||
         (await ifPresent(readdir(path.join(directory, 'main-sessions')), [])).some(name => name.endsWith('.json'));
       await atomicWrite(file, JSON.stringify({version: 1, mode: legacy ? 'all' : 'pending'}));
-      if (legacy) value = componentIds;
+      if (legacy) value = legacyComponents;
     } else {
       const record = JSON.parse(saved);
       if (record.version !== 1 || !['chosen', 'all', 'pending'].includes(record.mode)) throw Error('Invalid selection');
       if (record.mode === 'chosen') value = validateComponents(record.selected);
-      if (record.mode === 'all') value = componentIds;
+      if (record.mode === 'all') value = legacyComponents;
     }
   } catch {
     readError = '元件設定無法讀取，已保留原檔，目前顯示全部功能。';
-    value = componentIds;
+    value = legacyComponents;
   }
   let pending = Promise.resolve();
   return {

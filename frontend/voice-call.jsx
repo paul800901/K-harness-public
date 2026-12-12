@@ -1,7 +1,8 @@
 import React, {useEffect, useRef, useState, useSyncExternalStore} from 'react';
 import {Mic, MicOff, Minus, Phone, PhoneOff, Plus} from 'lucide-react';
 import {api, remoteClient} from './app-common.jsx';
-import {callSlot, microphone} from './voice-call.mjs';
+import {callSlot, microphone, startVoiceCall} from './voice-call.mjs';
+import {startGptSecretary} from './gpt-voice.mjs';
 import workletUrl from './pcm-capture-worklet.js?url&no-inline';
 import './voice-call.css';
 import {SECRETARY_NAME, SECRETARY_TITLE} from '../shared/voice-secretary-name.mjs';
@@ -12,7 +13,15 @@ export const CALL_PANEL_RESIZED = 'k-call-panel-resized';
 export const useMicrophone = () => useSyncExternalStore(microphone.subscribe, microphone.snapshot);
 
 // Volume steps; above 100% the secretary is boosted for a noisy room.
-const VOLUMES = [0.5, 0.75, 1, 1.5, 2, 3];
+export const VOLUMES = [0.5, 0.75, 1, 1.5, 2, 3];
+export function initialVoiceVolume(provider) {
+  try {
+    const volume = Number(localStorage.getItem('k-voice-volume-' + provider));
+    return VOLUMES.includes(volume) ? volume : 1;
+  } catch {
+    return 1;
+  }
+}
 const PHASE = {
   connecting: '連線中…',
   listening: '聆聽中',
@@ -23,32 +32,41 @@ const PHASE = {
 };
 
 // One call at a time for the whole page; hanging up (or leaving the page) ends it for good.
-export function useVoiceCall(enabled = true) {
+export function useVoiceCall(provider, available, emmaEnabled, gptEnabled, online, settingsOpen) {
   const [view, setView] = useState(null);
   const [configured, setConfigured] = useState(null);
   useEffect(() => {
-    if (!enabled) return;
+    const gpt = provider === 'gpt';
+    if (!online || !provider || settingsOpen || (gpt ? !available : !emmaEnabled)) {
+      setConfigured(null);
+      return;
+    }
+    setConfigured(null);
     let generation = 0;
     const refresh = async () => {
       const current = ++generation;
       try {
-        const result = await api('voice/status');
-        if (current === generation) setConfigured(typeof result.configured === 'boolean' ? result.configured : null);
+        const result = await api(gpt ? 'codex/auth' : 'voice/status');
+        const status = gpt ? result.available : result.configured;
+        if (current === generation) setConfigured(typeof status === 'boolean' ? status : null);
       } catch {
         if (current === generation) setConfigured(null);
       }
     };
     void refresh();
-    window.addEventListener('k-discussion-api-refresh', refresh);
-    window.addEventListener('focus', refresh);
+    if (!gpt) {
+      window.addEventListener('k-discussion-api-refresh', refresh);
+      window.addEventListener('focus', refresh);
+    }
     return () => {
       generation++;
       window.removeEventListener('k-discussion-api-refresh', refresh);
       window.removeEventListener('focus', refresh);
     };
-  }, [enabled]);
+  }, [online, emmaEnabled, provider, available, settingsOpen]);
   // Only the call in the slot may update the view; a late result from an earlier call is dropped.
-  const [slot] = useState(() => callSlot(setView));
+  const [slot] = useState(() => callSlot(setView, options => options.provider === 'gpt'
+    ? startGptSecretary({...options, mic: microphone}) : startVoiceCall(options)));
   useEffect(() => () => slot.hangUp(), [slot]);
   // An ended call closes by itself; what was sent stays in the secretary room. Only a problem stays to be read.
   useEffect(() => {
@@ -56,9 +74,10 @@ export function useVoiceCall(enabled = true) {
   }, [view, slot]);
   return {
     view,
-    configured,
     active: !!view && !view.ended,
-    start: () => slot.start({request: api, workletUrl}),
+    provider, available, emmaEnabled, gptEnabled,
+    configured: provider === 'gpt' ? (available ? configured : false) : provider === 'gemini' ? configured : false,
+    start: () => slot.start({request: api, workletUrl, provider, volume: initialVoiceVolume(provider)}),
     hangUp: () => slot.hangUp(),
     control: (name, value) => slot.control(name, value),
     dismiss: () => slot.dismiss()
@@ -78,9 +97,13 @@ export function CallButton({call, online}) {
           ? '聽寫進行中，結束後才能通話'
           : call.active
             ? '通話中，按這裡掛斷'
-            : call.configured === false
-              ? '語音秘書尚未設定。請在電腦的「設定 → API 連線」設定自己的 Gemini Live 金鑰。'
-              : `打電話給${SECRETARY_NAME}（K 語音秘書）。首次使用請在設定連接自己的 Gemini Live 金鑰。`
+            : !call.provider
+              ? '請在秘書室選擇下一通要用的秘書。'
+              : call.configured === false
+                ? call.provider === 'gpt'
+                  ? 'GPT 秘書尚未設定，請啟用 Codex 並使用自己的 ChatGPT 訂閱登入。'
+                  : '語音秘書尚未設定。請在電腦的「設定 → API 連線」設定自己的 Gemini Live 金鑰。'
+                : `打電話給${call.provider === 'gpt' ? 'GPT 秘書' : SECRETARY_NAME}（K 語音秘書）`
       }
       onClick={() => (call.active ? call.hangUp() : call.start())}
     >
@@ -110,22 +133,24 @@ export function CallPanel({call}) {
     };
   }, [!!view]);
   if (!view) return null;
-  const phase = PHASE[view.phase] ?? view.phase;
+  const title = view.provider === 'gpt' ? 'GPT 秘書' : SECRETARY_TITLE;
+  const phase = (PHASE[view.phase] ?? view.phase).replace(SECRETARY_NAME, view.provider === 'gpt' ? 'GPT 秘書' : SECRETARY_NAME);
   return (
     <section
       ref={panel}
       className={`voice-call-panel phase-${view.phase}`}
       role="dialog"
-      aria-label={`${SECRETARY_TITLE}通話`}
+      aria-label={`${title}通話`}
     >
       <header>
-        <strong>{SECRETARY_TITLE}</strong>
+        <strong>{title}</strong>
         <span className="voice-call-status" role="status">
           <i aria-hidden="true" />
           {phase}
         </span>
       </header>
-      <div className="voice-call-cost">本次約 US${view.cost.toFixed(3)}（本機估算，以 AI Studio 為準）</div>
+      {view.voice && <div className="voice-call-settings">這通的聲音：{view.voice}{view.thinking ? ` · 思考：${{minimal: '最快', low: '低', medium: '中', high: '高'}[view.thinking] ?? view.thinking}` : ''}</div>}
+      <div className="voice-call-cost">{view.provider === 'gpt' ? '使用 Codex 訂閱額度' : `本次約 US$${view.cost.toFixed(3)}（本機估算，以 AI Studio 為準）`}</div>
       {view.lastSend && (
         <div className="voice-call-sent">
           <div className="voice-call-sent-title">
@@ -148,7 +173,7 @@ export function CallPanel({call}) {
             <span>{view.muted ? '已靜音' : '靜音'}</span>
           </button>
           {view.canAdjustVolume && (
-            <div className="voice-call-volume" role="group" aria-label={`${SECRETARY_NAME}音量`}>
+            <div className="voice-call-volume" role="group" aria-label={`${view.provider === 'gpt' ? 'GPT 秘書' : SECRETARY_NAME}音量`}>
               <button
                 type="button"
                 title="小聲一點"
