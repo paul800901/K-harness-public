@@ -30,7 +30,10 @@
 | GPT 聽寫 | 選取 Codex 與聽寫元件，完成自己的 Codex 官方訂閱登入，在「設定 → 聽寫」選 GPT 辨識。偏好存在 K 私有狀態的 `.runtime/dictation-provider`，與本機引擎設定分開。不需安裝 Python 或模型；用一句話測試並核對草稿後，才可確認此帳號能使用。錄音送往 OpenAI，用量依帳號。 |
 | K 專用瀏覽器 | 在電腦上執行 `scripts/Setup-K-Browser.ps1` 設定自己的 Chrome；需要無痕操作時，在該擴充功能的詳細資料中勾選允許無痕模式。 |
 | 桌面控制 | 使用者自行安裝 Windows-MCP，將其程式位置以 `executable` 寫入 K 私有狀態內的 `.runtime/desktop-control.json`。此工具只提供給具備完整存取權的主對話。 |
-| 語音秘書 | 從「設定」查看 Gemini Live API 連線，確認由哪個帳號計費；想測通話時再開啟麥克風。Google 搜尋與工作區以外的唯讀資料夾是選用設定，寫在 K 私有狀態內的 `.runtime/voice-emma.json`，例如 `{"googleSearch": true, "readFolders": [{"name": "桌面", "path": "C:\\Users\\Example\\Desktop"}]}`。範例中的 `Example` 請換成自己的 Windows 使用者資料夾。沒有這個檔案時不搜尋，只讀已登記的工作區。下一通電話生效；搜尋的支援與費用依你的 Gemini API 方案，Google 拒絕時通話會顯示錯誤，K 不會自動重試或改用其他計費。 |
+| GPT 秘書 | 勾選 GPT 秘書與 Codex，完成訂閱登入。在秘書室選擇聲音並試說一句，核對通話紀錄。可用性依帳號與 Codex 版本。 |
+| 秘書室 | 同時選取兩位秘書時，第一次先在「語音設定」選擇下一通。兩家共用秘書室筆記和近期紀錄，通話會將這些資料與共同偏好送往所選服務。可要求秘書覆述一則測試內容，確認逐字稿和語音。 |
+| 外接助理 | 勾選後需要在電腦[配對](external-assistants.md)。預設只供本機讀取，依名稱在設定中核對及撤銷。 |
+| 語音秘書艾瑪 | 從「設定」查看 Gemini Live API 連線，確認由哪個帳號計費；想測通話時再開啟麥克風。Google 搜尋與工作區以外的唯讀資料夾是選用設定，寫在 K 私有狀態內的 `.runtime/voice-emma.json`，例如 `{"googleSearch": true, "readFolders": [{"name": "桌面", "path": "C:\\Users\\Example\\Desktop"}]}`。範例中的 `Example` 請換成自己的 Windows 使用者資料夾。沒有這個檔案時不搜尋，只讀已登記的工作區。此設定只開放給艾瑪，GPT 秘書和外接助理都不能直接使用那些額外資料夾和搜尋。下一通電話生效；搜尋的支援與費用依你的 Gemini API 方案，Google 拒絕時通話會顯示錯誤，K 不會自動重試或改用其他計費。 |
 | 自架模型 | 以 K 私有狀態內的 `.runtime/gemma-main.json` 設定自己的模型。未設定的本機模型不會列在選單。 |
 
 K 桌面啟動器使用的 `K_CANDIDATE_ROOT` 是本次安裝的執行目錄；表中的「K 私有狀態」位於其中的 `vault/private-state`。設定是否存在可以檢查，完整金鑰或權杖不需要貼給 AI。
