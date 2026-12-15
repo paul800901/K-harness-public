@@ -10,7 +10,7 @@ import {redactSecrets} from './secret-redact.mjs';
 
 const requestId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u);
 const idSchema = z.strictObject({requestId});
-const taskSchema = z.strictObject({
+const processTaskSchema = z.strictObject({
   requestId,
   model: z.string().min(1).max(256).optional(),
   effort: z.string().min(1).nullable().optional(),
@@ -25,7 +25,8 @@ const taskSchema = z.strictObject({
     .max(32000)
     .refine(value => value.trim().length > 0)
 });
-const geminiTaskSchema = taskSchema.refine(
+const taskSchema = processTaskSchema.extend({audioFiles: z.array(z.string().min(1).max(1024)).min(1).optional()});
+const geminiTaskSchema = processTaskSchema.refine(
   args => args.model === undefined || /^(gemini-|antigravity:|claude-|grok-|deepseek-|api:)/.test(args.model),
   {
     message: 'GPT workers use native Codex delegation.'
@@ -475,7 +476,7 @@ function createMcpServer(
     );
   register(
     `${prefix}_start`,
-    `${processOnly ? "Start one bounded task with native subscription Gemini, Claude (including Opus / Sonnet / Haiku) or Grok, a DeepSeek Harness worker (billed to the human's DeepSeek API balance), or a read-only consult with an API model (model api:<connectionId>/<model>, only when the human explicitly asks to consult it). GPT workers use Codex native agents." : "Start one bounded task with native subscription GPT, Claude (including Opus / Sonnet / Haiku), Gemini or Grok, or a DeepSeek Harness worker (billed to the human's DeepSeek API balance)."} 依 K 共同記憶的本人分工偏好與當輪明確指定選擇模型；審查依專案規則與共同記憶，無審查管道則標示待審，不冒稱完成。模型與 effort 依這台原生目錄，無 effort 模型傳 null。唯讀不能寫檔，Claude／Gemini／Grok 唯讀也不能跑指令，DeepSeek 唯讀只能跑原生沙盒內的唯讀命令；workspace-write 寫檔不得超出工作區，Claude／Grok 不能跑指令，Gemini（工作區無 Google 連接器時）與 DeepSeek 只在原生沙盒內跑指令；完整存取可跑指令；Claude 原生核准沿用主對話。GPT 權限保持 Codex 原生模式。 ${selectionGuidance} Effort must be supported by the selected official model. ${nestedWorker ? `You are a K worker: K delivers NO completion event to you. Before your final answer, call ${prefix}_wait with timeoutMs=null for every sub-worker until it is settled, then inspect its actual results; any sub-worker still running when you finish is cancelled.` : `K automatically delivers completion to this conversation after your current turn. Do other useful work; when only waiting under an active native goal, use ${prefix}_wait with timeoutMs=null instead of ending and repeatedly restarting goal turns. Do not poll.`} The tool call returning does not prove a worker launched: dispatch=not-started + scheduling=waiting means K is waiting, not executing the task. Reuse the requestId only for the identical task.`,
+    `${processOnly ? "Start one bounded task with native subscription Gemini, Claude (including Opus / Sonnet / Haiku) or Grok, a DeepSeek Harness worker (billed to the human's DeepSeek API balance), or a read-only consult with an API model (model api:<connectionId>/<model>, only when the human explicitly asks to consult it). GPT workers use Codex native agents." : "Start one bounded task with native subscription GPT, Claude (including Opus / Sonnet / Haiku), Gemini or Grok, or a DeepSeek Harness worker (billed to the human's DeepSeek API balance)."} 依 K 共同記憶的本人分工偏好與當輪明確指定選擇模型；審查依專案規則與共同記憶，無審查管道則標示待審，不冒稱完成。模型與 effort 依這台原生目錄，無 effort 模型傳 null。唯讀不能寫檔，Claude／Gemini／Grok 唯讀也不能跑指令，DeepSeek 唯讀只能跑原生沙盒內的唯讀命令；workspace-write 寫檔不得超出工作區，Claude／Grok 不能跑指令，Gemini（工作區無 Google 連接器時）與 DeepSeek 只在原生沙盒內跑指令；完整存取可跑指令；Claude 原生核准沿用主對話。GPT 權限保持 Codex 原生模式。${processOnly ? '' : ' audioFiles 只可在使用者授權時，把本聊天室目前工作區上傳的 WAV／MP3／M4A 原檔路徑交給目錄列出 audio 的 GPT。原始錄音會傳給 OpenAI，僅寫路徑在 task 中不會傳送聲音。'} ${selectionGuidance} Effort must be supported by the selected official model. ${nestedWorker ? `You are a K worker: K delivers NO completion event to you. Before your final answer, call ${prefix}_wait with timeoutMs=null for every sub-worker until it is settled, then inspect its actual results; any sub-worker still running when you finish is cancelled.` : `K automatically delivers completion to this conversation after your current turn. Do other useful work; when only waiting under an active native goal, use ${prefix}_wait with timeoutMs=null instead of ending and repeatedly restarting goal turns. Do not poll.`} The tool call returning does not prove a worker launched: dispatch=not-started + scheduling=waiting means K is waiting, not executing the task. Reuse the requestId only for the identical task.`,
     processOnly ? geminiTaskSchema : taskSchema,
     args => bridge.start(args),
     {readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false}

@@ -115,6 +115,42 @@ test('a save queued across room loading never writes the new room rows over the 
   await queue.close();
 });
 
+test('releasing a handoff cannot send a follow-up whose first save rolled back', async t => {
+  const base = await root(), active = controller(), entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let held = true, first = true;
+  const queue = createInputQueue({root: base, getController: () => active, held: () => held});
+  await queue.load(active.state.threadId);
+  const rename = fs.rename;
+  const mock = t.mock.method(fs, 'rename', async (from, to) => {
+    if (first && to === path.join(base, '.runtime/input-queues/queue-session.json')) {
+      first = false;
+      entered.resolve();
+      await release.promise;
+      throw Object.assign(Error('enqueue failed'), {code: 'EIO'});
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    const failed = assert.rejects(queue.enqueue({text: 'unsaved'}), /enqueue failed/);
+    await entered.promise;
+    const [{id}] = queue.state.queuedMessages;
+    await assert.rejects(queue.action({action: 'send-now', id}), /交接中/);
+    held = false;
+    const sending = queue.action({action: 'send-now', id});
+    release.resolve();
+    await failed;
+    assert.equal((await sending).sent, false);
+    assert.deepEqual(active.calls, []);
+    assert.deepEqual(queue.state.queuedMessages, []);
+  } finally {
+    release.resolve();
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    await queue.close();
+  }
+});
+
 test('an enqueue behind a failed removal persists the restored row instead of a stale snapshot', async t => {
   const base = await root(),
     active = controller({busy: true}),

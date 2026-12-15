@@ -247,7 +247,23 @@ for (const [provider, model] of [
       };
       assert.equal((await c.send({text: '第二則補充', followUpMode: 'steer'})).steered, true);
       assert.deepEqual(notes.pending(id), []);
-      await c.queue({id: pendingFollowUp.id, action: 'remove'});
+      await notes.add(id, {...from, text: '立即傳送時帶入'});
+      const direct = [];
+      native.steer = async input => {
+        direct.push(input);
+        return {steered: true};
+      };
+      await c.queue({id: pendingFollowUp.id, action: 'send-now'});
+      assert.equal(direct[0].automatic, false);
+      assert.match(direct[0].text, /^第一則補充\n\nK 聊天室協調訊息.*立即傳送時帶入/s);
+      assert.deepEqual(notes.pending(id), []);
+      await notes.add(id, {...from, text: '直接插話時帶入'});
+      await assert.rejects(c.steer({text: '無效附件', attachmentIds: [42]}), {notSent: true});
+      assert.equal(notes.pending(id).length, 1);
+      await c.steer({text: '直接補充'});
+      assert.match(direct[1].text, /^直接補充\n\nK 聊天室協調訊息.*直接插話時帶入/s);
+      assert.equal(direct.length, 2);
+      assert.deepEqual(notes.pending(id), []);
       native.state.busy = false;
       native.state.status = 'completed';
 

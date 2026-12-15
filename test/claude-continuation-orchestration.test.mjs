@@ -382,7 +382,7 @@ test('Claude fresh continuation full lifecycle: accept, complete, create blank r
   }
 });
 
-test('Claude continuation cancels on failed turn, mismatched turnId settled, unexpected host crash, and stop/human input', async () => {
+test('Claude continuation cancels on failed turn, mismatched turnId settled, unexpected host crash, and stop but queues follow-ups', async () => {
   const settledEvents = [];
   const f = await createOrchestrationFixture({
     realGateway: true,
@@ -450,12 +450,15 @@ test('Claude continuation cancels on failed turn, mismatched turnId settled, une
     assert.equal((await f.receipt(id3)).status, 'cancelled');
     assert.equal(f.hostInstances.length, 3);
 
-    // Case 5: new human message cancels pending continuation.
-    await f.c.send({threadId: id3, text: '新真人訊息取消測試'});
+    // Case 5: ordinary follow-ups stay in this room. Explicit stop still cancels and pauses the queue.
+    await f.c.send({threadId: id3, text: '交接期間追問測試'});
     const gw3Reopened = f.hostInstances.at(-1).options.mcpConfig.mcpServers.k_luna;
-    const res5 = await callGatewayTool(gw3Reopened, 'conversation_create', {nextInstruction: 'should cancel on new human'});
+    const res5 = await callGatewayTool(gw3Reopened, 'conversation_create', {nextInstruction: 'remaining work'});
     assert.equal(res5.isError, false);
-    await f.c.send({threadId: id3, text: '我改變心意了'});
+    assert.equal((await f.c.send({threadId: id3, text: '請說明次數'})).queued, true);
+    assert.equal((await f.receipt(id3)).status, 'pending');
+    await f.c.stop({threadId: id3});
+    assert.equal(f.c.state.queuePaused, true);
     assert.equal((await f.receipt(id3)).status, 'cancelled');
     assert.equal(f.hostInstances.length, 4);
   } finally {

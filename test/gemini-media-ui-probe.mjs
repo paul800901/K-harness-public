@@ -12,12 +12,12 @@ const errors = [],
   cases = [];
 try {
   browser = await launchProbeBrowser();
-  for (const provider of ['gemini', 'codex', 'claude']) {
+  for (const [provider, audio] of [['gemini'], ['codex', false], ['codex', true], ['claude']]) {
     const state = {
       threadId: 'fake-' + provider,
       model: provider === 'gemini' ? 'gemini-3.1-pro' : 'fixture-model',
       modelDisplayName: 'Fixture',
-      inputModalities: provider === 'gemini' ? ['text', 'image', 'pdf', 'audio', 'video'] : ['text', 'image'],
+      inputModalities: provider === 'gemini' ? ['text', 'image', 'pdf', 'audio', 'video'] : audio ? ['text', 'image', 'audio'] : ['text', 'image'],
       status: 'ready',
       busy: false,
       messages: [],
@@ -76,14 +76,18 @@ try {
       await page.getByRole('button', {name: '移除附件 fake-audio.wav', exact: true}).waitFor();
       assert.equal(uploaded.threadId, state.threadId);
       assert.equal(uploaded.name, 'fake-audio.wav');
-      await page.screenshot({path: path.join(output, `${provider}-audio-chip.png`)});
+      const card = page.locator('.attachment-chip');
+      if (provider === 'codex')
+        await card.getByText(audio ? '送出時會將錄音傳給 OpenAI' : '此模型未列出錄音輸入，僅附檔案路徑').waitFor();
+      else assert.doesNotMatch(await card.innerText(), /送出時會將錄音傳給 OpenAI|此模型未列出錄音輸入/);
+      await page.screenshot({path: path.join(output, `${provider}${audio ? '-native' : ''}-audio-chip.png`)});
       await page.getByRole('button', {name: '移除附件 fake-audio.wav', exact: true}).click();
       await page.getByRole('button', {name: '設定', exact: true}).click();
       await page.getByText('附件說明', {exact: true}).click();
       await page.getByText(/K 不以副檔名限制一般附件/).waitFor();
       await page.getByRole('button', {name: '關閉', exact: true}).click();
     }
-    cases.push({provider, accept, passed: true});
+    cases.push({provider, audio, accept, passed: true});
     await page.close();
   }
   assert.deepEqual(errors, []);

@@ -2730,7 +2730,8 @@ export function createClaudeController({
           closing ||
           opening ||
           preparingContinuation ||
-          (automatic && (canDeliver?.() === false || state.status !== 'working' || state.goalPending || state.questions.length))
+          canDeliver?.() === false ||
+          (automatic && (state.status !== 'working' || state.goalPending || state.questions.length))
         )
           throw Object.assign(Error('目前沒有可立即送入的執行中回合。'), {notSent: true});
       };

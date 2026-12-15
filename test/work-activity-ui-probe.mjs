@@ -159,6 +159,19 @@ try {
     await shows('等待子代理回報 7 分 0 秒 · 最近活動 1 秒前');
     await update({...waiting, questions: [{id: 'q', kind: 'input', questions: []}]});
     await shows('等待你的確認');
+    await update({...base, handingOff: true, followUpMode: 'steer',
+      queuedMessages: [{id: 'pending', status: 'queued', text: '原房追問'}]});
+    await shows('新房交接中 · 追問留在原房排隊，按停止可取消交接');
+    assert.equal(await page.getByRole('button', {name: '立即送入'}).isDisabled(), true);
+    assert.equal(await page.locator('.queued-message').getByRole('button', {name: '取消'}).isEnabled(), true);
+    await page.getByRole('button', {name: '停止工作', exact: true}).waitFor();
+    await page.locator('textarea').first().fill('原房追問');
+    await page.getByRole('button', {name: '送出訊息（加入待送）'}).waitFor();
+    await page.getByRole('button', {name: '停止工作', exact: true}).waitFor();
+    await page.locator('textarea').first().fill('');
+    await update({...base, handingOff: true, continuation: {sending: true}});
+    await shows('交接已開始送出 · 等待新房確認');
+    assert.equal(await page.getByRole('button', {name: '停止工作', exact: true}).count(), 0);
     await update({...base, busy: false, status: 'completed'});
     await header.waitFor({state: 'detached'});
     assert.equal(await footer.count(), 0);
@@ -168,6 +181,32 @@ try {
     await shows('後端斷線 · 無法確認工作狀態');
     assert.equal(await page.locator('.worker-activity').textContent(), '子代理 · 狀態待確認');
     assert.equal(requests.includes('POST'), false, 'display clocks and status changes must not send/stop/replay');
+    if (width === 900) {
+      await page.setViewportSize({width: 390, height: 844});
+      await page.getByRole('button', {name: '收合側欄'}).click();
+      await update({...base, handingOff: true, followUpMode: 'steer'});
+      const saving = Promise.withResolvers();
+      await page.route('**/api/send', async route => {
+        await saving.promise;
+        await route.fulfill({json: {queued: true}});
+      });
+      await page.locator('textarea').first().fill('不取消交接');
+      await Promise.all([
+        page.waitForRequest('**/api/send'),
+        page.getByRole('button', {name: '送出訊息（加入待送）'}).click()
+      ]);
+      try {
+        const [stop] = await Promise.all([
+          page.waitForRequest('**/api/stop'),
+          page.getByRole('button', {name: '停止工作', exact: true}).click()
+        ]);
+        assert.equal(stop.postDataJSON().threadId, base.threadId);
+      } finally {
+        const sent = page.waitForResponse('**/api/send');
+        saving.resolve();
+        await sent;
+      }
+    }
     results.push({
       width,
       scale,
@@ -185,7 +224,8 @@ try {
         'room switch preserves recency',
         'confirmation',
         'completed/connection state',
-        'no POST'
+        'no automatic POST',
+        ...(width === 900 ? ['mobile stop during pending save'] : [])
       ]
     });
     await page.close();

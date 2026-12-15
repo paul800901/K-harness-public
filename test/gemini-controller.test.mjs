@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
-import {createGeminiController, geminiModelsFrom} from '../src/gemini-controller.mjs';
+import {compactionLabel} from '../frontend/compaction-status.mjs';
+import {createGeminiController, geminiCompactions, geminiModelsFrom} from '../src/gemini-controller.mjs';
 import {createOfficialGeminiAccount} from '../src/gemini-official-account.mjs';
 import {createUnifiedController} from '../src/unified-controller.mjs';
 import {listMainSessions} from '../src/main-sessions.mjs';
@@ -188,6 +189,79 @@ test('Gemini does not invent a zero compaction count when native telemetry is un
   }
 });
 
+const checkpoint = {source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE',
+  content: '# Resuming from a compaction\n…', truncated_fields: ['content']};
+const nativeInput = created_at => ({source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at});
+const nativeReply = {source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: checkpoint.content};
+async function stepLog(home, id, steps, tail = '') {
+  const logs = path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs');
+  await mkdir(logs, {recursive: true});
+  await writeFile(path.join(logs, 'transcript.jsonl'),
+    steps.map((step, step_index) => JSON.stringify({step_index, ...step}) + '\n').join('') + tail);
+}
+
+test('Gemini counts only the main session at turn end and rebuilds on reopen without accumulating', async () => {
+  const f = await fixture();
+  const c = f.controller, model = 'gemini-3.8-flash';
+  try {
+    const room = await c.open({model});
+    await c.send({text: 'first'});
+    await finish(c);
+    assert.equal(compactionLabel(c.state.progress), '壓縮次數未知');
+    const home = path.join(f.root, 'agent-home/gemini/main', room.threadId);
+    const id = reqOf(f.calls[0], 'session/prompt').params.sessionId;
+    const first = nativeInput(c.state.messages[0].createdAt);
+    await stepLog(home, randomUUID(), [first, checkpoint, nativeReply]);
+    await stepLog(home, id, [first, nativeReply]);
+    await c.open({...room, model});
+    assert.equal(compactionLabel(c.state.progress), '已壓縮 0 次');
+    const steps = [first, nativeReply, nativeInput('2099-01-01T00:00:00Z'), checkpoint, nativeReply];
+    await stepLog(home, id, steps);
+    await c.send({text: 'next'});
+    await finish(c);
+    assert.equal(compactionLabel(c.state.progress), '已壓縮 1 次');
+    await c.open({model});
+    assert.equal(compactionLabel(c.state.progress), '壓縮次數未知');
+    await c.open({...room, model}, {onHistory: s => assert.equal(compactionLabel(s.progress), '已壓縮 1 次')});
+    assert.equal(compactionLabel(c.state.progress), '已壓縮 1 次');
+    await stepLog(home, id, [...steps, checkpoint, nativeReply]);
+    const reopened = createGeminiController(f.opts);
+    try {
+      await reopened.open({...room, model});
+      assert.equal(compactionLabel(reopened.state.progress), '已壓縮 2 次');
+      await stepLog(home, id, [], '{');
+      await reopened.send({text: 'bad log'});
+      await finish(reopened);
+      assert.equal(reopened.state.status, 'completed');
+      assert.equal(compactionLabel(reopened.state.progress), '壓縮次數未知（已記錄 2 次）');
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await c.close();
+  }
+});
+
+test('Gemini step gaps, stale snapshots and unfinished checkpoints never establish a total', async () => {
+  const home = await mkdtemp(path.join(scratchBase, 'gemini-steps-')), id = randomUUID();
+  const messages = [{role: 'user', createdAt: '2026-12-13T12:00:00.350Z'}];
+  const input = nativeInput('2026-12-13T12:00:00Z');
+  const label = async (steps, tail) => {
+    await stepLog(home, id, steps, tail);
+    return compactionLabel(await geminiCompactions(home, id, messages));
+  };
+  const partial = '壓縮次數未知（已記錄 1 次）';
+  assert.equal(await label([input, checkpoint, {...checkpoint, step_index: 1}, nativeReply]), partial);
+  assert.equal(await label([input, {...checkpoint, step_index: 3}, nativeReply]), partial);
+  assert.equal(await label([input, checkpoint, nativeReply], '{'), partial);
+  assert.equal(await label([input, checkpoint, {...nativeReply, tool_calls: [{}]}]), partial);
+  assert.equal(await label([nativeInput('2026-12-12T12:00:00Z'), checkpoint, nativeReply]), partial);
+  assert.equal(await label([input, {...checkpoint, status: 'RUNNING'}, nativeReply]), '壓縮次數未知');
+  assert.equal(await label([input, {...checkpoint, content: 'different checkpoint'}, nativeReply]), '壓縮次數未知');
+  assert.equal(await label([input, {...checkpoint, source: 'MODEL'}, nativeReply]), '已壓縮 0 次');
+  assert.equal(await label([]), '壓縮次數未知');
+});
+
 test('Gemini accepts more than eight attachments while keeping idle steering rejected safely', async () => {
   const f = await fixture();
   try {
@@ -360,7 +434,9 @@ test('Gemini reopens native history without replaying earlier user text and reta
     assert.ok(Buffer.byteLength(learned) < 24000);
     assert.ok(!rules.includes(shared));
     assert.match(learned, /長期記憶：本人糾正做法或要求記住時，先寫出要記的規則並取得本人同意再寫入/);
-    assert.ok(learned.includes(`跨工作區都適用的寫進 ${shared}`));
+    assert.ok(learned.includes(`跨工作區且只與 Gemini 有關的寫進 ${shared}`));
+    assert.ok(learned.includes(`各家共用的偏好寫 K 共同記憶 ${commonMemoryPath(f.root)}；`));
+    assert.ok(learned.includes(`跨模型工作規則寫 K 跨模型全域工作規則 ${globalRulesPath(f.root)}。`));
     assert.ok(learned.endsWith(`@[K 共用學習規則](${shared})\n`));
     assert.match(await readFile(shared, 'utf8'), /^# K 共用學習規則/);
     const blocks = promptBlocksOf(last);
@@ -447,6 +523,8 @@ test('Gemini full access requires confirmation, never maps auto-review and uses 
       'command(*)'
     ]);
     assert.equal(settings.toolPermission, undefined);
+    assert.ok(settings.permissions.deny.includes(`write_file(${call.params.env.TEMP})`));
+    assert.ok(settings.permissions.deny.includes(`write_file(${f.opts.env.TEMP})`));
     assert.ok(!settings.permissions.deny.includes('unsandboxed(*)'));
     const rules = () => readFile(path.join(call.params.env.HOME, '.gemini/config/rules/k-model-roles.md'), 'utf8');
     assert.match(await rules(), /工作區寫入：可讀取資料、編輯指定工作區內檔案，並在沙盒內執行命令/);

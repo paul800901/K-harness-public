@@ -444,3 +444,10 @@ test('an unauthorized code on a stream wrapper is shown as login expiry, not as 
     assert.match(nativeNotices.localizeNativeNotice(message, 'codex', error), /^GPT 登入已失效/);
   }
 });
+
+test('an overlong recording is explained once, in Chinese, with the raw record kept for matching', () => {
+  for (const message of ['The audio input is too long. Please remove it.', 'The combined audio input is too large.']) {
+    assert.match(nativeNotices.localizeNativeNotice(message, 'codex', {message}), /每段約 10 分鐘/);
+    assert.deepEqual(visibleNativeNotices([{kind: 'nativeError', level: 'error', message}], message), []);
+  }
+});

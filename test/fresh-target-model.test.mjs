@@ -8,6 +8,7 @@ import {readFileSync} from 'node:fs';
 import {createRequire, syncBuiltinESMExports} from 'node:module';
 import {createConversationController} from '../src/conversation-controller.mjs';
 import {createDesktopController} from '../src/desktop-controller.mjs';
+import {createUnifiedController} from '../src/unified-controller.mjs';
 import {scratchBase} from './scratch.mjs';
 
 const base = scratchBase;
@@ -18,7 +19,7 @@ const entry = (model, efforts, defaultReasoningEffort) => ({
   supportedReasoningEfforts: efforts.map(reasoningEffort => ({reasoningEffort})),
   defaultReasoningEffort
 });
-async function fixture({targetStartDelayMs = 0, targetStartGate} = {}) {
+async function fixture({targetStartDelayMs = 0, targetStartGate, unified = false} = {}) {
   await mkdir(base, {recursive: true});
   const root = await mkdtemp(path.join(base, 'fresh-target-'));
   const changes = new EventEmitter();
@@ -72,8 +73,8 @@ async function fixture({targetStartDelayMs = 0, targetStartGate} = {}) {
           return {};
         }
       };
-      row.owner = createDesktopController({
-        ...options,
+      const codexFactory = opts => row.owner = createDesktopController({
+        ...opts,
         hostFactory: hooks => {
           if (!hooks.onEvent) return {...host, close: async () => {}};
           row.hooks = hooks;
@@ -87,8 +88,11 @@ async function fixture({targetStartDelayMs = 0, targetStartGate} = {}) {
           };
         }
       });
+      const controller = unified
+        ? createUnifiedController({...options, codexFactory, componentEnabled: provider => provider === 'codex'})
+        : codexFactory(options);
       row.owner.state.provider = 'codex';
-      return row.owner;
+      return controller;
     }
   });
   const opened = await c.open({model: sourceModel, workspace: root, effort: 'ultra', accessMode: 'read-only'});
@@ -234,7 +238,7 @@ test('closing during target creation reproduces interrupted handoff evidence wit
     const receipt = await f.receipt();
     assert.equal(receipt.status, 'uncertain');
     assert.equal(receipt.newThreadId, 'native-2');
-    assert.match(receipt.error, /本人意圖、目標或原工作已變更；未送出交接/);
+    assert.match(receipt.error, /K 正在關閉/);
     assert.equal(f.calls.filter(([method]) => method === 'thread/start').length, 2);
     assert.equal(f.calls.filter(([method]) => method === 'turn/start').length, 1);
   } finally {
@@ -344,7 +348,7 @@ test('source stop while native target catalog resolves cannot accept or create',
     const accepted = f.request({model: targetModel, effort: 'high'});
     const rejection = assert.rejects(accepted, /變更|停止|目前主對話/);
     await entered;
-    await f.source.owner.stop();
+    await f.c.stop({threadId: f.source.id});
     release();
     await rejection;
     assert.equal(f.calls.filter(([m]) => m === 'thread/start').length, 1);
@@ -354,18 +358,62 @@ test('source stop while native target catalog resolves cannot accept or create',
   }
 });
 
-for (const action of ['stop', 'send'])
-  test('targeted accepted handoff remains cancellable before dispatch: ' + action, async () => {
-    const f = await fixture();
+test('targeted accepted handoff remains cancellable before dispatch', async () => {
+  const f = await fixture();
+  try {
+    await f.request({model: targetModel, effort: 'high'});
+    await f.c.stop({threadId: f.source.id});
+    assert.equal((await f.receipt()).status, 'cancelled');
+    assert.equal((await f.receipt()).targetModel, targetModel);
+    assert.equal(f.calls.filter(([m]) => m === 'thread/start').length, 1);
+  } finally {
+    await f.c.close();
+  }
+});
+
+for (const stage of ['pending', 'opening', 'stop'])
+  test('fresh follow-up stays with its source through ' + stage, async () => {
+    const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+    const f = await fixture({unified: true, targetStartGate: {enter: entered.resolve, promise: gate.promise}});
+    const input = {threadId: f.source.id, text: '請說明剩餘次數', followUpMode: 'steer'};
     try {
-      await f.request({model: targetModel, effort: 'high'});
-      const operation = f.c[action]({threadId: f.source.id, text: 'changed human intent'});
-      if (action === 'send') await assert.rejects(operation, error => error.notSent === true);
-      else await operation;
-      assert.equal((await f.receipt()).status, 'cancelled');
-      assert.equal((await f.receipt()).targetModel, targetModel);
-      assert.equal(f.calls.filter(([m]) => m === 'thread/start').length, 1);
+      await f.request({model: targetModel});
+      if (stage === 'pending') assert.equal((await f.c.send(input)).queued, true);
+      const finishing = f.finish();
+      await Promise.race([entered.promise, finishing.then(() => assert.fail('handoff ended before opening'))]);
+      assert.equal(f.c.state.busy, true);
+      await assert.rejects(f.c.send({...input, text: ''}), /請輸入/);
+      await assert.rejects(f.c.send({...input, attachmentIds: [42]}), /附件格式/);
+      await assert.rejects(f.c.queue({threadId: input.threadId, action: 'remove', id: 'missing'}), /找不到待送訊息/);
+      const {id} = await f.c.steer({...input, text: '這一則稍後移除'});
+      const action = action => f.c.queue({threadId: input.threadId, action, id});
+      await assert.rejects(action('send-now'), /交接中/);
+      await action('edit-start');
+      await action('edit-cancel');
+      await action('remove');
+      if (stage !== 'pending') assert.equal((await f.c.send(input)).queued, true);
+      assert.equal(f.c.state.queuedMessages[0].text, input.text);
+      await new Promise(resolve => setTimeout(resolve, 150));
+      assert.equal(f.calls.filter(([m]) => m === 'turn/start').length, 1);
+      if (stage === 'stop') await f.c.stop({threadId: input.threadId});
+      gate.resolve();
+      await finishing;
+      if (stage === 'stop') {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        assert.match((await f.receipt()).error, /本人停止/);
+        assert.equal(f.c.state.queuePaused, true);
+        assert.equal(f.calls.filter(([m]) => m === 'turn/start').length, 1);
+      } else {
+        assert.equal((await f.receipt()).status, 'sent');
+        const limit = Date.now() + 4000;
+        while (f.c.state.queuedMessages?.length && Date.now() < limit) await new Promise(r => setTimeout(r, 20));
+        assert.deepEqual(f.calls.filter(([m]) => m === 'turn/start').map(([, d]) => d.threadId),
+          [f.source.id, 'native-2', f.source.id]);
+        assert.equal(f.source.owner.state.messages.at(-1).text, input.text);
+        assert.equal(f.c.state.threadId, f.source.id);
+      }
     } finally {
+      gate.resolve();
       await f.c.close();
     }
   });

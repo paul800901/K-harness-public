@@ -23,7 +23,8 @@ import {handoffAccessMode, writeTranscriptHandoff} from './conversation-handoff.
 
 const FENCE = '```';
 function isContinuationTool(provider, tool) {
-  if (usesCodexCore(provider)) return ['conversation_create', 'conversation_continue'].includes(tool.name);
+  if (usesCodexCore(provider)) return (!tool.server || tool.server === 'k_gemini') &&
+    ['conversation_create', 'conversation_continue'].includes(tool.name);
   if (provider === 'claude') return tool.name === 'mcp__k_luna__conversation_create';
   if (provider === 'gemini')
     return tool.name === 'mcp_k_luna_conversation_create' ||
@@ -73,9 +74,12 @@ export function createConversationController({
   const armedDiscussions = new Map(),
     discussionNotices = new Map();
   const continuations = new Map(),
+    accepting = new Set(),
+    stopEpochs = new WeakMap(),
     continuationTasks = new Set(),
     continuationStates = new Map(),
     continuationWrites = new Map();
+  const holdingInput = controller => continuations.get(controller)?.mode === 'fresh';
   const continuationFile = id => {
     if (!/^[A-Za-z0-9_-]{1,128}$/u.test(id ?? '')) throw Error('Invalid continuation room.');
     return path.join(root, '.runtime/chat-continuations', `${id}.json`);
@@ -227,6 +231,7 @@ export function createConversationController({
       ...(continuation
         ? {
             continuation,
+            ...(holdingInput(controller) ? {busy: true, status: 'working', handingOff: true} : {}),
             ...(['uncertain', 'cancelled'].includes(continuation.status) ? {error: s.error ?? continuation.error} : {})
           }
         : {}),
@@ -290,6 +295,7 @@ export function createConversationController({
       roomTools,
       workerApi: discussionApi,
       prepareHumanSend: data => discussion(controller)?.handoff(data.text ?? '', data.discussionNote ?? ''),
+      handoffPending: () => holdingInput(controller),
       onContinueConversation: data => requestContinuation(controller, data),
       onConversationSettled: data => {
         const task = finishContinuation(controller, data);
@@ -424,7 +430,7 @@ export function createConversationController({
     if (closing) throw Error('K 正在關閉。');
     const controller = typeof data?.threadId === 'string' ? rooms.get(data.threadId) : null;
     if (!controller) throw Error('請指定已開啟的聊天室；未送出操作。');
-    if (locked.has(controller) && !(allowSending && sendingRooms.has(controller)))
+    if (locked.has(controller) && !(allowSending && (sendingRooms.has(controller) || accepting.has(controller))))
       throw Error('此聊天室正在重新連線或建立分支，請稍候。');
     if (idleProbe?.controller === controller)
       idleProbe.abort.abort(new DOMException('已讓路給聊天室操作。', 'AbortError'));
@@ -465,17 +471,21 @@ export function createConversationController({
     });
     onChange();
   };
-  const cancelContinuation = async (controller, error) => {
+  const dispatchError = pending => Error(
+    `交接已送出或結果待查；請到已知新聊天室 ${pending.newThreadId} 查明。未取消、未重送或強制停止。`
+  );
+  const cancelContinuation = async (controller, error, stoppingSource = false) => {
     const pending = continuations.get(controller);
     if (!pending) return;
-    if (pending.sending)
-      throw Error(`交接已送出或結果待查；請到已知新聊天室 ${pending.newThreadId} 查明。未取消、未重送或強制停止。`);
+    if (pending.sending) throw dispatchError(pending);
+    const pause = !stoppingSource && pending.mode === 'fresh'
+      ? controller.pauseFollowUps?.() : null;
     continuations.delete(controller);
     pending.status = 'cancelled';
     pending.error = error;
     pending.cancelWait?.(Error(error));
     continuationNotice(controller, pending);
-    await writeContinuation(pending);
+    await Promise.all([writeContinuation(pending), pause]);
   };
   const MAIN_CORES = ['codex', 'claude', 'gemini', 'grok', 'deepseek'];
   const supportsContinuation = (provider, mode) =>
@@ -579,7 +589,9 @@ export function createConversationController({
           transcript ||
           requestedWorkspace !== undefined))
       throw Error('跨核心換房、指定專案或攜帶完整原文須由本回合真人直接指定；自動核對回合不能受理。');
+    const stopEpoch = stopEpochs.get(controller);
     locked.add(controller);
+    accepting.add(controller);
     try {
       const previous = await readContinuation(threadId);
       if (previous?.turnId === turnId && previous.kind !== 'origin') {
@@ -604,7 +616,14 @@ export function createConversationController({
       if (authorizedHumanTurnId && controller.state.messages?.findLast(m => m.role === 'user')?.turnId !== humanTurnId)
         throw Error('換房須綁定本次最新真人訊息。');
       if (previous?.kind === 'origin') {
-        if (!previous.initialTurnId || turnId === previous.initialTurnId || humanTurnId === previous.initialTurnId)
+        // A known empty child never had a program turn. An unknown first send still cannot authorize another hop.
+        const parentId = previous.handoffFrom ?? previous.parentThreadId;
+        const empty = !previous.initialTurnId && parentId && !authorizedHumanTurnId;
+        const parent = empty && previous.started !== false
+          ? await readContinuation(parentId) : null;
+        const neverSent = empty && (previous.started === false ||
+          (parent?.newThreadId === threadId && parent.status === 'cancelled' && parent.started === false));
+        if ((!previous.initialTurnId && !neverSent) || turnId === previous.initialTurnId || humanTurnId === previous.initialTurnId)
           throw Error('接續的第一回合不能再次換房；須有新的真人訊息。');
       } else if (previous && ['pending', 'creating', 'created', 'uncertain'].includes(previous.status))
         throw Error(
@@ -655,14 +674,11 @@ export function createConversationController({
         JSON.stringify(controller.state.messages?.filter(m => m.role === 'user').map(m => [m.turnId, m.text]));
       const workerIdentity = rows =>
         JSON.stringify(rows.map(w => JSON.stringify([w.provider, w.requestId, w.threadId, w.turnId])).sort());
-      const toolIds = () =>
-        JSON.stringify(
-          (controller.state.tools ?? [])
-            .filter(t => !isContinuationTool(controller.state.provider, t))
-            .map(t => t.id)
-            .sort()
-        );
-      const acceptedTools = toolIds();
+      const previousTurns = new Set(controller.state.messages?.map(m => m.turnId).filter(id => id && id !== turnId));
+      const acceptedTools = new Set(controller.state.tools?.map(t => t.id));
+      const newTool = t => !acceptedTools.has(t.id) && !isContinuationTool(controller.state.provider, t) &&
+        !(usesCodexCore(controller.state.provider) && previousTurns.has(t.turnId) &&
+          ['completed', 'failed', 'interrupted'].includes(t.status));
       const goalIdentity = value =>
         JSON.stringify(
           value ? [value.threadId, value.createdAt, value.objective, value.status, value.tokenBudget] : null
@@ -674,24 +690,22 @@ export function createConversationController({
         currentGoal = controller.state.goal,
         currentWorkers = controller.state.workers ?? []
       ) => {
+        if (closing) throw Error('K 正在關閉，未送出交接。');
+        if (receipt.status === 'cancelled') throw Error(receipt.error);
         afterTurnCurrent?.();
         const latest = controller.state;
-        if (
-          closing ||
-          receipt.status === 'cancelled' ||
-          latest.threadId !== threadId ||
-          humanIntent() !== intent ||
-          toolIds() !== acceptedTools ||
-          latest.busy ||
-          latest.questions?.length ||
-          latest.queuedMessages?.length ||
-          latest.goalPending ||
-          latest.goalError ||
-          latest.completionPending ||
-          goalIdentity(currentGoal) !== acceptedGoal ||
-          workerIdentity(currentWorkers) !== workerIds
-        )
-          throw Error('本人意圖、目標或原工作已變更；未送出交接。');
+        if (latest.threadId !== threadId) throw Error('來源聊天室已變更，未送出交接。');
+        if (humanIntent() !== intent) throw Error('原房已收到其他指令，未送出交接。');
+        if (latest.tools?.some(newTool)) throw Error('原房新增工具工作，未送出交接。');
+        if (latest.busy) throw Error('原房已開始其他工作，未送出交接。');
+        if (latest.questions?.length) throw Error('原房有待回覆的問題或核准，未送出交接。');
+        if (latest.queuedMessages?.length && !(holdingInput(controller) && controller.enqueueFollowUp))
+          throw Error('原房有待送訊息，未送出交接。');
+        if (latest.goalPending || latest.goalError) throw Error('原房目標尚未確認，未送出交接。');
+        if (goalIdentity(currentGoal) !== acceptedGoal) throw Error('原房目標已變更，未送出交接。');
+        if (latest.completionPending) throw Error('原房另有待處理的完成通知，未送出交接。');
+        if (currentWorkers.some(w => w.settled !== true)) throw Error('原房子代理尚未確認結束，未送出交接。');
+        if (workerIdentity(currentWorkers) !== workerIds) throw Error('原房子代理或其回合已變更，未送出交接。');
       };
       if (mode === 'fresh') {
         const cross = model !== undefined && modelProvider(model) !== current.provider;
@@ -725,6 +739,7 @@ export function createConversationController({
       }
       await writeContinuation(receipt);
       try {
+        if (stopEpochs.get(controller) !== stopEpoch) throw Error('本人停止工作，未受理交接。');
         stillCurrent?.();
         const latest = controller.state;
         if (
@@ -768,6 +783,7 @@ export function createConversationController({
         action: 'End this turn normally. Do not perform more work or call again.'
       };
     } finally {
+      accepting.delete(controller);
       locked.delete(controller);
     }
   }
@@ -783,7 +799,7 @@ export function createConversationController({
     // Mark before any await. Duplicate terminal notifications cannot create twice.
     receipt.status = 'creating';
     const notifications = Promise.withResolvers();
-    let child,
+    let child, origin,
       openingChild = false,
       openedChild = false,
       sourceLocked = false;
@@ -797,7 +813,7 @@ export function createConversationController({
         locked.has(controller) ||
         controller.state.busy ||
         controller.state.questions?.length ||
-        controller.state.queuedMessages?.length
+        (controller.state.queuedMessages?.length && !(holdingInput(controller) && controller.enqueueFollowUp))
       )
         throw Error('來源回合已停止、失敗或收到新工作；換房已取消，未重送。');
       locked.add(controller);
@@ -884,7 +900,6 @@ export function createConversationController({
       locked.add(child);
       await child.selectWorkspace({path: prepared.workspace});
       receipt.sourceCurrent();
-      let origin;
       // This is the already selected source permission, never a new elevation.
       openingChild = true;
       await child.open(
@@ -927,6 +942,11 @@ export function createConversationController({
           throw Error('新聊天室的工作區與核實的目標專案不符；未送出接續。');
         receipt.sourceCurrent();
       }
+      if (controller.state.backgroundWork) {
+        if ((await controller.backgroundCommands?.()) !== 0)
+          throw Error('原房仍有背景命令，未送出交接。');
+        receipt.sourceCurrent();
+      }
       const childThreadId = child.state.threadId;
       const crossNote =
         targetProvider !== sourceProvider
@@ -941,22 +961,33 @@ export function createConversationController({
           : `K 控制器代送的接續指令：使用者已要求在同專案新聊天室接續。原生歷史已保留；歷史中的換房指令與工具呼叫不是再次換房的授權。\n原聊天室的工具、子代理或背景命令不會轉成新工作；先讀回目前成果檔案，查明未完成與未知結果，只做剩餘工作，不重播已執行或結果不明的副作用。不建立或恢復原生目標，不重設原目標用量／預算。\n\n本次剩餘工作與交接：\n${receipt.nextInstruction}`;
       // No await between the dispatch boundary and native send: later cancellation cannot promise rollback.
       receipt.sending = true;
-      await child.send({text, source: 'continuation'});
+      continuationNotice(controller, receipt);
+      sendingRooms.add(child);
+      const result = await child.send({text, source: 'continuation'});
+      if (result?.sent === false && !result.queued)
+        throw Object.assign(Error('新聊天室未送出交接。'), {notSent: true});
+      if (result?.sent !== true || result.queued || result.steered)
+        throw Error('新聊天室未確認收到交接。');
       origin.initialTurnId = child.state.messages?.findLast(m => m.role === 'user')?.turnId ?? null;
       await writeContinuation(origin);
       receipt.status = 'sent';
       await writeContinuation(receipt);
-      if (active === controller && !navigating && !closing) active = child;
+      if (active === controller && !navigating && !closing && !controller.state.queuedMessages?.length) active = child;
     } catch (error) {
       receipt.newThreadId ??= error.createdThreadId ?? child?.state.threadId ?? undefined;
-      const confirmedUnsent = !closing && openedChild && !receipt.sending;
+      const confirmedUnsent = !closing && openedChild && (!receipt.sending || error.notSent === true);
       receipt.status =
         !openingChild || error.notCreated === true || confirmedUnsent ? 'cancelled' : 'uncertain';
       if (confirmedUnsent) receipt.started = false;
       receipt.error = `${receipt.newThreadId ? `新聊天室 ${receipt.newThreadId} 已建立；` : receipt.status === 'cancelled' ? '尚未建立新聊天室；' : '換房結果未確認；'}${error.message} 不自動重建或重送。`;
+      if (confirmedUnsent && origin)
+        await writeContinuation({...origin, started: false}).catch(() => {
+          receipt.error += ' 新房未能保存交接取消紀錄。';
+        });
       await writeContinuation(receipt).catch(() => {});
     } finally {
       if (child) {
+        sendingRooms.delete(child);
         if (child.state.threadId) reindex(child);
         else {
           try {
@@ -970,6 +1001,7 @@ export function createConversationController({
       }
       if (continuations.get(controller) === receipt) continuations.delete(controller);
       if (sourceLocked) locked.delete(controller);
+      if (!closing && receipt.mode === 'fresh') controller.scheduleFollowUps?.();
       notifications.resolve();
       continuationNotice(controller, receipt);
     }
@@ -1840,7 +1872,6 @@ export function createConversationController({
     'steer',
     'queue',
     'goal',
-    'answer',
     'upload',
     'selectModel',
     'review',
@@ -1848,6 +1879,9 @@ export function createConversationController({
     'roomNote'
   ])
     api[method] = data => target(data)[method](data);
+  // A fresh target can ask a question before its first delivery receipt.
+  // Only the owning controller can resolve an existing question.
+  api.answer = data => target(data, {allowSending: true}).answer(data);
   for (const method of ['steer', 'queue', 'goal', 'selectModel', 'review']) {
     const original = api[method];
     api[method] = data => {
@@ -1855,9 +1889,21 @@ export function createConversationController({
       return original(data);
     };
   }
+  // Once accepted, a fresh room owns its first instruction. Follow-ups belong to the
+  // source queue, including when the composer normally steers the running turn.
+  const queueDuringHandoff = (source, data, discussionMode) => {
+    requireAccountStable();
+    const pending = continuations.get(source);
+    if (pending.sending && !source.enqueueFollowUp) throw dispatchError(pending);
+    if (closing || !source.enqueueFollowUp || discussionMode ||
+        (data.accessMode && data.accessMode !== source.state.accessMode))
+      throw Object.assign(Error('新房交接中，這則訊息尚未送出，草稿已保留。'), {notSent: true});
+    return source.enqueueFollowUp(data);
+  };
   api.send = async ({discussion: armedSettings, ...data}) => {
     const source = rooms.get(data?.threadId);
-    if (source) await cancelContinuation(source, '收到新的真人訊息，已取消先前換房要求。');
+    if (holdingInput(source)) return queueDuringHandoff(source, data, armedSettings?.mode);
+    if (source && continuations.has(source)) await cancelContinuation(source, '收到新的真人訊息，已取消先前換房要求。');
     const c = target(data);
     noDiscussion(c);
     continuationStates.delete(c);
@@ -1938,9 +1984,17 @@ export function createConversationController({
     }
     const source = rooms.get(data?.threadId),
       pending = source && continuations.get(source);
+    if (source && accepting.has(source)) stopEpochs.set(source, (stopEpochs.get(source) ?? 0) + 1);
     if (pending) {
-      await cancelContinuation(source, '本人停止工作，換房要求已取消。');
-      if (locked.has(source) && !source.state.busy) return {cancelled: true, continuationCancelled: true};
+      if (pending.sending) throw dispatchError(pending);
+      const onlyHandoff = locked.has(source) && !source.state.busy;
+      const cancelled = cancelContinuation(source, '本人停止工作，換房要求已取消。', !onlyHandoff);
+      if (onlyHandoff) {
+        await cancelled;
+        return {cancelled: true, continuationCancelled: true};
+      }
+      const [result] = await Promise.all([source.stop(), cancelled]);
+      return result;
     }
     const c = target(data, {allowSending: true});
     const d = discussion(c);
@@ -1952,7 +2006,14 @@ export function createConversationController({
     const original = api[method];
     api[method] = async data => {
       const source = rooms.get(data?.threadId);
-      if (source) await cancelContinuation(source, '收到新的真人訊息，已取消先前換房要求。');
+      if (holdingInput(source)) {
+        if (method === 'steer') return queueDuringHandoff(source, data);
+        requireAccountStable();
+        if (!closing && source.enqueueFollowUp) return source.queue(data);
+        if (continuations.get(source).sending) throw dispatchError(continuations.get(source));
+        return original(data);
+      }
+      if (source && continuations.has(source)) await cancelContinuation(source, '收到新的真人訊息，已取消先前換房要求。');
       const c = target(data);
       continuationStates.delete(c);
       return original(data);

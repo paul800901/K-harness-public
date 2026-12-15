@@ -99,6 +99,8 @@ export function localizeNativeNotice(message, provider, error) {
     return message;
   }
   if (provider === 'codex' && typeof message === 'string') {
+    if (/audio input is too (?:long|large)/iu.test(message))
+      return '錄音太長，GPT 這次沒有收到。請試著把錄音分成每段約 10 分鐘，再分次傳送。';
     const kind = codexErrorKind(error?.message === message ? error : {message});
     if (kind === 'auth') return authExpiredNotice('GPT', '登入 GPT / Codex');
     if (kind === 'capacity') return '模型服務容量不足，與剩餘額度不同。請稍後再試，或自行選擇其他模型。';

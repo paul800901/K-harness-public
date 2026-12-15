@@ -187,7 +187,25 @@ const ChatView = React.memo(function ChatView({
     window.addEventListener('k-discussion-target', target);
     return () => window.removeEventListener('k-discussion-target', target);
   }, [threadId, state.discussion, discussionConfig]);
-  const [draftText, setDraftText] = useState('');
+  // Chat is keyed by room. Only restore its initial draft once, never over a
+  // live selection or the browser's in-progress IME replacement range.
+  const [initialDraft] = useState(() => (threadId && sessionStorage.getItem(`k-draft:${threadId}`)) || '');
+  const [draftText, setDraftText] = useState(initialDraft);
+  const draftInput = useRef(null),
+    composing = useRef(false);
+  const saveDraft = text => {
+    setDraftText(text);
+    try {
+      if (text) sessionStorage.setItem(`k-draft:${threadId}`, text);
+      else sessionStorage.removeItem(`k-draft:${threadId}`);
+    } catch {
+      setQuoteNotice('暫時無法保存草稿，切換對話前請先複製文字。');
+    }
+  };
+  const finishInput = event => {
+    composing.current = false;
+    saveDraft(event.currentTarget.value);
+  };
   const [responseQuotes, setResponseQuotes] = useState(() => loadResponseQuotes(sessionStorage, threadId)),
     [quoteSending, setQuoteSending] = useState(false),
     [quoteNotice, setQuoteNotice] = useState(''),
@@ -305,6 +323,7 @@ const ChatView = React.memo(function ChatView({
   const modelSummary = `${modelLabel}${effortLabel ? ` · 推理程度：${effortLabel}` : ''}`;
   const capabilities = state.capabilities ?? {};
   const busySendLabel =
+    !state.handingOff &&
     !state.discussion?.busy &&
     state.followUpMode === 'steer' &&
     state.status === 'working' &&
@@ -379,7 +398,7 @@ const ChatView = React.memo(function ChatView({
       try {
         if (!sessionStorage.getItem(`k-draft:${threadId}`) && raw) sessionStorage.setItem(`k-draft:${threadId}`, raw);
       } catch {}
-      if (raw && !runtime.thread.composer.getState().text) runtime.thread.composer.setText(raw);
+      if (raw && draftInput.current?.value === '') replaceDraft(raw);
       action(() => {
         throw error;
       });
@@ -390,8 +409,8 @@ const ChatView = React.memo(function ChatView({
     }
   };
   const queueDraft = () => {
-    if (blocked || !online) return;
-    const text = runtime.thread.composer.getState().text;
+    if (blocked || !online || composing.current || !draftInput.current) return;
+    const text = draftInput.current.value;
     if (voiceOwnerRef.current) {
       setQuoteNotice('請先停止目前聽寫，再送出訊息。');
       return;
@@ -409,8 +428,10 @@ const ChatView = React.memo(function ChatView({
   const callbacks = useRef();
   callbacks.current = {
     submitText,
+    // Cancelling a handoff must not contend with an in-flight save of a follow-up in the source room.
     cancel: () =>
-      roomAction(threadId, () => threadApi('stop', state.discussion?.busy ? {runId: state.discussion.id} : {}))
+      roomAction(state.handingOff ? 'handoff-stop:' + threadId : threadId,
+        () => threadApi('stop', state.discussion?.busy ? {runId: state.discussion.id} : {}))
   };
   const isDisabled = !online || !state.threadId || ['connecting', 'offline', 'error'].includes(state.status),
     isSendDisabled = blocked || uploads.some(a => a.loading) || state.status === 'uncertain';
@@ -433,18 +454,20 @@ const ChatView = React.memo(function ChatView({
     [state.messages, state.busy, isDisabled, isSendDisabled]
   );
   const runtime = useExternalStoreRuntime(adapter);
+  const replaceDraft = text => {
+    const field = draftInput.current;
+    if (!field || composing.current) return;
+    if (field.value !== text) field.value = text;
+    saveDraft(text);
+  };
   // A late acknowledgement belongs to this submitted draft, not a newer draft
-  // typed after returning to the same room. Unmounted composers have no subscriber.
+  // typed after returning to the same room. Unmounted composers have no input ref.
   const clearDraft = text => {
     try {
       if (sessionStorage.getItem(`k-draft:${threadId}`)?.trim() === text.trim())
         sessionStorage.removeItem(`k-draft:${threadId}`);
     } catch {}
-    const current = runtime.thread.composer.getState().text;
-    if (!current || current.trim() === text.trim()) {
-      runtime.thread.composer.setText('');
-      setDraftText('');
-    }
+    if (draftInput.current?.value.trim() === text.trim()) replaceDraft('');
   };
   const enabled = useComponentEnabled();
   const discussionEnabled = ['codex','claude','gemini','api'].some(enabled);
@@ -480,10 +503,8 @@ const ChatView = React.memo(function ChatView({
       );
     },
     onResult: ({text, send}) => {
-      const composer = runtime.thread.composer,
-        existing = composer.getState().text;
-      composer.setText(existing + (existing && !/\s$/.test(existing) ? '\n' : '') + text);
-      setDraftText(composer.getState().text);
+      const existing = draftInput.current.value;
+      replaceDraft(existing + (existing && !/\s$/.test(existing) ? '\n' : '') + text);
       if (!send) return;
       if (!online) voice.setNotice('目前未連線，聽寫文字已留在草稿，請在連線後送出。');
       else queueDraft();
@@ -508,30 +529,6 @@ const ChatView = React.memo(function ChatView({
     }
     if (claimVoice('main')) voice.accept();
   };
-  useEffect(() => {
-    if (!state.threadId) return;
-    const key = `k-draft:${state.threadId}`,
-      composer = runtime.thread.composer;
-    const saved = sessionStorage.getItem(key);
-    if (saved) {
-      composer.setText(saved);
-      setDraftText(saved);
-    } // Do not re-render the parent while ComposerInput is synchronizing its controlled value.
-    // A synchronous draft update here resets the textarea selection (and interrupts IME).
-    let subscribed = true;
-    const unsubscribe = composer.subscribe(() => {
-      const text = composer.getState().text;
-      queueMicrotask(() => {
-        if (subscribed) setDraftText(text);
-      });
-      if (text) sessionStorage.setItem(key, text);
-      else sessionStorage.removeItem(key);
-    });
-    return () => {
-      subscribed = false;
-      unsubscribe();
-    };
-  }, [runtime, state.threadId]);
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <ResponseQuoteContext.Provider
@@ -675,10 +672,7 @@ const ChatView = React.memo(function ChatView({
               state={state}
               draft={draftText}
               request={threadApi}
-              onSelect={text => {
-                runtime.thread.composer.setText(text);
-                setDraftText(text);
-              }}
+              onSelect={replaceDraft}
             />
             {quoteNotice && (
               <div className="composer-note" role="status">
@@ -704,7 +698,13 @@ const ChatView = React.memo(function ChatView({
             )}
             <>
               <QueuedMessages state={state} action={fn => roomAction(threadId, fn)} request={threadApi} />
-              <ComposerPrimitive.Root className="composer-card">
+              <ComposerPrimitive.Root
+                className="composer-card"
+                onSubmit={event => {
+                  event.preventDefault();
+                  queueDraft();
+                }}
+              >
                 <div className="attachment-row">
                   {uploads.map((a, i) => {
                     const remove = (
@@ -729,6 +729,13 @@ const ChatView = React.memo(function ChatView({
                         key={a.id ?? a.uploadId ?? i}
                       >
                         <AttachmentLabel name={a.name} size={a.size}>
+                          {provider === 'codex' && a.kind === 'audio' && (
+                            <small>
+                              {state.inputModalities?.includes('audio')
+                                ? '送出時會將錄音傳給 OpenAI'
+                                : '此模型未列出錄音輸入，僅附檔案路徑'}
+                            </small>
+                          )}
                           {(a.loading || a.warning) && (
                             <small>
                               {a.loading
@@ -764,6 +771,26 @@ const ChatView = React.memo(function ChatView({
                   voiceOwner={voiceOwner}
                 />
                 <ComposerPrimitive.Input
+                  ref={draftInput}
+                  value={undefined}
+                  defaultValue={initialDraft}
+                  onCompositionStart={() => {
+                    composing.current = true;
+                  }}
+                  onChange={event => {
+                    // The DOM owns the draft. Skip ComposerInput's second copy and
+                    // synchronous runtime broadcast on every edit.
+                    event.preventDefault();
+                    if (event.nativeEvent.isComposing) {
+                      composing.current = true;
+                      // Keep the send button and @ search live without saving preedit text.
+                      setDraftText(event.currentTarget.value);
+                    } else finishInput(event);
+                  }}
+                  onCompositionEnd={event => {
+                    event.preventDefault();
+                    finishInput(event);
+                  }}
                   className="composer-input"
                   placeholder={
                     state.threadId ? (mobile ? '交辦工作…' : '交辦工作，或把檔案拖到這裡…') : '請先建立或開啟對話'
@@ -772,8 +799,8 @@ const ChatView = React.memo(function ChatView({
                   readOnly={voice.active || !!voiceOwner}
                   onKeyDown={event => {
                     if (narrowScreen() && event.key === 'Enter') return;
-                    const composing = event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
-                    if (event.key === 'Enter' && composing) return;
+                    const isComposing = event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
+                    if (event.key === 'Enter' && isComposing) return;
                     if ((voice.active || voiceOwner) && event.key === 'Enter') {
                       event.preventDefault();
                       return;
@@ -782,7 +809,7 @@ const ChatView = React.memo(function ChatView({
                       shouldSubmitComposerEnter({
                         key: event.key,
                         shiftKey: event.shiftKey,
-                        isComposing: composing,
+                        isComposing,
                         keyCode: event.nativeEvent.keyCode
                       })
                     ) {
@@ -958,10 +985,17 @@ const ChatView = React.memo(function ChatView({
                             voice.callActive ||
                             ['connecting', 'offline', 'error', 'uncertain'].includes(state.status)
                           }
-                          onClick={startComposerVoice}
+                          onClick={() => {
+                            if (!composing.current) startComposerVoice();
+                          }}
                         >
                           <Mic size={18} />
                         </button>}
+                        {state.handingOff && !state.continuation?.sending ? (
+                          <ComposerPrimitive.Cancel className="send-button" aria-label="停止工作">
+                            <Square size={17} />
+                          </ComposerPrimitive.Cancel>
+                        ) : null}
                         {state.busy ? (
                           draftText.trim() || responseQuotes.length || uploads.some(a => a.id) ? (
                             <button
@@ -974,7 +1008,7 @@ const ChatView = React.memo(function ChatView({
                             >
                               <ArrowUp size={21} />
                             </button>
-                          ) : (
+                          ) : state.handingOff ? null : (
                             <ComposerPrimitive.Cancel className="send-button" aria-label="停止工作">
                               <Square size={17} />
                             </ComposerPrimitive.Cancel>

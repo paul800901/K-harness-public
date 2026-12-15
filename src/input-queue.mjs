@@ -6,8 +6,10 @@ import {atomicWrite} from './atomic-write.mjs';
 export function createInputQueue({
   root,
   getController,
+  held = () => false,
   onChange = () => {},
-  send = (c, data, canDeliver) => (canDeliver ? c.steer({...data, automatic: true, canDeliver}) : c.send(data))
+  send = (c, data, canDeliver, {automatic}) =>
+    canDeliver ? c.steer(automatic ? {...data, automatic, canDeliver} : data) : c.send(data)
 }) {
   let threadId = null,
     rows = [],
@@ -67,6 +69,7 @@ export function createInputQueue({
       !draining &&
       !changing &&
       !paused &&
+      !held() &&
       readyState(s, threadId) &&
       rows[0]?.status === 'queued' &&
       !editingWrites.has(rows[0])
@@ -75,6 +78,7 @@ export function createInputQueue({
   const canSteer = s =>
     s.busy && s.status === 'working' && s.capabilities?.steer !== false && !s.goalPending && !s.questions?.length;
   async function deliver(row, mode = 'queue') {
+    if (held()) throw Error('新房交接中，訊息留在原房待送。');
     const c = getController(),
       id = threadId,
       epoch = stopEpoch,
@@ -94,6 +98,8 @@ export function createInputQueue({
     let result;
     try {
       await save();
+      // A pending enqueue may have rolled back while this save waited behind it.
+      if (!rows.includes(row)) return {sent: false};
       const current = getController(),
         s = c.state;
       if (closed || current !== c || threadId !== id || epoch !== stopEpoch || s.threadId !== id)
@@ -117,10 +123,10 @@ export function createInputQueue({
         attachmentIds: row.attachmentIds ?? [],
         ...(row.effort ? {effort: row.effort} : {})
       };
-      const canDeliver = automatic
+      const canDeliver = immediate && s.busy
         ? () => !closed && epoch === stopEpoch && threadId === id && getController() === c && c.state.threadId === id
         : undefined;
-      result = immediate && s.busy && !automatic ? await c.steer(input) : await send(c, input, canDeliver);
+      result = await send(c, input, canDeliver, {automatic});
       if (result?.sent === false) {
         const error = Error('訊息未送出，請查明停止狀態。');
         error.notSent = true;

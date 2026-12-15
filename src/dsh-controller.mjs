@@ -9,6 +9,7 @@ import {
   ensureDshHome,
   killDshTree,
   dshToolName,
+  dshPatchFiles,
   DSH_EDIT_TOOLS,
   DSH_MISSING
 } from './dsh-acp.mjs';
@@ -57,6 +58,7 @@ export const DEEPSEEK_PROFILE = {
   // DSH sends each committed step's reasoning text; Grok sends none to show.
   thoughts: true,
   editTools: DSH_EDIT_TOOLS,
+  patchFiles: dshPatchFiles,
   // DSH ignores ACP session metadata (live probe), cannot load a session, and fixes its sandbox at launch.
   metaRules: false,
   loadFallback: false,

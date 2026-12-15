@@ -96,14 +96,17 @@ export function createAcpWorker(
           // grok sends the tool kind on an earlier update, not always on the completed one (live probe);
           // DSH names its edit tools instead of marking them as edits.
           const known = edits.get(value.toolCallId) ?? {edit: false, names: new Set()};
+          known.title ??= value.title;
           if (value.kind === 'edit' || profile.editTools?.includes(value.title)) known.edit = true;
           for (const name of targets(value)) known.names.add(name);
           edits.set(value.toolCallId, known);
-          if (value.status === 'completed' && known.edit)
-            for (const name of known.names) {
+          if (value.status === 'completed') {
+            const names = known.edit ? known.names : profile.patchFiles?.(known.title, value) ?? [];
+            for (const name of names) {
               const absolute = path.resolve(workspace, name);
               if (inside(workspace, absolute)) files.add(path.relative(workspace, absolute).replaceAll('\\', '/'));
             }
+          }
         } else return;
         onActivity(state.activity);
       };

@@ -152,7 +152,7 @@ const fakeBridge = async () => ({
 // One scripted native ACP process per open. A prompt runs the next script of its core: it may stream
 // updates and call K's tools before returning a stop reason.
 function acpAgents(kind, f) {
-  return async ({onNotification}) => {
+  return async ({onNotification, onRequest}) => {
     let exited = false,
       session = null;
     return {
@@ -177,7 +177,7 @@ function acpAgents(kind, f) {
           }
           const update = value => onNotification({method: 'session/update', params: {sessionId: session, update: value}});
           const step = f.scripts[kind].shift() ?? (async () => ({stopReason: 'end_turn'}));
-          const result = await step({update, text, logFolder});
+          const result = await step({update, text, logFolder, onRequest, session});
           if (kind === 'deepseek') await writeLog(['turn/start', 'turn/end']);
           if (!result.silent) update({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: `${kind} 回覆`}});
           return {stopReason: result.stopReason ?? 'end_turn'};
@@ -542,6 +542,37 @@ test('Gemini and DeepSeek main chats can move too, and a new Gemini room is crea
   }
 });
 
+for (const [kind, model] of [['gemini', 'gemini-3.8-flash'], ['deepseek', 'deepseek-v4-flash']]) {
+  test(kind + ': distinguish a refused fresh handoff from a lost receipt, without replaying either', async () => {
+    for (const refused of [true, false]) {
+      const f = await fixture();
+      try {
+        const {threadId} = await f.c.open({
+          model: 'grok-4.7', effort: 'high', accessMode: 'danger-full-access', permissionConfirmed: true
+        });
+        f.scripts.grok.push(moveDuringTurn(f, 'grok', {nextInstruction: '接手', model}));
+        f.scripts[kind].push(async () => {
+          const error = Error(refused ? 'native rejection' : 'connection lost');
+          if (refused) error.notSent = true;
+          throw error;
+        });
+        await f.c.send({threadId, text: '請換房'});
+        await waitFor(async () => ['sent', 'cancelled', 'uncertain'].includes(
+          (await f.receipt(threadId).catch(() => null))?.status
+        ), 'target delivery receipt');
+        const receipt = await f.receipt(threadId);
+        assert.equal(receipt.status, refused ? 'cancelled' : 'uncertain', receipt.error);
+        assert.equal(receipt.started === false, refused);
+        assert.ok(receipt.newThreadId);
+        assert.equal(f.c.state.threadId, threadId);
+        assert.equal(f.prompts.filter(p => p.kind === kind).length, 1);
+      } finally {
+        await f.c.close();
+      }
+    }
+  });
+}
+
 test('refusals: native subagent running, unknown or non-main target, ended turn, and a source turn that does not complete', async () => {
   const f = await fixture();
   try {
@@ -668,7 +699,8 @@ test('Gemini: native multi-agent tools and a running native command refuse the m
     for (const [title, kind] of [
       ['run_workflow', 'other'],
       ['swarm', 'other'],
-      ['Shell', 'execute']
+      ['Shell', 'execute'],
+      ['mcp_script.ps1', 'execute']
     ]) {
       f.result = null;
       f.scripts.gemini.push(async ({update}) => {
@@ -685,6 +717,29 @@ test('Gemini: native multi-agent tools and a running native command refuse the m
     }
     assert.equal(f.c.state.threadId, threadId);
     assert.equal(f.claudeHosts.length, 0);
+  } finally {
+    await f.c.close();
+  }
+});
+
+test('Gemini: the conversation_create call itself, reported as kind execute, does not refuse the move', async () => {
+  const f = await fixture();
+  try {
+    const {threadId} = await f.c.open({
+      model: 'gemini-3.8-flash',
+      effort: 'low',
+      accessMode: 'danger-full-access',
+      permissionConfirmed: true
+    });
+    f.scripts.gemini.push(async ({update}) => {
+      update({sessionUpdate: 'tool_call', toolCallId: 'tc-mcp', name: 'call_mcp_tool', kind: 'execute', status: 'in_progress'});
+      f.result = await callTool(f.gateways.gemini, 'conversation_create', {nextInstruction: 'x', model: 'claude-sonnet-4-6'});
+      update({sessionUpdate: 'tool_call_update', toolCallId: 'tc-mcp', status: 'completed'});
+      return {};
+    });
+    await f.c.send({threadId, text: '換房'});
+    await waitFor(() => f.result, 'own MCP call');
+    assert.notEqual(f.result.isError, true, f.result.text);
   } finally {
     await f.c.close();
   }
@@ -834,8 +889,51 @@ test('a Grok main chat lists projects and opens a Claude room in another registe
     assert.doesNotMatch(create.description, /SAME project/u);
     assert.match(create.description, /targetWorkspace/u);
     assert.match(create.description, /luna_room_list/u);
+    // The room instructions only point here, so the owner-only conditions must stay in this description.
+    assert.match(create.description, /unless the human asks for another one/u);
+    assert.match(create.description, /transcript=true ONLY when the human explicitly asks/u);
     assert.ok(create.inputSchema.properties.targetWorkspace);
   } finally {
+    await f.c.close();
+  }
+});
+
+test('the human can decline a DeepSeek approval before the first handoff echo', async () => {
+  const f = await fixture();
+  const cancelFixture = Promise.withResolvers();
+  let requested = false;
+  try {
+    const {threadId} = await f.c.open({model: 'grok-4.7', effort: 'high', accessMode: 'workspace-write'});
+    f.scripts.grok.push(moveDuringTurn(f, 'grok', {nextInstruction: '接手', model: 'deepseek-v4-flash'}));
+    let choice;
+    f.scripts.deepseek.push(async ({onRequest, session}) => {
+      const response = onRequest({
+        method: 'session/request_permission',
+        params: {
+          sessionId: session,
+          toolCall: {title: 'pwsh', kind: 'execute', rawInput: {command: 'fixture only'}},
+          options: [{optionId: 'allow', kind: 'allow_once'}, {optionId: 'reject', kind: 'reject_once'}]
+        }
+      });
+      requested = true;
+      choice = (await Promise.race([response, cancelFixture.promise])).outcome.optionId;
+      return {};
+    });
+    await f.c.send({threadId, text: '換到 DeepSeek 新房'});
+    await waitFor(() => f.result?.isError || requested, 'first permission request');
+    assert.equal(f.result.isError, false, f.result.text);
+    const child = (await f.receipt(threadId)).newThreadId;
+    await f.c.open({threadId: child, model: 'deepseek-v4-flash'});
+    const question = f.c.state.questions[0];
+    assert.equal(question.threadId, child);
+    assert.equal(question.kind, 'approval');
+    assert.equal(choice, undefined);
+    await f.c.answer({threadId: child, id: question.id, accept: false});
+    await waitFor(() => choice === 'reject', 'native decline');
+    await waitFor(async () => (await f.receipt(threadId).catch(() => null))?.status === 'sent', 'handoff receipt');
+    assert.equal(f.prompts.filter(p => p.kind === 'deepseek').length, 1);
+  } finally {
+    cancelFixture.resolve({outcome: {outcome: 'cancelled'}});
     await f.c.close();
   }
 });

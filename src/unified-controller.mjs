@@ -123,7 +123,7 @@ export function createUnifiedController(options) {
   // The one point where a person's send (direct or from the queue) reaches a native core.
   // Worker notices, discussion host turns, branch and room-move handoffs call native send
   // directly and never carry coordination notes.
-  const sendWithNotes = async (controller, data, canDeliver) => {
+  const sendWithNotes = async (controller, data, canDeliver, {automatic = false} = {}) => {
     const id = controller.state.threadId,
       epoch = stopEpoch;
     let prepared,
@@ -131,6 +131,13 @@ export function createUnifiedController(options) {
       result,
       attempted = false;
     try {
+      const {text: body = '', attachmentIds = []} = data;
+      if (canDeliver && controller.state.capabilities?.steer === false)
+        throw Error('此核心目前不支援執行中立即送入。');
+      if (!Array.isArray(attachmentIds) || attachmentIds.some(id => typeof id !== 'string'))
+        throw Error('附件格式無效。');
+      if (canDeliver && (typeof body !== 'string' || body.length > 32000 || (!body.trim() && !attachmentIds.length)))
+        throw Error('請輸入 1–32000 字元的訊息或附上檔案。');
       // Claim discussion context only when a human message actually leaves the queue.
       // Queue edits/removals retain the person's original text and consume no handoff.
       prepared = prepareHumanSend ? await prepareHumanSend(data) : undefined;
@@ -142,7 +149,7 @@ export function createUnifiedController(options) {
       attempted = true;
       const message = {...input, text: claim?.text ?? text};
       result = canDeliver
-        ? await controller.steer({...message, automatic: true, canDeliver})
+        ? await controller.steer({...message, automatic, canDeliver})
         : await controller.send(message);
     } catch (error) {
       if (!attempted) error.notSent = true;
@@ -163,6 +170,7 @@ export function createUnifiedController(options) {
   queue = createInputQueue({
     root,
     getController: () => active,
+    held: options.handoffPending,
     send: sendWithNotes,
     onChange() {
       hostRequest?.check();
@@ -170,6 +178,9 @@ export function createUnifiedController(options) {
     }
   });
   const api = {
+    enqueueFollowUp: data => queue.enqueue(data),
+    scheduleFollowUps: () => queue.schedule(),
+    pauseFollowUps: () => queue.pause(),
     async backgroundCommands() {
       return active.backgroundCommands?.() ?? 0;
     },
@@ -456,7 +467,7 @@ export function createUnifiedController(options) {
     async prepareContinuation(data) {
       const supported =
         usesCodexCore(api.state.provider) || (data?.mode === 'fresh' && typeof active.prepareContinuation === 'function');
-      if (changing || queue.sending || queue.state.queuedMessages.length || !supported)
+      if (changing || !supported || (!options.handoffPending?.() && (queue.sending || queue.state.queuedMessages.length)))
         throw Object.assign(Error('聊天室仍有待送操作或尚未支援此原生接續；未建立新聊天室。'), {notCreated: true});
       changing = true;
       try {
@@ -671,13 +682,12 @@ export function createUnifiedController(options) {
     'attachmentSource',
     'artifact',
     'artifactSource',
-    'steer',
     'goal',
     'compact',
     'answer'
   ])
     api[name] = (...args) => {
-      if (changing && ['upload', 'uploadStream', 'steer', 'goal', 'compact', 'answer'].includes(name))
+      if (changing && ['upload', 'uploadStream', 'goal', 'compact', 'answer'].includes(name))
         throw new Error('正在切換對話，請稍候。');
       return active[name](...args);
     };
@@ -777,7 +787,18 @@ export function createUnifiedController(options) {
       check();
     });
   };
+  api.steer = async data => {
+    if (changing) throw Object.assign(Error('正在切換對話。'), {notSent: true});
+    const controller = active, epoch = stopEpoch;
+    return sendWithNotes(controller, data, () => !changing && active === controller && epoch === stopEpoch);
+  };
   api.send = async ({followUpMode, ...data}) => {
+    // A continuation must reach the native send boundary or fail. Never enqueue it for a later turn.
+    if (data.source === 'continuation') {
+      if (changing || queue.sending || queue.state.queuedMessages.length || active.state.busy || active.state.completionPending)
+        throw Object.assign(Error('新聊天室尚未就緒，未送出交接。'), {notSent: true});
+      return active.send(data);
+    }
     if (changing) throw Object.assign(Error('正在切換對話。'), {notSent: true});
     if (
       active.state.busy ||
@@ -791,7 +812,7 @@ export function createUnifiedController(options) {
         );
       return queue.enqueue(data, {steer: followUpMode === 'steer'});
     }
-    return data.source === 'continuation' ? active.send(data) : sendWithNotes(active, data);
+    return sendWithNotes(active, data);
   };
   api.roomNote = async ({id, action}) => {
     if (action !== 'discard') throw Error('未知的協調訊息操作。');
@@ -799,14 +820,19 @@ export function createUnifiedController(options) {
     return roomNotes.discard(active.state.threadId, id);
   };
   api.queue = async data => {
-    if (changing) throw Error('正在切換對話。');
+    if (changing && !options.handoffPending?.()) throw Error('正在切換對話。');
     return queue.action(data);
   };
   api.stop = async beforeStop => {
     stopEpoch++;
-    await queue.pause();
-    if (typeof beforeStop === 'function') beforeStop();
-    return active.stop();
+    const paused = queue.pause();
+    if (typeof beforeStop === 'function') {
+      await paused;
+      beforeStop();
+      return active.stop();
+    }
+    const [result] = await Promise.all([active.stop(), paused]);
+    return result;
   };
   api.selectWorkspace = async data => {
     if (changing || queue.sending) throw Error('正在切換或送出，請稍候。');

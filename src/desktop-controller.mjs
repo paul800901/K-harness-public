@@ -58,7 +58,7 @@ import {
   workerNoticeText,
   workerNeedsAttention
 } from './worker-watch.mjs';
-import {codexInput, projectUserAttachments} from './codex-attachments.mjs';
+import {codexInput, projectUserAttachments, supportsAudio} from './codex-attachments.mjs';
 import {recoveryErrorClass} from './native-error-class.mjs';
 import {codexAuthExpired, reportAuthExpired} from './auth-expiry.mjs';
 
@@ -359,7 +359,8 @@ export function createDesktopController({
   };
   let settlingWorkers = 0,
     terminalRead = 0,
-    nativeCompletionVersion = 0;
+    nativeCompletionVersion = 0,
+    lastCompletedTurnId;
   const changed = () => {
     state.completionPending =
       settlingWorkers > 0 ||
@@ -514,6 +515,7 @@ export function createDesktopController({
     const tool = {
       id,
       name: native ? 'GPT 子代理' : (i.tool ?? i.type),
+      ...(i.type === 'mcpToolCall' && i.server ? {server: i.server} : {}),
       status: native ? (i.kind === 'started' ? 'running' : i.kind) : (i.status ?? status),
       details:
         i.arguments ??
@@ -957,6 +959,16 @@ export function createDesktopController({
       const completedAt = new Date().toISOString(),
         completedTurnId = p.turn?.id ?? turnId;
       if (turnId && completedTurnId !== turnId) return;
+      if (!turnId && !submission && lastCompletedTurnId && completedTurnId && completedTurnId !== lastCompletedTurnId) {
+        // A failed turn may have only a user message. Its position still identifies an earlier turn.
+        const last = state.messages.findIndex(m => m.turnId === lastCompletedTurnId);
+        if (state.messages.some((m, i) => m.turnId === completedTurnId && (m.completedAt || i < last))) return;
+      }
+      // A repeated terminal must not start a second worker settlement while a room is opening.
+      // A correction (different status or error) is still material.
+      if (!turnId && completedTurnId && completedTurnId === lastCompletedTurnId && state.status === p.turn.status &&
+          JSON.stringify(state.turnError?.error ?? null) === JSON.stringify(p.turn.error ?? null)) return;
+      lastCompletedTurnId = completedTurnId;
       if (colabTurn?.turn === completedTurnId) releaseColab();
       // Only a currently owned native turn can supply a new terminal event, not a duplicate or foreign ID.
       if (turnId) nativeCompletionVersion++;
@@ -1824,7 +1836,14 @@ export function createDesktopController({
                   throw Error('真人授權的核對回合已停止或變更；未受理交接。');
               };
               // prepareContinuation owns a read-only opening reservation; every identity/intent guard remains live.
+              const expectedCompletion = nativeCompletionVersion + 1;
+              let terminal;
               const afterTurnCurrent = () => {
+                if (nativeCompletionVersion !== expectedCompletion || lastCompletedTurnId !== requestedTurn)
+                  throw Error('來源已結束其他回合，未送出交接。');
+                const current = JSON.stringify([state.status, state.turnError?.error]);
+                terminal ??= current;
+                if (terminal !== current) throw Error('來源回合的結束狀態已更正，未送出交接。');
                 if (
                   host !== sourceHost ||
                   requestEpoch !== sourceEpoch ||
@@ -2483,11 +2502,12 @@ export function createDesktopController({
       throw error;
     }
   }
-  async function countTerminals(active, parent) {
+  async function countTerminals(active, parent, includeParent = false) {
     const ids = new Set([parent]);
     for (const worker of state.workers)
       if (worker.provider === 'codex' && isNativeWorker(worker) && worker.threadId && !worker.executionUnowned)
         ids.add(worker.threadId);
+    if (includeParent && ids.size === 1) return (await listTerminals(active, parent)).length;
     const loaded = new Set(), cursors = new Set();
     let cursor;
     do {
@@ -2501,7 +2521,7 @@ export function createDesktopController({
     } while (cursor);
     let count = 0;
     for (const id of ids)
-      if (loaded.has(nativeId(id))) count += (await listTerminals(active, id)).length;
+      if ((includeParent && id === parent) || loaded.has(nativeId(id))) count += (await listTerminals(active, id)).length;
     return count;
   }
   async function pauseNativeGoal() {
@@ -2949,7 +2969,7 @@ export function createDesktopController({
           throw Error('原生目標仍在執行或帶有預算限制，不能另建目標繞過用量；未建立新聊天室。');
         const currentWorkers = await workers();
         sourceCurrent?.(goalResult.goal, currentWorkers);
-        if (currentWorkers.some(w => w.settled !== true) || (await listTerminals(host, parent)).length)
+        if (currentWorkers.some(w => w.settled !== true) || (await countTerminals(host, parent, true)))
           throw Error('原工作或子代理未確認結束；未建立新聊天室。');
         const stored = await host.request('thread/read', {threadId: parent, includeTurns: true}),
           last = stored.thread?.turns?.at(-1);
@@ -3333,6 +3353,11 @@ export function createDesktopController({
                     addNotice('warning', disconnected, 'host-disconnected', state.turnError.turnId);
                   else state.error = disconnected;
                   changed();
+                  // No turn/completed follows a lost host. Release only this turn's pending move.
+                  if (turnId && onConversationSettled) {
+                    const interrupted = {threadId: state.threadId, turnId, status: 'interrupted'};
+                    queueMicrotask(() => onConversationSettled(interrupted));
+                  }
                 }
               }
             });
@@ -3958,7 +3983,7 @@ export function createDesktopController({
             {groupId: activeGroupId}
           );
           changed();
-          const input = codexInput(text, attachments);
+          const input = codexInput(text, attachments, {audio: supportsAudio(state)});
           let wasPrepared = false,
             sendOwnership;
           try {
@@ -4073,6 +4098,11 @@ export function createDesktopController({
         throw new Error('請輸入 1–32000 字元的修正內容。');
       if (!Array.isArray(attachmentIds) || attachmentIds.some(id => typeof id !== 'string'))
         throw new Error('附件格式無效。');
+      if (submission && turnId) {
+        const original = turnId;
+        await submission;
+        if (turnId !== original) throw Object.assign(Error('原回合已結束，未立即送入。'), {notSent: true});
+      }
       if (!host || !state.threadId || !state.busy || !turnId || opening || closing || stopping || pendingSteer)
         throw Object.assign(Error('目前沒有可修正的執行中回合。'), {notSent: true});
       const expected = turnId,
@@ -4098,9 +4128,10 @@ export function createDesktopController({
           stopping
         )
           throw new Error('附件檢查期間回合已結束或對話已切換；未立即送入。');
-        if (automatic && (state.goalPending || state.questions.length || canDeliver?.() === false))
+        if (canDeliver?.() === false) throw Error('送出前對話狀態已改變；未立即送入。');
+        if (automatic && (state.goalPending || state.questions.length))
           throw Error('送出前對話狀態已改變；訊息保留排隊。');
-        const input = codexInput(acceptedText, attachments);
+        const input = codexInput(acceptedText, attachments, {audio: supportsAudio(state)});
         attempt.inputText = input[0].text;
         cancelGeminiHandoff();
         attempted = true;

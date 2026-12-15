@@ -67,6 +67,23 @@ export function dshEnvironment(source = process.env, home, {accessMode = 'worksp
 
 // DSH's file tools (packages/fs); DSH reports them as kind `other`, so K recognises them by name.
 export const DSH_EDIT_TOOLS = ['write', 'edit', 'str_replace_editor'];
+// DSH 0.3 reports patch effects in the result, not as ACP diff locations. A stopped
+// patch can have a completed prefix. Never infer writes from the requested patch.
+export function dshPatchFiles(name, update) {
+  if (name !== 'apply_patch' || update.status !== 'completed') return [];
+  const files = [];
+  for (const block of update.content ?? []) {
+    const text = block?.content?.text;
+    if (typeof text !== 'string') continue;
+    const lines = text.split(/\r?\n/u);
+    let i = 1;
+    if (/^Patch stopped after \d+ of \d+ operations\.$/u.test(lines[0]) && lines[1] === 'Completed:') i++;
+    else if (lines[0] !== 'Success. Updated the following files:') continue;
+    for (; i < lines.length && /^[AMD] .+/u.test(lines[i]); i++)
+      if (!lines[i].startsWith('D ')) files.push(lines[i].slice(2));
+  }
+  return files;
+}
 // DSH names MCP tools `mcp__<server>__<tool>`; K matches its own servers by `<server>__<tool>`.
 export const dshToolName = toolCall => String(toolCall.title ?? 'tool').replace(/^mcp__/u, '');
 export const DSH_MISSING = '找不到 DeepSeek Harness；請在設定頁按 DeepSeek「更新」下載官方核心，重開 K。';

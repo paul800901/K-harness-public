@@ -89,6 +89,8 @@ export function workerSummaryText(summary) {
 }
 export function workStatus(state, online = true, now = Date.now()) {
   if (!online) return {kind: 'danger', text: '後端斷線 · 無法確認工作狀態'};
+  if (state.handingOff) return {kind: 'waiting', text: state.continuation?.sending
+    ? '交接已開始送出 · 等待新房確認' : '新房交接中 · 追問留在原房排隊，按停止可取消交接'};
   const connected =
     !['offline', 'error', 'uncertain', 'connecting'].includes(state.status) && state.workerConnection !== 'failed';
   const children = pendingWorkerSummary(currentWorkers(state), connected, now);

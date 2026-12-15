@@ -372,6 +372,75 @@ test('Gemini ready messages remind about permission checks for new and already p
     await updater.close();
   }
 });
+test('HTTP 525 retries only the failed official GET before writing and verifying the core', async t => {
+  const f = await fixture(),
+    calls = [];
+  const version = '1.0.1',
+    checksum = createHash('sha256').update(version).digest('hex');
+  const base = 'https://downloads.claude.ai/claude-code-releases';
+  const latest = base + '/latest',
+    manifest = base + '/' + version + '/manifest.json';
+  const file = base + '/' + version + '/win32-' + process.arch + '/claude.exe';
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url);
+    if (calls.length === 1 || calls.length === 4) return new Response('unavailable', {status: 525});
+    if (url === manifest) return Response.json({platforms: {['win32-' + process.arch]: {checksum}}});
+    return new Response(version);
+  });
+  const updater = createCoreUpdates({...f, release: officialCoreRelease, download: downloadCoreRelease});
+  try {
+    assert.equal((await updater.update('claude')).restartRequired, true);
+    assert.deepEqual(calls, [latest, latest, manifest, file, file]);
+    assert.equal(await f.inspect((await selectedCoreExecutables(f.root, f.active)).claude), version);
+  } finally {
+    await updater.close();
+  }
+});
+
+test('HTTP 525 is bounded and reports the core and stage; other errors do not retry', async t => {
+  const f = await fixture();
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, {status: 525}));
+  const updater = createCoreUpdates({...f, release: officialCoreRelease, download: downloadCoreRelease});
+  t.after(() => updater.close());
+  await assert.rejects(updater.update('codex'), /Codex.*查詢.*HTTP 525.*原核心保持不變/);
+  assert.equal(fetch.mock.callCount(), 2);
+  fetch.mock.mockImplementation(async url =>
+    url.endsWith('.json')
+      ? Response.json({
+          version: '1.0.1',
+          url: 'https://storage.googleapis.com/antigravity-public/antigravity-cli/agy.exe',
+          sha512: 'a'.repeat(128)
+        })
+      : new Response(null, {status: 404})
+  );
+  await assert.rejects(updater.update('gemini'), /Antigravity.*下載.*HTTP 404/);
+  assert.equal(fetch.mock.callCount(), 4);
+  fetch.mock.mockImplementation(async () => {
+    throw Error('fetch failed');
+  });
+  await assert.rejects(updater.update('codex'), /Codex.*查詢.*無法連線/);
+  assert.equal(fetch.mock.callCount(), 5);
+  assert.deepEqual(await selectedCoreExecutables(f.root, f.active), f.active);
+});
+
+test('shutdown cancels the HTTP 525 delay before the next request', async t => {
+  const f = await fixture(),
+    waiting = Promise.withResolvers();
+  const fetch = t.mock.method(
+    globalThis,
+    'fetch',
+    async () => new Response(new ReadableStream({cancel: () => waiting.resolve()}), {status: 525})
+  );
+  const updater = createCoreUpdates({...f, release: officialCoreRelease});
+  const result = updater.update('codex');
+  const failed = assert.rejects(result, {name: 'AbortError'});
+  await Promise.race([waiting.promise, failed]);
+  await updater.close();
+  await failed;
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(updater.pending, false);
+});
+
 test('failed download or version readback leaves selected cores and unrelated data untouched', async () => {
   const f = await fixture();
   await writeFile(path.join(f.root, 'unrelated.txt'), 'keep');

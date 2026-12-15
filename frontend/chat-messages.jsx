@@ -110,6 +110,14 @@ export function Markdown() {
     />
   );
 }
+// Parts subscribes to its own message. A streamed change elsewhere in the
+// transcript needn't reparse this reply or reformat its timestamp.
+const ReplyParts = React.memo(function ReplyParts() {
+  return <MessagePrimitive.Parts components={{Text: Markdown}} />;
+});
+const ReplyTime = React.memo(function ReplyTime({completedAt}) {
+  return <time>{new Date(completedAt).toLocaleTimeString('zh-TW', {hour: 'numeric', minute: '2-digit'})}</time>;
+});
 export const isImageAttachment = a => a.kind === 'image' || /\.(png|jpe?g|webp|gif|avif)$/i.test(a.name ?? '');
 export const attachmentUrl = (id, threadId, download = false) =>
   `/api/attachment?id=${encodeURIComponent(id)}&threadId=${encodeURIComponent(threadId ?? '')}${download ? '&download=1' : ''}`;
@@ -291,6 +299,7 @@ export function UserContent({record}) {
     </>
   );
 }
+const MemoUserContent = React.memo(UserContent);
 export function userCopyText(record) {
   const text = (record?.discussionHandoff ? record.displayText : record?.text) ?? '',
     envelope = parseResponseAnnotations(text);
@@ -372,7 +381,7 @@ export function UserMessage() {
       )}
       {!isCapacityContinuation && (
         <div className="user-bubble">
-          <UserContent key={`${threadId}:${id}`} record={record} />
+          <MemoUserContent key={`${threadId}:${id}`} record={record} />
         </div>
       )}
       {!isCapacityContinuation && !!files.length && (
@@ -449,8 +458,8 @@ export function TurnProcess({group, state}) {
     setExpanded(false);
   };
   const elapsed = elapsedConversationMs(active || unfinished ? {...group, completedAt: null} : group, now),
-    items = group.messages.filter(m => m.role !== 'user' && !isTranscriptReply(m, group)),
-    tools = (state.tools ?? []).filter(t => t.groupId && t.groupId === group.id);
+    items = expanded && group.messages.filter(m => m.role !== 'user' && !isTranscriptReply(m, group)),
+    tools = expanded && (state.tools ?? []).filter(t => t.groupId && t.groupId === group.id);
   const timeline = expanded
     ? [
         ...items.map(item => ({id: item.id, createdAt: item.createdAt, kind: 'message', item})),
@@ -623,7 +632,7 @@ export function AssistantMessage() {
           tabIndex={0}
           aria-label="助理回覆文字，可選取引用"
         >
-          <MessagePrimitive.Parts components={{Text: Markdown}} />
+          <ReplyParts />
         </div>
         <ActionBarPrimitive.Root className="message-actions">
           {quoteable && (isConclusion || completedReply) && (!discussion || isConclusion) && (
@@ -640,11 +649,7 @@ export function AssistantMessage() {
                   <Copy size={15} /> 分支
                 </button>
               )}
-              {record?.completedAt && (
-                <time>
-                  {new Date(record.completedAt).toLocaleTimeString('zh-TW', {hour: 'numeric', minute: '2-digit'})}
-                </time>
-              )}
+              {record?.completedAt && <ReplyTime completedAt={record.completedAt} />}
             </>
           )}
         </ActionBarPrimitive.Root>

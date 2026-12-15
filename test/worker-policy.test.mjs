@@ -90,7 +90,7 @@ test('model protocol reaches Codex instructions while private role preferences s
   assert.match(MODEL_PROTOCOL_GUIDANCE, /不持續輪詢|不做短間隔輪詢/);
   assert.match(MODEL_PROTOCOL_GUIDANCE, /Claude 主對話派出的 Claude 工人可再派一層/);
   assert.match(MODEL_PROTOCOL_GUIDANCE, /其他工人仍不能再派/);
-  assert.match(MODEL_PROTOCOL_GUIDANCE, /上層工人須等到小工人 settled 並自行檢查成果/);
+  assert.match(MODEL_PROTOCOL_GUIDANCE, /上層工人用 luna_wait（timeoutMs=null）等到全部 settled 並自行檢查成果/);
   assert.match(MODEL_PROTOCOL_GUIDANCE, /先確認原工作停止並檢查已有成果，只交接剩餘工作/);
   assert.match(MODEL_PROTOCOL_GUIDANCE, /含另一家沒有額度或管道時的自審例外/);
   assert.match(MODEL_PROTOCOL_GUIDANCE, /原生子代理[^\n]*只完成受派任務，不再派工、不操作主房目標、帳號調度或舊工單/);
@@ -170,8 +170,7 @@ test('auto leaves native GPT defaults unset and supplies the complete routed mod
   assert.match(config.developer_instructions, /not a K heuristic, failure fallback, or automatic retry/);
   assert.match(config.developer_instructions, /native default \(null\)/);
   assert.match(config.developer_instructions, /k_gemini \/ gemini_start/);
-  assert.match(config.developer_instructions, /主代理／子代理是工作角色/);
-  assert.match(config.developer_instructions, /不保證總 Token/);
+  assert.match(config.developer_instructions, /不強制派工，不自行切換目前主代理/);
 });
 test('manual priority keeps GPT native defaults and never advertises discretionary overrides', () => {
   const policy = {model: 'gpt-6.1-sol', effort: 'ultra'},
@@ -238,8 +237,10 @@ test('a Claude coordinating worker gets the catalog and worker protocol without 
     worker = workerPolicyConfig(undefined, {...options, role: 'worker'}).developer_instructions;
   assert.match(main, /native Claude Agent remains available/);
   assert.match(main, /luna_reconcile/);
+  assert.match(main, /executionUnowned[^\n]*不得用來重播、交接、換帳號或恢復暫停目標/);
+  assert.match(main, /其他章節或其他任務的成果也不得當作原任務的交付證據/);
   assert.match(main, /k_luna\.conversation_create/);
-  assert.match(main, /本人指定另一個專案時，才把 luna_room_list 的 projects 名稱或路徑傳給 targetWorkspace/);
+  assert.match(main, /預設在本房專案；帶完整對話或改到其他專案的條件見工具說明/);
   assert.doesNotMatch(main, /SAME project|同專案/);
   assert.doesNotMatch(worker, /開新房／換聊天室|targetWorkspace/);
   for (const mainOnly of [/native Claude Agent remains available/, /luna_reconcile/, /finish the turn and rely on the registered completion/, /K 模型與派工協定/])

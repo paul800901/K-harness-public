@@ -15,7 +15,7 @@ const entry = (model, efforts, defaultReasoningEffort) => ({
   supportedReasoningEfforts: efforts.map(reasoningEffort => ({reasoningEffort})),
   defaultReasoningEffort
 });
-async function fixture() {
+async function fixture({childTerminal = false, childOpening} = {}) {
   await mkdir(base, {recursive: true});
   const root = await mkdtemp(path.join(base, 'fresh-target-'));
   const rows = [],
@@ -55,11 +55,15 @@ async function fixture() {
           if (method === 'account/read') return {account: {type: 'chatgpt'}};
           if (method === 'config/read') return {config: {}};
           if (method === 'thread/start') {
+            if (sequence) childOpening?.();
             row.id = `native-${++sequence}`;
             return {thread: {id: row.id, turns: []}};
           }
           if (method === 'thread/goal/get') return {goal: nativeGoal};
-          if (method === 'thread/backgroundTerminals/list') return {data: []};
+          if (method === 'thread/loaded/list') return {data: ['native-1', 'settled-worker']};
+          if (method === 'thread/backgroundTerminals/clean') childTerminal = false;
+          if (method === 'thread/backgroundTerminals/list')
+            return {data: childTerminal && data.threadId === 'settled-worker' ? [{itemId: 'still-live'}] : []};
           if (method === 'thread/read' && data.threadId === 'settled-worker') {
             if (workerGate) {
               workerGate.enter();
@@ -87,6 +91,7 @@ async function fixture() {
           return {};
         }
       };
+      row.disconnect = host.close;
       row.owner = createDesktopController({
         ...options,
         onConversationSettled: data => {
@@ -131,7 +136,8 @@ async function fixture() {
       }
     ];
     source.hooks.onEvent({method: 'turn/completed', params: {threadId: source.id, turn: source.turns[0]}});
-    await wait(async () => ['sent', 'cancelled', 'uncertain'].includes((await receipt()).status));
+    // Do not open a Windows receipt repeatedly while the writer is replacing it.
+    await wait(() => c.state.threadId !== source.id || ['cancelled', 'uncertain'].includes(c.state.continuation?.status));
   };
   return {
     root,
@@ -294,6 +300,59 @@ for (const scenario of [
     }
   });
 
+for (const event of ['duplicate', 'child-terminal', 'worker-restarted', 'old-tool', 'other-server', 'new-turn', 'corrected', 'old-turn', 'old-failure']) {
+  test('handoff source readback during ' + event, async () => {
+    const f = await fixture({childTerminal: event === 'child-terminal', childOpening() {
+      const threadId = f.source.id;
+      if (event === 'old-turn')
+        f.source.hooks.onEvent({method: 'turn/completed', params: {threadId, turn: {id: 'old', status: 'completed'}}});
+      if (event === 'old-failure')
+        f.source.hooks.onEvent({method: 'turn/completed', params: {threadId, turn: {id: 'old', status: 'failed'}}});
+      if (event === 'corrected')
+        f.source.hooks.onEvent({method: 'turn/completed',
+          params: {threadId, turn: {...f.source.turns[0], status: 'interrupted'}}});
+      if (event === 'new-turn') {
+        for (const status of ['inProgress', 'completed'])
+          f.source.hooks.onEvent({method: status === 'inProgress' ? 'turn/started' : 'turn/completed',
+            params: {threadId, turn: {id: 'later-turn', status, items: []}}});
+      }
+      if (event === 'duplicate')
+        f.source.hooks.onEvent({method: 'turn/completed', params: {threadId, turn: f.source.turns[0]}});
+      if (event === 'worker-restarted')
+        Object.assign(f.source.owner.state.workers[0], {settled: false, status: 'running'});
+      if (event === 'old-tool' || event === 'other-server')
+        f.source.hooks.onEvent({method: 'item/completed', params: {
+          threadId, turnId: event === 'old-tool' ? 'old' : 'turn-' + threadId,
+          item: event === 'old-tool' ? {type: 'commandExecution', id: 'old-command', status: 'completed'} :
+            {type: 'mcpToolCall', id: 'unrelated', server: 'other', tool: 'conversation_create', status: 'completed'}
+        }});
+    }});
+    try {
+      f.source.owner.state.messages.unshift({turnId: 'old', role: 'user', text: 'an earlier turn'});
+      if (event !== 'old-failure')
+        f.source.owner.state.messages.push({turnId: 'old', role: 'assistant', text: 'earlier reply', completedAt: '2026-12-11T00:00:00Z'});
+      f.source.hooks.onEvent({method: 'item/completed', params: {
+        threadId: f.source.id, turnId: 'old',
+        item: {id: 'old-dispatch', type: 'collabAgentToolCall', tool: 'spawn_agent',
+          receiverThreadIds: ['settled-worker'], status: 'completed'}
+      }});
+      await f.source.owner.workers();
+      await f.request({});
+      await f.finish();
+      const receipt = await f.receipt();
+      const sent = ['duplicate', 'old-tool', 'old-turn', 'old-failure'].includes(event);
+      assert.equal(receipt.status, sent ? 'sent' : 'cancelled', receipt.error);
+      assert.equal(f.source.settledEvents.length, ['new-turn', 'corrected'].includes(event) ? 2 : 1);
+      if (event === 'corrected') assert.match(receipt.error, /更正/);
+      if (event === 'new-turn') assert.match(receipt.error, /其他回合/);
+      assert.equal(f.calls.filter(([m]) => m === 'turn/start').length, sent ? 2 : 1);
+      if (event === 'child-terminal') assert.equal(receipt.newThreadId, undefined);
+    } finally {
+      await f.c.close();
+    }
+  });
+}
+
 for (const slow of [false, true])
   test(
     'unchanged settled historical worker readback ' +
@@ -422,3 +481,21 @@ for (const action of ['worker-failure', 'stop', 'new-human', 'new-native-turn', 
       await f.c.close();
     }
   });
+
+test('a disconnected Codex source cancels an accepted move without masking the offline state', async () => {
+  const f = await fixture();
+  try {
+    assert.equal((await f.request({})).accepted, true);
+    assert.equal(f.c.state.handingOff, true);
+    await f.source.disconnect();
+    await wait(() => f.c.state.continuation?.status === 'cancelled');
+    assert.equal(f.c.state.status, 'offline');
+    assert.equal(f.c.state.busy, false);
+    assert.ok(!f.c.state.handingOff);
+    assert.equal((await f.receipt()).status, 'cancelled');
+    assert.equal(f.source.settledEvents.length, 1);
+    assert.equal(f.calls.filter(([method]) => method === 'thread/start').length, 1);
+  } finally {
+    await f.c.close();
+  }
+});

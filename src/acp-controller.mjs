@@ -754,7 +754,24 @@ export function createAcpController(
       stale = seq !== nativeSeq;
       if (!stale) break;
     }
-    if (native && !stale && record?.threadId === thread) applyNative(native);
+    if (!stale && record?.threadId === thread) {
+      if (!current.native && !current.abort.signal.aborted) applyCompactions(native);
+      if (native) applyNative(native);
+      // The ACP prompt failed before its first step. Only the same user input
+      // was put back. Close this idle session so the next send cannot replay it.
+      if (native?.returnedUser && state.status === 'failed' && agent && !current.abort.signal.aborted) {
+        try {
+          try {
+            await agent.request('session/close', {sessionId: record.nativeSessionId});
+          } finally {
+            await closeAgent();
+          }
+        } catch (error) {
+          state.status = 'uncertain';
+          state.error += ` 原生佇列清除未確認：${error.message}`;
+        }
+      }
+    }
     // Reads overtaken every time mean DSH keeps writing: treat it as still working; the log watch ends it.
     if (stale) native = {...native, running: true, jobs: native?.jobs ?? []};
     if (turn === current) turn = null;
@@ -816,6 +833,16 @@ export function createAcpController(
       return await profile.nativeState(home, record.nativeSessionId, {afterSeq: processAfterSeq});
     } catch {
       return null;
+    }
+  }
+  function applyCompactions(native) {
+    if (!profile.nativeState) return;
+    // A partial or unreadable snapshot cannot erase confirmed completions.
+    const count = native?.compactions ?? null;
+    if (state.progress.compactions > (count ?? 0)) state.progress.compactionsComplete = false;
+    else {
+      state.progress.compactions = count;
+      state.progress.compactionsComplete = native?.compactionsComplete === true;
     }
   }
   function applyNative(native) {
@@ -883,7 +910,12 @@ export function createAcpController(
     nativeTimer = setTimeout(async () => {
       const native = await readNative();
       // A read that a newer read, a room change or the end of the turn has overtaken changes nothing.
-      if (!native || seq !== nativeSeq) return;
+      if (seq !== nativeSeq) return;
+      applyCompactions(native);
+      if (!native) {
+        changed();
+        return;
+      }
       applyNative(native);
       const current = turn;
       if (current?.native && !native.running && !current.abort.signal.aborted && !current.ended) {
@@ -960,12 +992,16 @@ export function createAcpController(
         if (index < 0) state.tools.push(entry);
         else state.tools[index] = entry;
         activity.tool(key, status !== 'running', 'tool', entry.name);
-        if (status === 'completed' && (entry.kind === 'edit' || profile.editTools?.includes(entry.name)))
-          for (const target of writeTargets({...update, rawInput: update.rawInput ?? previousTool?.details})) {
+        if (status === 'completed') {
+          const targets = entry.kind === 'edit' || profile.editTools?.includes(entry.name)
+            ? writeTargets({...update, rawInput: update.rawInput ?? previousTool?.details})
+            : profile.patchFiles?.(entry.name, update) ?? [];
+          for (const target of targets) {
             const absolute = path.resolve(state.workspace, target),
               name = path.relative(state.workspace, absolute).replaceAll('\\', '/');
             if (insideWorkspace(absolute) && !state.artifacts.includes(name)) state.artifacts.push(name);
           }
+        }
       } else if (kind === 'usage_update' && Number.isFinite(update.used) && Number.isFinite(update.size))
         state.progress.contextUsage = {used: update.used, size: update.size};
       else if (kind === 'plan' && Array.isArray(update.entries))
@@ -1089,7 +1125,16 @@ export function createAcpController(
       checkNative();
     }
     if (!current || current.loading) return;
-    if (message.method === 'session/update') current.update?.(params.update ?? {});
+    if (message.method === 'session/update') {
+      const update = params.update ?? {};
+      const receipt = current.handoffReceipt;
+      // DeepSeek may send unrelated background events. Wait for our own echo or the prompt reply.
+      if (receipt && (profile.nativeState
+          ? update.sessionUpdate === 'user_message_chunk' && update.content?.text?.includes(receipt.text)
+          : ['user_message_chunk', 'agent_message_chunk', 'tool_call'].includes(update.sessionUpdate)))
+        receipt.resolve({sent: true});
+      current.update?.(update);
+    }
     else current.notification?.(message.method, params.update ?? {});
   }
   // Every native permission prompt is decided here; nothing is approved for longer than once.
@@ -1274,6 +1319,8 @@ export function createAcpController(
       await closeWorkers();
       await closeAgent();
       await resetBrowser();
+      unwatchNative();
+      Object.assign(state.progress, {compactions: null, compactionsComplete: false});
       Object.assign(state, {
         workspace,
         threadId: null,
@@ -1384,12 +1431,13 @@ export function createAcpController(
         state.artifacts = relocation
           ? [...state.previousArtifacts]
           : [...new Set([...state.previousArtifacts, ...state.artifacts])];
+        unwatchNative();
+        state.progress = {...state.progress, compactions: null, compactionsComplete: false};
         await onHistory?.(state);
         signal?.throwIfAborted();
         state.progress = {...state.progress, contextUsage: null, roomUsage: null};
         state.goal = null;
         state.nativeJobs = [];
-        unwatchNative();
         refreshUsage();
         watchNative();
         await prepare();
@@ -1530,7 +1578,7 @@ export function createAcpController(
         state.status = 'working';
         state.error = null;
         changed();
-        let submitted = false;
+        let submitted = false, user;
         try {
           const attachments = [];
           let prompt = text;
@@ -1575,18 +1623,18 @@ export function createAcpController(
             throw error;
           }
           current.abort.signal.throwIfAborted();
-          const groupId = discussionTurn?.id ?? randomUUID(),
-            user = {
-              id: randomUUID(),
-              role: 'user',
-              text,
-              attachments,
-              createdAt: now(),
-              groupId,
-              ...(internal
-                ? {kind: internal.kind, summary: internal.summary}
-                : {source: source === 'continuation' ? 'continuation' : 'local'})
-            };
+          const groupId = discussionTurn?.id ?? randomUUID();
+          user = {
+            id: randomUUID(),
+            role: 'user',
+            text,
+            attachments,
+            createdAt: now(),
+            groupId,
+            ...(internal
+              ? {kind: internal.kind, summary: internal.summary}
+              : {source: source === 'continuation' ? 'continuation' : 'local'})
+          };
           user.turnId = current.turnId = user.id;
           state.messages.push(user);
           if (discussionTurn) {
@@ -1616,6 +1664,7 @@ export function createAcpController(
           await save(user.createdAt);
           current.abort.signal.throwIfAborted();
           const sentAgent = agent;
+          if (source === 'continuation') current.handoffReceipt = {...Promise.withResolvers(), text};
           attempted = true;
           submitted = true;
           current.done = (async () => {
@@ -1624,6 +1673,7 @@ export function createAcpController(
                 sessionId: record.nativeSessionId,
                 prompt: blocks
               });
+              current.handoffReceipt?.resolve({sent: true});
               if (common.block) commonKey = common.key;
               if (rulesBlock) rulesKey = rules;
               const stop = result?.stopReason;
@@ -1637,6 +1687,8 @@ export function createAcpController(
                       ? `${label} 回合已結束：操作未獲核准或被取消。`
                       : null;
             } catch (error) {
+              current.handoffReceipt?.reject(error);
+              if (current.handoffReceipt && error.notSent === true) state.messages = state.messages.filter(m => m !== user);
               if (error.processEnded && current.abort.signal.aborted) state.status = 'interrupted';
               else {
                 state.status = error.processEnded ? 'uncertain' : 'failed';
@@ -1648,9 +1700,13 @@ export function createAcpController(
               await settleTurn(current, view.assistant());
             }
           })();
-          return {sent: true};
+          return current.handoffReceipt ? await current.handoffReceipt.promise : {sent: true};
         } catch (error) {
           if (!submitted) {
+            if (source === 'continuation' && user) {
+              state.messages = state.messages.filter(m => m !== user);
+              await save().catch(() => {});
+            }
             if (!record.nativeSessionId) {
               record.nativeStarted = false;
               await save().catch(() => {});

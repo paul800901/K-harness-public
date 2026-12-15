@@ -245,24 +245,60 @@ test('same-turn fork then fresh conflicts without creating a second room', async
   }
 });
 
-test('fresh pending handoffs cancel on new human input, stop, or shutdown', async () => {
+test('fresh pending handoffs survive rejected input and queue edits but respect stop and shutdown', async () => {
   for (const action of ['send', 'steer', 'queue', 'stop', 'close']) {
     const f = await fixture();
     try {
       await f.request('fresh');
-      if (action === 'failed') await f.finish('failed');
-      else if (action === 'close') await f.c.close();
-      else await f.c[action]({threadId: f.opened.threadId, text: 'new human intent'});
+      const cancel = ['stop', 'close'].includes(action);
+      if (action === 'close') await f.c.close();
+      else if (action === 'stop' || action === 'queue') await f.c[action]({threadId: f.opened.threadId});
+      else await assert.rejects(f.c[action]({threadId: f.opened.threadId, text: 'follow-up'}), {notSent: true});
       f.source.state.busy = false;
       f.source.hooks.onConversationSettled({threadId: f.opened.threadId, turnId: 'transfer-turn', status: 'completed'});
-      await new Promise(r => setTimeout(r, 20));
-      assert.equal((await f.receipt()).status, 'cancelled');
-      assert.equal(f.calls.filter(c => c[0] === 'start').length, 0);
+      await wait(async () => (await f.receipt()).status === (cancel ? 'cancelled' : 'sent'));
+      assert.equal(f.calls.filter(c => c[0] === 'start').length, cancel ? 0 : 1);
     } finally {
       await f.c.close();
     }
   }
 });
+
+for (const outcome of ['refused', 'notSent', 'queued', 'missing', 'fork-refused', 'fork-missing']) {
+  test('first handoff result cannot imply success: ' + outcome, async () => {
+    const f = await fixture();
+    const entered = Promise.withResolvers(), gate = Promise.withResolvers();
+    try {
+      f.blockChildOpen({enter: entered.resolve, promise: gate.promise});
+      await f.request(outcome.startsWith('fork-') ? 'fork' : 'fresh');
+      const done = f.finish();
+      await entered.promise;
+      let attempts = 0;
+      const child = f.owners.at(-1);
+      child.send = async () => {
+        attempts++;
+        if (outcome === 'notSent') throw Object.assign(Error('native rejected'), {notSent: true});
+        if (outcome.endsWith('refused')) return {sent: false};
+        if (outcome === 'queued') return {queued: true};
+      };
+      gate.resolve();
+      await done;
+      const known = outcome.endsWith('refused') || outcome === 'notSent';
+      await wait(async () => (await f.receipt()).status === (known ? 'cancelled' : 'uncertain'));
+      assert.equal((await f.receipt()).started, known ? false : undefined);
+      assert.equal(attempts, 1);
+      const threadId = child.state.threadId, turnId = 'direct-human';
+      child.state.messages.push({role: 'user', source: 'local', turnId, text: '建立新房'});
+      child.state.busy = true;
+      const next = child.hooks.onContinueConversation({threadId, turnId, mode: 'fresh', nextInstruction: 'new request'});
+      if (known) assert.equal((await next).accepted, true);
+      else await assert.rejects(next, /第一回合/);
+    } finally {
+      gate.resolve();
+      await f.c.close();
+    }
+  });
+}
 
 test('fresh unknown creation or send outcomes do not replay; known children remain discoverable', async () => {
   for (const phase of ['create', 'send']) {
@@ -864,7 +900,7 @@ for (const change of ['busy', 'unknown', 'goal', 'newHuman', 'worker', 'command'
   });
 
 for (const action of ['stop', 'send', 'steer', 'queue'])
-  test(`human ${action} cancels a fresh handoff during awaited preparation`, async () => {
+  test(`only stop cancels a fresh handoff during awaited preparation: ${action}`, async () => {
     const f = await fixture();
     let enter, release;
     const entered = new Promise(r => (enter = r)),
@@ -882,10 +918,10 @@ for (const action of ['stop', 'send', 'steer', 'queue'])
       f.source.hooks.onConversationSettled({threadId: f.opened.threadId, turnId: 'transfer-turn', status: 'failed'});
       await entered;
       if (action === 'stop') assert.equal((await f.c.stop({threadId: f.opened.threadId})).continuationCancelled, true);
-      else await assert.rejects(f.c[action]({threadId: f.opened.threadId, text: 'new intent'}), /正在重新連線/);
+      else await assert.rejects(f.c[action]({threadId: f.opened.threadId, text: 'follow-up'}), /正在重新連線|交接中/);
       release();
-      await wait(async () => (await f.receipt()).status === 'cancelled');
-      assert.equal(f.calls.length, 0);
+      await wait(async () => (await f.receipt()).status === (action === 'stop' ? 'cancelled' : 'sent'));
+      assert.equal(f.calls.filter(([method]) => method === 'send').length, action === 'stop' ? 0 : 1);
     } finally {
       release();
       await f.c.close();
@@ -1269,6 +1305,30 @@ for (const action of ['stop', 'send', 'steer', 'queue'])
       }
     });
 
+test('target can be opened and stopped while the first native receipt is outstanding', async () => {
+  const f = await fixture(), entered = Promise.withResolvers(), gate = Promise.withResolvers();
+  f.blockChildSend({enter: entered.resolve, promise: gate.promise});
+  f.failSend(Error('native submission outcome unknown'));
+  try {
+    await f.request('fresh');
+    const done = f.finish();
+    await entered.promise;
+    const {newThreadId: threadId} = await f.receipt();
+    assert.equal(f.c.state.continuation.sending, true);
+    await f.c.open({threadId, model});
+    assert.equal(f.c.state.threadId, threadId);
+    await f.c.stop({threadId});
+    assert.deepEqual(f.calls.filter(([method]) => method === 'stop'), [['stop', threadId]]);
+    gate.resolve();
+    await done;
+    await wait(async () => (await f.receipt()).status === 'uncertain');
+    assert.equal(f.calls.filter(([method]) => method === 'send').length, 1);
+  } finally {
+    gate.resolve();
+    await f.c.close();
+  }
+});
+
 test('late unrelated tool names still cancel an accepted handoff without treating them as its own receipt', async () => {
   const f = await fixture();
   try {
@@ -1294,7 +1354,7 @@ for (const action of ['elapsed', 'stop', 'close', 'human-send', 'source-change']
     };
     try {
       await f.request('fresh');
-      notBefore = Date.now() + (['elapsed', 'source-change'].includes(action) ? 250 : 30000);
+      notBefore = Date.now() + (['elapsed', 'source-change', 'human-send'].includes(action) ? 250 : 30000);
       f.source.state.busy = false;
       f.source.state.status = 'failed';
       f.source.hooks.onConversationSettled({threadId: f.opened.threadId, turnId: 'transfer-turn', status: 'failed'});
@@ -1302,7 +1362,9 @@ for (const action of ['elapsed', 'stop', 'close', 'human-send', 'source-change']
       await new Promise(r => setTimeout(r, 30));
       assert.equal(f.calls.filter(c => c[0] === 'start').length, 0, 'no empty room during local cooldown');
       assert.equal(f.calls.filter(c => c[0] === 'send').length, 0, 'no model generation while cooling down');
-      if (action === 'elapsed') {
+      if (action === 'elapsed' || action === 'human-send') {
+        if (action === 'human-send')
+          await assert.rejects(f.c.send({threadId: f.opened.threadId, text: 'follow-up'}), {notSent: true});
         await wait(() => f.calls.filter(c => c[0] === 'send').length === 1);
         assert.ok(Date.now() >= notBefore);
         assert.equal(checks, 2, 'fresh native proof again after waiting');
@@ -1314,7 +1376,6 @@ for (const action of ['elapsed', 'stop', 'close', 'human-send', 'source-change']
           await wait(() => ['cancelled', 'uncertain'].includes(f.c.state.continuation?.status));
         } else if (action === 'close') await f.c.close();
         else if (action === 'stop') await f.c.stop({threadId: f.opened.threadId});
-        else assert.equal((await f.c.send({threadId: f.opened.threadId, text: 'new instruction'})).sent, true);
         await new Promise(r => setTimeout(r, 30));
         assert.equal(f.calls.filter(c => c[0] === 'send' && c[1].source === 'continuation').length, 0);
         assert.equal(f.calls.filter(c => c[0] === 'start').length, 0, 'cancel before creating any child');

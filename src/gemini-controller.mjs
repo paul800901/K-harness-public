@@ -19,6 +19,8 @@ import {lunaResult} from './luna-bridge.mjs';
 import {approvalRequest} from './desktop-permissions.mjs';
 import {createOfficialGeminiAccount} from './gemini-official-account.mjs';
 import path from 'node:path';
+import {createReadStream} from 'node:fs';
+import {createInterface} from 'node:readline';
 import {lstat, mkdir, readFile, realpath, writeFile} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {googleOpsMcp} from './google-ops-mcp.mjs';
@@ -53,7 +55,7 @@ import {
   workspaceGuidance
 } from './session-workspace.mjs';
 import {normalizeWorkerPolicy, workerPolicyConfig, MODEL_PROTOCOL_GUIDANCE} from './worker-policy.mjs';
-import {writeGeminiCommonRule} from './common-memory.mjs';
+import {commonMemoryPath, globalRulesPath, writeGeminiCommonRule} from './common-memory.mjs';
 import {browserSessionKey} from './browser-mcp-config.mjs';
 import {antigravityModelId, antigravitySupportsMedia} from '../shared/antigravity-models.mjs';
 
@@ -69,6 +71,43 @@ const terminalToolStatus = new Map([
   ['completed', 'completed'], ['failed', 'failed'], ['error', 'failed'],
   ['cancelled', 'cancelled'], ['canceled', 'cancelled']
 ]);
+
+// agy emits a system checkpoint in the main session's step log. The short
+// transcript retains the heading even when the summary body is truncated.
+export async function geminiCompactions(home, id, messages) {
+  const unknown = {compactions: null, compactionsComplete: false};
+  if (!nativeId(id)) return unknown;
+  const file = path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  const latest = messages.findLast(m => m.role === 'user');
+  const since = Math.floor(Date.parse(latest?.createdAt) / 1000) * 1000;
+  const checkpoints = new Set();
+  let next = 0, complete = true, last, inputTime;
+  const stream = createReadStream(file, {encoding: 'utf8'});
+  try {
+    for await (const line of createInterface({input: stream, crlfDelay: Infinity})) {
+      if (!line.trim()) continue;
+      const step = JSON.parse(line);
+      const {step_index: index, source, type, status} = step;
+      if (index !== next++ || !source || !type || !status) complete = false;
+      if (source === 'USER_EXPLICIT' && type === 'USER_INPUT') inputTime = Date.parse(step.created_at);
+      if (source === 'SYSTEM' && type === 'CHECKPOINT') {
+        if (status === 'DONE' && Number.isSafeInteger(index) && index >= 0 &&
+            /^# Resuming from a compaction(?:\r?\n|$)/u.test(step.content))
+          checkpoints.add(index);
+        else complete = false;
+      }
+      last = step;
+    }
+  } catch {
+    complete = false;
+  } finally {
+    stream.destroy();
+  }
+  // A contiguous prefix may still be stale or end partway through a turn.
+  complete &&= inputTime >= since && last?.source === 'MODEL' && last.type === 'PLANNER_RESPONSE' &&
+    last.status === 'DONE' && !last.tool_calls?.length;
+  return {compactions: complete || checkpoints.size ? checkpoints.size : null, compactionsComplete: complete};
+}
 
 const roomOperations = new Map();
 const pendingRollbackSaves = new Map();
@@ -158,8 +197,9 @@ function mapGeminiAcpError(error) {
   return text || 'agy 回合失敗。';
 }
 // agy 1.4.3 expands a rule's @[label](path) include (live probe), so one shared file reaches every room's HOME.
-const memoryGuidance = (file, accessMode) =>
-  `長期記憶：本人糾正做法或要求記住時，先寫出要記的規則並取得本人同意再寫入。只適用本工作區的寫進工作區的 AGENTS.md；跨工作區都適用的寫進 ${file}（各 Gemini 聊天室都會讀到）。不要寫進本聊天室的 ~/.gemini/config，那只屬於這個聊天室。本人也可輸入 /learn。${accessMode === 'read-only' ? '目前唯讀，只寫出建議的規則，由本人決定是否改權限後寫入。' : ''}`;
+// The includes show content without its path, so the shared originals are named here.
+const memoryGuidance = (file, root, accessMode) =>
+  `長期記憶：本人糾正做法或要求記住時，先寫出要記的規則並取得本人同意再寫入。只適用某專案的寫進該工作區的 AGENTS.md；跨工作區且只與 Gemini 有關的寫進 ${file}（各 Gemini 聊天室都會讀到）；各家共用的偏好寫 K 共同記憶 ${commonMemoryPath(root)}；跨模型工作規則寫 K 跨模型全域工作規則 ${globalRulesPath(root)}。目前權限寫不到的檔案，只寫出建議的規則交本人決定。不要寫進本聊天室的 ~/.gemini/config，那只屬於這個聊天室。本人也可輸入 /learn。${accessMode === 'read-only' ? '目前唯讀，只寫出建議的規則，由本人決定是否改權限後寫入。' : ''}`;
 
 // Every choice comes from `agy models`, including its supported effort variants.
 export function geminiModelsFrom(names) {
@@ -315,6 +355,11 @@ export function createGeminiController({
     return path.join(root, '.runtime/gemini-sessions', `${id}.json`);
   };
   const home = () => path.join(root, 'agent-home', 'gemini', 'main', state.threadId);
+  async function refreshCompactions() {
+    const counts = await geminiCompactions(home(), record.nativeSessionId, state.messages);
+    if (state.progress.compactions > (counts.compactions ?? 0)) state.progress.compactionsComplete = false;
+    else Object.assign(state.progress, counts);
+  }
   const save = (activityAt, {rollback = false} = {}) => {
     if (!record) return Promise.resolve();
     const snapshot = structuredClone({
@@ -988,6 +1033,9 @@ export function createGeminiController({
     const temps = Object.entries(env)
       .filter(([key]) => /^(TEMP|TMP)$/iu.test(key))
       .map(([, value]) => value);
+    // ACP 1.5.30+ reads the native deny list. Include the TEMP actually passed to agy.
+    const isolatedTemp = state.accessMode !== 'danger-full-access' ? path.join(home(), 'tmp') : null;
+    if (isolatedTemp) temps.push(isolatedTemp);
     const googleOps = componentEnabled('google') ? await googleOpsMcp(state.workspace, {root}) : null;
     const desktop = componentEnabled('desktop') && await desktopControlMcp({root, fullAccess: state.accessMode === 'danger-full-access'});
     const projectMcp = await geminiProjectMcp(root, state.workspace, state.accessMode);
@@ -997,8 +1045,6 @@ export function createGeminiController({
       desktop
     });
     // The sandbox's AppContainer data lives under this HOME's LOCALAPPDATA (geminiEnvironment).
-    const isolateTemp = state.accessMode !== 'danger-full-access';
-    const isolatedTemp = isolateTemp ? path.join(home(), 'tmp') : null;
     await mkdir(path.join(home(), 'AppData', 'Local'), {recursive: true});
     if (isolatedTemp) await mkdir(isolatedTemp, {recursive: true});
     await mkdir(path.dirname(sharedRules), {recursive: true});
@@ -1014,7 +1060,7 @@ export function createGeminiController({
     );
     await atomicWrite(
       path.join(home(), '.gemini/config/rules/k-learned-rules.md'),
-      `---\ntrigger: always_on\n---\n${memoryGuidance(sharedRules, state.accessMode)}\n@[K 共用學習規則](${sharedRules})\n`
+      `---\ntrigger: always_on\n---\n${memoryGuidance(sharedRules, root, state.accessMode)}\n@[K 共用學習規則](${sharedRules})\n`
     );
     const roomHome = home();
     const common = await queueRoomOperation(file(state.threadId), () =>
@@ -1025,7 +1071,6 @@ export function createGeminiController({
     const rawDeniedWrites = settings.permissions.deny
       .map(rule => /^write_file\((.+)\)$/u.exec(rule)?.[1])
       .filter(target => target && target !== '*');
-    const rawTemps = [...temps, ...(isolatedTemp ? [isolatedTemp] : [])];
     const resolveList = async list => {
       const out = new Set();
       for (const item of list) out.add((await resolveAcpPath(null, item)) ?? path.resolve(item));
@@ -1034,7 +1079,7 @@ export function createGeminiController({
     const [workspaceResolved, writableResolved, tempsResolved, deniedWritesResolved] = await Promise.all([
       resolveAcpPath(null, state.workspace).then(value => value ?? path.resolve(state.workspace)),
       resolveList([sharedRules]),
-      resolveList(rawTemps),
+      resolveList(temps),
       resolveList(rawDeniedWrites)
     ]);
     state.browserAccess = {
@@ -1161,6 +1206,7 @@ export function createGeminiController({
       await resetBrowser();
       state.workspace = workspace;
       state.threadId = null;
+      Object.assign(state.progress, {compactions: null, compactionsComplete: false});
       state.title = '';
       state.messages = [];
       state.tools = [];
@@ -1245,6 +1291,7 @@ export function createGeminiController({
         };
         Object.assign(state, {
           threadId: record.threadId,
+          progress: {...state.progress, compactions: null, compactionsComplete: false},
           workspace,
           model,
           modelDisplayName: choice.displayName,
@@ -1276,6 +1323,7 @@ export function createGeminiController({
           : null;
         if (saved) {
           await restoreGeminiReplyOrder(state.messages, home(), record.nativeSessionId);
+          await refreshCompactions();
           assertActive();
         }
         await onHistory?.(state);
@@ -1453,7 +1501,7 @@ export function createGeminiController({
         state.error = null;
         changed();
         let launched = false,
-          accountLease;
+          user, accountLease;
         try {
           // A held process keeps the lease it started with until it ends.
           accountLease = reuse
@@ -1484,19 +1532,19 @@ export function createGeminiController({
             Object.assign(state, previous);
             throw error;
           }
-          const groupId = discussionTurn?.id ?? randomUUID(),
-            user = {
-              id: randomUUID(),
-              role: 'user',
-              text,
-              attachments,
-              createdAt: now(),
-              groupId,
-              turnId: current.id,
-              ...(internal
-                ? {kind: internal.kind, summary: internal.summary}
-                : {source: source === 'continuation' ? 'continuation' : 'local'})
-            };
+          const groupId = discussionTurn?.id ?? randomUUID();
+          user = {
+            id: randomUUID(),
+            role: 'user',
+            text,
+            attachments,
+            createdAt: now(),
+            groupId,
+            turnId: current.id,
+            ...(internal
+              ? {kind: internal.kind, summary: internal.summary}
+              : {source: source === 'continuation' ? 'continuation' : 'local'})
+          };
           state.messages.push(user);
           if (discussionTurn) {
             current.discussionId = discussionTurn.id;
@@ -1515,14 +1563,16 @@ export function createGeminiController({
             contextNotice: launchConfig.common.notice
           });
           const nativeModel = selected.nativeModels[level ?? 'default'];
-          // Keep ACP mode on `default` so edits/commands/MCP always consult host request_permission
-          // (auto and accept-edits skip request_permission and bypass deniedWrites/junction checks).
+          // Keep ACP mode on `default` so workspace writes reach K for path checks.
+          // Native rules can decide denials and preapproved tools without a host request.
           const acpMode = 'default';
           const isolateTemp = mode !== 'danger-full-access';
           const args = ['acp', '--stdio', ...geminiAccessArgs(mode), '--log-file', path.join(home(), `${user.id}.log`)];
           record.nativeStarted = true;
           await save();
           current.abort.signal.throwIfAborted();
+          const receipt = source === 'continuation' ? Promise.withResolvers() : null;
+          let submitted = false;
           launched = true;
           attempted = true;
           // This turn owns the process (held or new) until it ends.
@@ -1547,6 +1597,7 @@ export function createGeminiController({
             current.latestPromptId = entry.id;
             if (!current.activeAssistantPromptId || !current.inFlight.has(current.activeAssistantPromptId))
               current.activeAssistantPromptId = entry.id;
+            if (receipt && entry.user === user) submitted = true;
             const rpc = current.agent.request('session/prompt', {
               sessionId: record.nativeSessionId,
               prompt: blocks
@@ -1556,6 +1607,7 @@ export function createGeminiController({
             entry.rpc = rpc;
             entry.promise = rpc.then(
               result => {
+                if (entry.user === user) receipt?.resolve({sent: true});
                 current.inFlight.delete(entry.id);
                 entry.stopReason = result?.stopReason;
                 if (!entry.stopReason) entry.error = Error('agy 未提供此回覆的結束原因。');
@@ -1590,6 +1642,10 @@ export function createGeminiController({
                 return {ok: true, result};
               },
               error => {
+                if (entry.user === user && receipt) {
+                  if (error.notSent === true) state.messages = state.messages.filter(m => m !== user);
+                  receipt.reject(error);
+                }
                 if (error?.notSent === true && proc.commonKey === commonKey) proc.commonKey = previousCommonKey;
                 current.inFlight.delete(entry.id);
                 entry.error = error;
@@ -1614,6 +1670,10 @@ export function createGeminiController({
               return;
             const update = params.update;
             if (!update || typeof update !== 'object') return;
+            if (submitted && ((update.sessionUpdate === 'user_message_chunk' &&
+                (!reuse || update.content?.text?.includes(text))) ||
+                (!reuse && ['agent_message_chunk', 'tool_call'].includes(update.sessionUpdate))))
+              receipt.resolve({sent: true});
             const activeTurn = turn === current && !current.abort.signal.aborted;
             if (update.sessionUpdate === 'user_message_chunk') {
               const chunkText = update.content?.type === 'text' ? update.content.text : '';
@@ -1709,9 +1769,12 @@ export function createGeminiController({
               // must not register it as a new background command and keep the lease.
               const status =
                 existing && existing.status !== 'running' ? existing.status : (terminalToolStatus.get(update.status) ?? 'running');
+              // agy 1.5.30 reports MCP calls as kind execute; they are not native commands, and
+              // counting them made conversation_create refuse its own call.
+              const kind = update.kind ?? existing?.kind ?? name;
               const entry = {
                 id: key,
-                kind: update.kind ?? existing?.kind ?? name,
+                kind: kind === 'execute' && name === 'call_mcp_tool' ? 'other' : kind,
                 name,
                 status,
                 details: update.rawInput ?? update.args ?? existing?.details ?? {},
@@ -2006,6 +2069,11 @@ export function createGeminiController({
                           : 'ended'
                 };
             } catch (error) {
+              if (receipt) {
+                if (!submitted) error.notSent = true;
+                if (error.notSent === true) state.messages = state.messages.filter(m => m !== user);
+                receipt.reject(error);
+              }
               current.closing = true;
               readyResolve();
               if (error.unresolvedPid) {
@@ -2043,6 +2111,11 @@ export function createGeminiController({
                   };
               }
             } finally {
+              if (receipt) {
+                const error = Error('新房交接的原生接收狀態未確認。');
+                if (!submitted) error.notSent = true;
+                receipt.reject(error);
+              }
               readyResolve();
               let anyAssistant = false;
               for (const item of current.prompts) {
@@ -2087,6 +2160,7 @@ export function createGeminiController({
                 state.status = 'uncertain';
                 state.error = 'Gemini 帳號狀態保存失敗；原工作未重送。';
               }
+              await refreshCompactions();
               state.busy = false;
               turn = null;
               finish();
@@ -2100,9 +2174,13 @@ export function createGeminiController({
               scheduleWorkers();
             }
           })();
-          return {sent: true};
+          return receipt ? await receipt.promise : {sent: true};
         } catch (error) {
           if (!launched) {
+            if (source === 'continuation' && user) {
+              state.messages = state.messages.filter(m => m !== user);
+              await save().catch(() => {});
+            }
             readyResolve();
             if (goalObjective && state.goal?.objective === goalObjective) state.goal.status = 'failed';
             if (!reuse) await accountLease?.release();
@@ -2207,7 +2285,8 @@ export function createGeminiController({
         };
         const assertDelivery = () => {
           assertSteerable(current, '回合已進入收尾或停止階段，未立即送入。', true);
-          if (automatic && (state.questions.length || canDeliver?.() === false))
+          if (canDeliver?.() === false) throw Error('送出前對話狀態已改變；未立即送入。');
+          if (automatic && state.questions.length)
             throw Error('送出前對話狀態已改變；訊息保留排隊。');
         };
         await queueRoomOperation(file(state.threadId), async () => {

@@ -2179,6 +2179,51 @@ test('Codex sends and steers attachment-only input without inventing user text',
   }
 });
 
+test('Codex sends and steers a recording natively only while the selected model lists audio', async () => {
+  const f = await fixture();
+  try {
+    const prior = f.host.request;
+    f.host.request = async (method, p) => {
+      if (method === 'turn/steer') {
+        f.calls.push({method, p});
+        return {turnId: p.expectedTurnId};
+      }
+      const value = await prior(method, p);
+      return method === 'model/list'
+        ? {
+            ...value,
+            data: value.data.map(row =>
+              row.model === 'gpt-6-astra' ? {...row, inputModalities: ['text', 'image', 'audio']} : row
+            )
+          }
+        : value;
+    };
+    const {threadId} = await f.c.open({model: 'gpt-6-astra'});
+    const clip = await f.c.upload({threadId, name: 'clip.mp3', base64: 'SUQzBAAAAAAA'});
+    const last = method => f.calls.findLast(c => c.method === method).p.input;
+    for (const [model, audio] of [
+      ['gpt-6-astra', true],
+      ['gpt-6-luna', false],
+      ['gpt-6-astra', true]
+    ]) {
+      if (f.c.state.model !== model) await f.c.selectModel({threadId, model, confirmed: true});
+      await f.c.send({text: '聽', attachmentIds: [clip.id]});
+      await f.c.steer({text: '再聽', attachmentIds: [clip.id]});
+      for (const input of [last('turn/start'), last('turn/steer')]) {
+        assert.match(input[0].text, /source\.mp3/);
+        assert.deepEqual(
+          input.slice(1).map(item => [item.type, path.isAbsolute(item.path), path.basename(item.path)]),
+          audio ? [['localAudio', true, 'source.mp3']] : []
+        );
+      }
+      f.hooks.onEvent({method: 'turn/completed', params: {threadId, turn: {id: 'turn-1', status: 'completed'}}});
+      assert.equal(f.c.state.busy, false);
+    }
+  } finally {
+    await f.c.close();
+  }
+});
+
 test('discussion host turn uses existing Codex native ID and its isolated interrupt keeps the host usable', async () => {
   const f = await fixture();
   try {

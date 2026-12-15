@@ -3,6 +3,7 @@ import {mkdir, mkdtemp, readFile, readdir, realpath, stat, copyFile} from 'node:
 import {createReadStream, createWriteStream, existsSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {pipeline} from 'node:stream/promises';
+import {setTimeout as delay} from 'node:timers/promises';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {atomicWrite} from './atomic-write.mjs';
@@ -97,13 +98,24 @@ export const newer = (a, b) => {
   }
   return false;
 };
-async function get(url, signal) {
-  const response = await fetch(url, {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]),
-    headers: {'User-Agent': 'K-harness-core-update'}
-  });
-  if (!response.ok) throw Error(`官方下載失敗（HTTP ${response.status}），原核心保持不變。`);
-  return response;
+async function get(url, signal, action = '官方下載') {
+  const timeout = AbortSignal.timeout(180000);
+  const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const options = {signal: deadline, headers: {'User-Agent': 'K-harness-core-update'}};
+  // Retry only an explicit 525, before handing any bytes to the file writer. Keep the original deadline.
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch(url, options).catch(cause => {
+      signal?.throwIfAborted();
+      throw Error(`${action}時${deadline.aborted ? '連線逾時' : '無法連線'}，原核心保持不變。`, {cause});
+    });
+    if (response.ok) return response;
+    await response.body?.cancel().catch(() => {});
+    if (response.status !== 525 || attempt > 0) {
+      const reason = response.status === 525 ? '官方更新站連線異常，請稍後再試。' : '';
+      throw Error(`${action}失敗（HTTP ${response.status}），原核心保持不變。${reason}`);
+    }
+    await delay(1000, undefined, {signal: deadline});
+  }
 }
 
 // Use the vendors' published distribution metadata, never run downloaded installers.
@@ -362,7 +374,8 @@ export function createCoreUpdates({
           current = active[provider]
             ? await inspect(active[provider], signal, versionEnvironment(process.env, versionEnv), provider)
             : null;
-        const next = await release(provider, {signal});
+        const requestFor = action => url => get(url, signal, `${names[provider]} ${action}`);
+        const next = await release(provider, {signal, request: requestFor('查詢官方版本')});
         if (typeof next.version !== 'string' || !VERSION.test(next.version)) throw Error('官方核心版本資料無效。');
         const entry = selected[provider];
         const withheld = await readWithheldVersions(root, provider);
@@ -389,7 +402,7 @@ export function createCoreUpdates({
           return {message: `${names[provider]} 目前為 ${current}，沒有較新的正式版本。`, restartRequired: false};
         await mkdir(path.join(root, 'updates'), {recursive: true});
         const directory = await mkdtemp(path.join(root, 'updates', `${provider}-${next.version}-`));
-        const file = await download(next, directory, {signal});
+        const file = await download(next, directory, {signal, request: requestFor('下載核心')});
         if ((await inspect(file, signal, versionEnvironment(process.env, versionEnv), provider)) !== next.version)
           throw Error('下載版本讀回不符，原核心保持不變。');
         let previous = entry?.version === current ? entry : (entry?.previous ?? null);

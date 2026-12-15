@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {saveAttachment} from '../src/desktop-files.mjs';
 import {CODEX_READING_GUIDANCE} from '../src/codex-reading.mjs';
 import assert from 'node:assert/strict';
 import {mkdir, mkdtemp, readFile, writeFile} from 'node:fs/promises';
@@ -176,6 +177,55 @@ test('reopening a bridge cannot answer a question left by a previous process', a
     assert.throws(() => bridge.answer({requestId, questionId, answer: '過期答覆'}));
   } finally {
     await bridge.close();
+  }
+});
+
+test('only the current chat’s uploaded recordings reach an audio-capable GPT worker, once', async () => {
+  const effort = [{reasoningEffort: 'high'}];
+  const models = [
+    {model: 'gpt-hears', supportedReasoningEfforts: effort, inputModalities: ['text', 'audio']},
+    {model: 'gpt-deaf', supportedReasoningEfforts: effort, inputModalities: ['text']}
+  ];
+  const attach = async (room, name) =>
+    (await saveAttachment(workspace, room, {name, base64: Buffer.from('test').toString('base64')})).path;
+  const own = await attach('own-room', 'voice.mp3'), other = await attach('other-room', 'voice.m4a');
+  const text = await attach('own-room', 'notes.txt');
+  const outside = path.join(root, 'outside.mp3');
+  await writeFile(outside, 'test');
+  for (const accessMode of ['workspace-write', 'danger-full-access']) {
+    let failure;
+    const {bridge, fixture} = await make({
+      models, accessMode, parentId: 'own-room',
+      threadRead: p => failure && {
+        thread: {id: p.threadId, cwd: workspace, parentThreadId: 'own-room', status: {type: 'idle'}, turns: [failure]}
+      }
+    });
+    const starts = () => fixture.calls.filter(c => c.method === 'turn/start');
+    const run = (id, audioFiles, model = 'gpt-hears') =>
+      bridge.start({requestId: id + accessMode, task: '聽', model, effort: 'high', audioFiles});
+    try {
+      await assert.rejects(run('deaf', [own], 'gpt-deaf'), /沒有聲音輸入/);
+      await assert.rejects(run('other', [own], 'claude-opus-5-5'), /只適用能聽聲音的 GPT/);
+      await assert.rejects(run('outside', [outside]), /只能傳送/);
+      await assert.rejects(run('text', [text]), /錄音原檔/);
+      await assert.rejects(run('foreign', [own, other]), /其他對話/);
+      assert.equal((await bridge.inspect({requestId: 'foreign' + accessMode})).settled, true);
+      assert.equal(fixture.calls.some(c => c.method === 'thread/start'), false);
+      const files = [path.resolve(workspace, own)];
+      const twins = await Promise.all([run('ok', files), run('ok', files)]);
+      assert.equal(twins[0].threadId, twins[1].threadId);
+      assert.deepEqual(starts()[0].p.input.slice(1), [{type: 'localAudio', path: await fs.realpath(files[0])}]);
+      await assert.rejects(run('ok', undefined), /拒絕重送/);
+      await assert.rejects(run('ok', [other]), /拒絕重送/);
+      const record = await run('ok', files);
+      assert.equal(starts().length, 1);
+      failure = {id: record.turnId, status: 'failed', items: [], error: {message: 'The audio input is too long.'}};
+      fixture.host.emit({method: 'turn/completed', params: {threadId: record.threadId, turn: failure}});
+      const failed = await lunaResult(await bridge.wait({requestId: 'ok' + accessMode, timeoutMs: null}));
+      assert.deepEqual([failed.status, failed.error], ['failed', failure.error.message]);
+    } finally {
+      await bridge.close();
+    }
   }
 });
 

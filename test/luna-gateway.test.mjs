@@ -675,6 +675,7 @@ test('MCP start forwards both worker choices and an explicit effort to the bridg
     });
     const listed = await body(await post(config.url, token, {jsonrpc: '2.0', id: 2, method: 'tools/list'}));
     const start = listed.result.tools.find(t => t.name === 'luna_start');
+    assert.equal(start.inputSchema.properties.audioFiles.type, 'array');
     assert.equal(start.inputSchema.properties.model.type, 'string');
     assert.equal(start.inputSchema.properties.model.enum, undefined);
     // 2026-10-27: role preferences live in the private K common memory, not in tool text.
@@ -694,6 +695,7 @@ test('MCP start forwards both worker choices and an explicit effort to the bridg
       'gemini-future-native'
     ]) {
       const args = {requestId: model, task: 'fake task', model, effort: 'low'};
+      if (model === 'gpt-future-native') args.audioFiles = ['clip.m4a'];
       const result = await body(
         await post(config.url, token, {
           jsonrpc: '2.0',
@@ -801,7 +803,7 @@ test('Codex Flash gateway exposes only Gemini tools and forwards account handoff
     const result = await call(3, 'gemini_start', args);
     assert.equal(result.result.structuredContent.accountId, args.accountId);
     assert.deepEqual(calls, [{...args, model: 'gemini-3.8-flash'}]);
-    for (const override of [{model: 'gpt-6-luna'}, {effort: 123}, {model: 3}]) {
+    for (const override of [{model: 'gpt-6-luna'}, {effort: 123}, {model: 3}, {audioFiles: ['clip.m4a']}]) {
       const bad = await call(4, 'gemini_start', {...args, ...override});
       assert.equal(bad.result.isError, true);
     }

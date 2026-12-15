@@ -33,6 +33,7 @@ import {createLunaBridge} from '../src/luna-bridge.mjs';
 import {createUnifiedController} from '../src/unified-controller.mjs';
 import {listMainSessions} from '../src/main-sessions.mjs';
 import {scratchBase} from './scratch.mjs';
+import {compactionLabel} from '../frontend/compaction-status.mjs';
 
 const value = model => JSON.stringify(['deepseek-official', model]);
 // The session config DSH 0.2.1-rc.3 returned in the live ACP probe.
@@ -100,6 +101,7 @@ function fakeDsh({scripts = []} = {}) {
         calls.push({method, params, agent: agents.indexOf(agent)});
         if (method === 'session/new') return {sessionId: (live = randomUUID()), configOptions: CONFIG};
         if (method === 'session/resume') return (live = params.sessionId), {configOptions: CONFIG};
+        if (method === 'session/close') return {};
         if (method === 'session/set_config_option') return {configOptions: CONFIG};
         if (method === 'session/prompt') {
           const step = scripts.shift() ?? (async () => ({stopReason: 'end_turn'}));
@@ -294,6 +296,54 @@ test('DSH next-turn splices remove, replace and retain pending entries across th
   assert.equal((await state()).queued, true, 'claiming the older item leaves the newer one pending');
   log.push(splice(15, 0, 1, []));
   assert.equal((await state()).running, false);
+});
+
+test('DSH returns the same unopened user input on pre-step failure, not a new autonomous round', async () => {
+  const home = await scratch('deepseek-return'),
+    id = randomUUID(),
+    folder = path.join(home, 'sessions', 'ws', id);
+  await mkdir(folder, {recursive: true});
+  const splice = (inserted, removedCount = 0, target = 'next-turn') => ({
+    type: 'agent/inbox/spliced', data: {target, start: 0, removedCount, inserted}
+  });
+  const user = {id: 'one', source: {kind: 'user'}};
+  const read = async (messages, extra = [], afterSeq = -1, beforeReturn = []) => {
+    const events = [
+      splice([user]), {type: 'turn/start'}, splice([], 1), ...beforeReturn, splice(messages),
+      {type: 'turn/end', data: {reason: {kind: 'error'}}}, ...extra
+    ];
+    const rows = [{type: 'session', id}, ...events.map((event, seq) => ({...event, seq}))];
+    await writeFile(path.join(folder, 'session.v4.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'));
+    return dshSessionState(home, id, {afterSeq});
+  };
+  assert.equal((await read([user])).returnedUser, true);
+  const job = await read([user], [{type: 'job/registered', data: {jobId: 'live'}}]);
+  assert.ok(job.running && !job.returnedUser);
+  for (const state of [
+    await read([{...user, id: 'two'}]), await read([user, {id: 'goal'}]),
+    await read([user], [splice([{id: 'step'}], 0, 'next-step')]),
+    await read([user], [], 4), await read([user], [], -1, [{type: 'step/start'}])
+  ]) assert.ok(!state.returnedUser);
+});
+
+test('DSH closes a failed idle session with its returned input before a new send resumes it', async () => {
+  const {controller, fake, native} = await nativeFixture([async () => {
+    Object.assign(native, {running: true, queued: true, returnedUser: true});
+    throw Error('MODEL_SWITCH_COMPACTION_FAILED');
+  }]);
+  await controller.send({text: 'failed input'});
+  await settle(controller);
+  assert.equal(controller.state.status, 'failed');
+  assert.match(controller.state.error, /MODEL_SWITCH_COMPACTION_FAILED/u);
+  assert.equal(controller.state.busy, false);
+  assert.deepEqual(fake.calls.slice(-2).map(c => c.method), ['session/close', 'close']);
+  Object.assign(native, {running: false, queued: false, returnedUser: false});
+  await controller.send({text: 'fresh input'});
+  await settle(controller);
+  assert.ok(fake.calls.some(c => c.method === 'session/resume'));
+  assert.deepEqual(fake.calls.filter(c => c.method === 'session/prompt').map(c => c.params.prompt.at(-1).text),
+    ['failed input', 'fresh input']);
+  await controller.close();
 });
 
 test('DSH goal rounds follow admitted messages of the current goal and revision only', async () => {
@@ -721,6 +771,71 @@ test('closing a room during a running turn: the turn’s own late estimate does 
   assert.equal(controller.state.progress.roomUsage, null);
 });
 
+const compact = (compactionId, phase, data) => ({type: 'compaction/' + phase, data: {compactionId, ...data}});
+const successful = id => [
+  compact(id, 'start'), compact(id, 'summary', {summary: 'test'}),
+  {type: 'user/message', data: {source: {kind: 'compact-checkpoint', compactionId: id}}},
+  compact(id, 'end')
+];
+async function writeDshLog(home, id, rows, header = {}, tail = '') {
+  const folder = path.join(home, 'sessions', '--ws--', id);
+  await mkdir(folder, {recursive: true});
+  const events = [{type: 'session', version: 4, id, delegationDepth: 0, ...header},
+    ...rows.map((row, seq) => ({seq, ...row}))];
+  await writeFile(path.join(folder, 'session.v4.jsonl.zstd'),
+    zstdCompressSync(Buffer.from(events.map(row => JSON.stringify(row) + '\n').join('') + tail)));
+}
+
+test('DeepSeek counts only matched successful compactions in the main log across process boundaries', async () => {
+  const home = await scratch('dsh-compact'), id = randomUUID();
+  const label = async (...args) => {
+    await writeDshLog(home, id, ...args);
+    return compactionLabel(await dshSessionState(home, id, {afterSeq: Infinity}));
+  };
+  const unknown = '壓縮次數未知', partial = '壓縮次數未知（已記錄 1 次）';
+  const failed = [compact('bad', 'start'), compact('bad', 'end', {error: ['cancelled']})];
+  assert.equal(await label([]), unknown);
+  assert.equal(await label(failed), '已壓縮 0 次');
+  assert.equal(await label([...successful('a'), ...failed, ...successful('a'), ...successful('b')]), '已壓縮 2 次');
+  assert.equal(await label([...successful('a'), compact('b', 'start'), compact('b', 'summary')]), partial);
+  assert.equal(await label([...successful('a'), {...compact('c', 'start'), seq: 9}, compact('c', 'end', {error: 'x'})]), partial);
+  assert.equal(await label(successful('a'), {}, '{'), partial);
+  assert.equal(await label([compact('a', 'start'), compact('b', 'summary'), compact('a', 'end')]), unknown);
+  assert.equal(await label([compact('a', 'start'), compact('a', 'end')]), unknown);
+  assert.equal(await label([...successful('a').slice(0, -1), compact('a', 'end', {error: ['commit failed']})]), '已壓縮 0 次');
+  assert.equal(await label(successful('a'), {id: randomUUID()}), unknown);
+  assert.equal(await label(successful('a'), {parentSession: randomUUID(), delegationDepth: 1}), unknown);
+});
+
+test('DeepSeek refreshes compactions at turn end, on log changes and on reopen without leaking to another room', async () => {
+  const model = 'deepseek-flash';
+  let id;
+  const {controller: c, home} = await controllerFixture([async ({params}) => {
+    id = params.sessionId;
+    await writeDshLog(home, id, successful('a'));
+    return {stopReason: 'end_turn'};
+  }]);
+  const label = () => compactionLabel(c.state.progress);
+  try {
+    const first = await c.open({model});
+    assert.equal(label(), '壓縮次數未知');
+    await c.send({text: 'test'});
+    await settle(c);
+    assert.equal(label(), '已壓縮 1 次');
+    await writeDshLog(home, id, [...successful('a'), ...successful('b')]);
+    await until(() => label() === '已壓縮 2 次', 'native log refresh');
+    await c.close();
+    await c.open({...first, model});
+    await until(() => label() === '已壓縮 2 次', 'reopen');
+    await writeDshLog(home, id, [], {}, '{');
+    await until(() => label() === '壓縮次數未知（已記錄 2 次）', 'damaged log');
+    await c.open({model}, {onHistory: s => assert.equal(compactionLabel(s.progress), '壓縮次數未知')});
+    assert.equal(label(), '壓縮次數未知');
+  } finally {
+    await c.close();
+  }
+});
+
 test('opening and finishing a DeepSeek turn reads the room estimate from DSH’s own log', async () => {
   const f = await controllerFixture([async () => ({stopReason: 'end_turn'})]);
   const {controller, home} = f;
@@ -797,6 +912,34 @@ test('a DeepSeek worker: worker overlay, rules in the prompt, native model value
   assert.match(missing.message, /未提供指定模型；未派工/);
   const effort = await worker.run({task: 't', model: 'deepseek-flash', effort: 'xhigh'}).catch(e => e);
   assert.match(effort.message, /推理程度目前不可用；未派工/);
+});
+
+test('DSH patch receipts report only completed workspace outputs in both rooms and workers', async () => {
+  const script = async ({update}) => {
+    const receipt = (toolCallId, text, status = 'completed', title = 'apply_patch') => {
+      update({sessionUpdate: 'tool_call', toolCallId, title, kind: 'other', status: 'in_progress',
+        rawInput: {input: '*** Begin Patch\n*** Add File: planned.txt\n+example\n*** End Patch'}});
+      update({sessionUpdate: 'tool_call_update', toolCallId, status, content: [{type: 'content', content: {type: 'text', text}}]});
+    };
+    receipt('a', 'Success. Updated the following files:\nA result one.txt\nM sub/第二.txt\nM ../outside.txt\nD deleted.txt');
+    receipt('b', 'Patch stopped after 2 of 4 operations.\r\nCompleted:\r\nA moved.txt\r\nM sub/第二.txt\r\nFailed:\r\nA ignored.txt');
+    receipt('c', 'Success. Updated the following files:\nA failed.txt', 'failed');
+    receipt('d', 'Success. Updated the following files:\nA read.txt', 'completed', 'read');
+    return {stopReason: 'end_turn'};
+  };
+  const expected = ['result one.txt', 'sub/第二.txt', 'moved.txt'];
+  const {controller, root, fake} = await controllerFixture([script, script]);
+  await controller.open({model: 'deepseek-flash', effort: 'max', accessMode: 'workspace-write'});
+  await controller.send({text: 'patch'});
+  await settle(controller);
+  assert.deepEqual(controller.state.artifacts, expected);
+  await controller.close();
+  const worker = createDeepSeekWorker({
+    root, workspace: root, env: {}, executable: path.join(root, 'DeepSeek Harness.exe'),
+    apiKey: async () => 'sk-test', openAgent: fake.openAgent
+  });
+  const result = await worker.run({task: 'patch', model: 'deepseek-flash', effort: 'max'});
+  assert.deepEqual(result.outputFiles, expected);
 });
 
 test('DeepSeek workers are routable from every main core and billed openly to the API balance', async () => {

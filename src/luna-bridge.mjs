@@ -9,6 +9,8 @@ import {threadPermissions, turnPermissions} from './desktop-permissions.mjs';
 import {listMainModels} from './main-models.mjs';
 import {stopThreadTerminals} from './background-terminals.mjs';
 import {checkedPath} from './files.mjs';
+import {loadAttachment} from './desktop-files.mjs';
+import {supportsAudio} from './codex-attachments.mjs';
 import {createGeminiWorker, UNKNOWN_OUTPUT_FILES_NOTE} from './gemini-worker.mjs';
 import {isAntigravityModel} from '../shared/antigravity-models.mjs';
 import {createClaudeWorker} from './claude-worker.mjs';
@@ -188,6 +190,7 @@ function extractThread(thread, workspace, record) {
   } else if (latest?.status === 'failed') {
     record.status = 'failed';
     record.settled = true;
+    if (latest.error?.message) record.error = latest.error.message;
   } else if (!latest && record.cancelRequested && ['idle', 'notLoaded'].includes(thread?.status?.type)) {
     record.status = 'cancelled';
     record.settled = true;
@@ -532,6 +535,7 @@ export async function createLunaBridge({
       withdrawQuestion(record);
       record.status = status === 'interrupted' ? 'cancelled' : status === 'failed' ? 'failed' : 'completed';
       record.settled = true;
+      if (status === 'failed' && p.turn.error?.message) record.error = p.turn.error.message;
       for (const key of approvalItems.keys())
         if (key.startsWith(`${p.threadId}:${p.turn?.id}:`)) approvalItems.delete(key);
     }
@@ -683,7 +687,23 @@ export async function createLunaBridge({
     }
     return clone(record);
   }
-  async function start({requestId, task, model, effort, accountId, handoffFrom}) {
+  // Public workers can receive recordings explicitly attached to their own parent chat.
+  // Resolve the stored upload rather than passing a model-supplied path to the native core.
+  async function workerAudio(files) {
+    const audio = [];
+    for (const file of files) {
+      const relative = path.relative(workspace, path.resolve(workspace, file));
+      const [runtime, uploads, id, name, extra] = relative.split(path.sep);
+      if (runtime !== '.runtime' || uploads !== 'uploads' || !id || !name || extra !== undefined)
+        throw Error('只能傳送目前工作區內本聊天室上傳的錄音附件，未派工。');
+      const item = await loadAttachment(workspace, parentId, id);
+      if (item.kind !== 'audio' || !/^source\.(wav|mp3|m4a)$/iu.test(name) || path.normalize(item.path) !== relative)
+        throw Error('請指定本聊天室的 WAV、MP3 或 M4A 錄音原檔，未派工。');
+      audio.push(await checkedPath(workspace, item.path, false));
+    }
+    return audio;
+  }
+  async function start({requestId, task, model, effort, accountId, handoffFrom, audioFiles}) {
     if (closed || closing) throw new Error('Luna bridge 正在關閉或已關閉。');
     if (!safeId(requestId) || typeof task !== 'string' || !task.trim() || task.length > 32000)
       throw new Error('requestId 或 task 無效。');
@@ -700,6 +720,8 @@ export async function createLunaBridge({
     // Work already dispatched can still be read, waited for and stopped.
     if (choice.model !== 'auto' && !componentEnabled(workerComponent(choice.model)))
       throw Error('這個模型所屬的元件未選取；請由使用者在「設定 → 元件」加入。未派工，也未改用其他模型。');
+    if (audioFiles !== undefined && !choice.model.startsWith('gpt-'))
+      throw Error('audioFiles 只適用能聽聲音的 GPT 型號，未派工。');
     if (isAntigravityModel(choice.model))
       return startProcess({provider: 'gemini', requestId, task, accountId, handoffFrom, ...choice});
     if (choice.model.startsWith('claude-')) {
@@ -725,18 +747,26 @@ export async function createLunaBridge({
       );
     if (codexError) throw Error(`Codex 子代理初始化失敗：${codexError.message}；未轉派 Gemini。`);
     const policy = validateWorkerPolicy(choice, models);
+    const differs = row =>
+      row?.task !== task ||
+      row.model !== policy.model ||
+      row.effort !== policy.effort ||
+      JSON.stringify(row.audioFiles) !== JSON.stringify(audioFiles);
     const existing = await inspect({requestId});
     if (existing) {
-      if (existing.task !== task || existing.model !== policy.model || existing.effort !== policy.effort)
+      if (differs(existing))
         throw new Error('相同 requestId 已綁定不同 task 或模型設定；拒絕重送。');
       return existing;
     }
-    if (operations.has(requestId)) {
-      const pending = records.get(requestId);
-      if (pending?.task !== task || pending.model !== policy.model || pending.effort !== policy.effort)
-        throw new Error('相同 requestId 已綁定不同 task 或模型設定；拒絕重送。');
-      return operations.get(requestId);
+    // inspect yields; reserve synchronously after it to deduplicate concurrent starts.
+    const pending = records.get(requestId);
+    if (pending) {
+      if (differs(pending)) throw new Error('相同 requestId 已綁定不同 task 或模型設定；拒絕重送。');
+      return operations.get(requestId) ?? clone(pending);
     }
+    if (closed || closing) throw new Error('Luna bridge 正在關閉或已關閉。');
+    if (audioFiles !== undefined && !supportsAudio(models.find(row => row.model === policy.model)))
+      throw Error('這個 GPT 型號的官方目錄沒有聲音輸入，未派工，也未改用其他模型。');
     const record = {
       requestId,
       parentId,
@@ -750,6 +780,7 @@ export async function createLunaBridge({
       threadId: null,
       turnId: null,
       task,
+      ...(audioFiles ? {audioFiles} : {}),
       output: '',
       outputFiles: [],
       workspace,
@@ -760,6 +791,23 @@ export async function createLunaBridge({
     const operation = (async () => {
       await persist(record);
       changed(record);
+      let audio;
+      if (audioFiles) {
+        try {
+          audio = await workerAudio(audioFiles);
+        } catch (error) {
+          // A local validation failure occurs before any native request.
+          record.settled = true;
+          throw error;
+        }
+        if (record.cancelRequested) {
+          record.status = 'cancelled';
+          record.settled = true;
+          await persist(record);
+          changed(record);
+          return clone(record);
+        }
+      }
       const instruction = `你是 K HARNESS 的 Codex 子代理。只執行下列任務，不得再委派子代理。${workerTaskScope(accessMode)}若需要主代理回答才能完成，呼叫 k_ask_parent 並等待工具回傳後繼續，不在最終回覆留下待答問題。${WORKER_SERVICE_RULE}\n\n<DELEGATED_TASK>\n${task}\n</DELEGATED_TASK>`;
       const permissions = threadPermissions(accessMode, workspace);
       const effective = await host.request('config/read', {includeLayers: false, cwd: workspace});
@@ -809,7 +857,7 @@ export async function createLunaBridge({
         threadId: record.threadId,
         model: policy.model,
         effort: policy.effort,
-        input: [{type: 'text', text: instruction}],
+        input: [{type: 'text', text: instruction}, ...(audio ?? []).map(file => ({type: 'localAudio', path: file}))],
         additionalContext: codexCommonContext(root),
         ...turnPermissions(accessMode, workspace)
       });
@@ -824,7 +872,6 @@ export async function createLunaBridge({
       .catch(async error => {
         // A request timeout can mean the native operation happened. Preserve ambiguity and require inspect.
         record.status = /timed out|not confirmed|do not replay/i.test(error.message) ? 'unresolved' : 'failed';
-        record.settled = false;
         record.error = error.message;
         await persist(record).catch(() => {});
         changed(record);

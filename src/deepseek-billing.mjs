@@ -101,7 +101,7 @@ export function deepseekPeak(time) {
 const priceFor = (prices, model) => prices.models[model] ?? prices.models[prices.aliases?.[model]] ?? null;
 
 // Native DSH session log: one JSONL record per event, zstd-compressed, appended as DSH works. Only usage
-// numbers, model names, times, turn / goal / background-job boundaries and web tool calls are read;
+// numbers, model names, times, turn / goal / background-job / compaction boundaries and web tool calls are read;
 // message text is never kept.
 export async function dshSessionFolder(home, nativeSessionId) {
   if (!/^[0-9a-f-]{36}$/iu.test(nativeSessionId ?? '')) return null;
@@ -176,20 +176,70 @@ export async function dshSessionState(home, nativeSessionId, {afterSeq = -Infini
   // Keep each pending entry's insertion sequence so a later removal cannot revive work from
   // a previous process. DSH logs normalized array splices, including claims and cancellations.
   const nextTurn = [];
+  let claimedUser, returnedUser = false, pendingSteps = 0;
   const jobs = new Map();
-  for (const event of events(text, ['"turn/', '"agent/inbox/spliced"', '"goal/change"', '"user/message"', '"job/'])) {
+  // DSH serializes compactions. Both success and failure write an end event.
+  // Count the whole main session, including transactions before processAfterSeq.
+  const completed = new Set();
+  let main = false, complete = true, nextSeq = -1, pending = null, summarized = false;
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      complete = false;
+      continue;
+    }
+    if (nextSeq === -1 && event?.type === 'session') {
+      main = event.id === nativeSessionId && !event.parentSession && !event.delegationDepth;
+      nextSeq = 0;
+      continue;
+    }
+    if (!event?.type || event.seq !== nextSeq) complete = false;
+    nextSeq++;
+    if (!event) continue;
     const data = event.data ?? {};
     const at = Number.isFinite(event.seq) ? event.seq : -1;
-    if (event.type === 'turn/start') {
+    if (event.type === 'compaction/start') {
+      const id = data.compactionId;
+      if (pending || typeof id !== 'string' || !id.trim()) complete = false;
+      pending = typeof id === 'string' && id.trim() ? id : null;
+      summarized = false;
+    } else if (event.type === 'compaction/summary') {
+      if (pending && pending === data.compactionId) summarized = true;
+      else complete = false;
+    } else if (event.type === 'compaction/end') {
+      if (!pending || pending !== data.compactionId) complete = false;
+      else if (data.error == null) {
+        if (summarized) completed.add(pending);
+        else complete = false;
+      }
+      pending = null;
+    } else if (event.type === 'turn/start') {
       open = true;
       openAt = at;
+      claimedUser = undefined;
+      returnedUser = false;
       goalRound = undefined;
       // An unindexed queue indication has no explicit claim. Indexed DSH entries remain until spliced out.
       if (nextTurn[0]?.unindexed) nextTurn.shift();
-    } else if (event.type === 'turn/end') open = false;
-    else if (event.type === 'agent/inbox/spliced' && data.target === 'next-turn') {
-      const entry = {at, unindexed: data.start === undefined};
-      nextTurn.splice(data.start ?? 0, data.removedCount ?? 0, ...(data.inserted ?? []).map(() => entry));
+    } else if (event.type === 'step/start') claimedUser = undefined;
+    else if (event.type === 'turn/end') {
+      // DSH 0.3 returns a claimed prompt before ending a failed pre-step. The
+      // driver is idle, but the next prompt would also run this failed input.
+      returnedUser = open && data.reason?.kind === 'error' && !!claimedUser &&
+        nextTurn.length === 1 && nextTurn[0].userId === claimedUser;
+      open = false;
+    } else if (event.type === 'agent/inbox/spliced' && data.target === 'next-step') {
+      pendingSteps += (data.inserted?.length ?? 0) - (data.removedCount ?? 0);
+    } else if (event.type === 'agent/inbox/spliced' && data.target === 'next-turn') {
+      returnedUser = false;
+      const inserted = (data.inserted ?? []).map(message => ({
+        at, unindexed: data.start === undefined, userId: message?.source?.kind === 'user' ? message.id : undefined
+      }));
+      const removed = nextTurn.splice(data.start ?? 0, data.removedCount ?? 0, ...inserted);
+      if (open && removed.length && data.outcome !== 'canceled') claimedUser = removed[0].userId;
     } else if (event.type === 'goal/change') {
       goal = data.operation === 'clear' ? null : data.goal;
       rounds = Number(data.roundsStarted) || 0;
@@ -226,9 +276,14 @@ export async function dshSessionState(home, nativeSessionId, {afterSeq = -Infini
   const live = [...jobs].filter(([, job]) => job.at > afterSeq);
   open &&= openAt > afterSeq;
   const queued = nextTurn.some(entry => entry.at > afterSeq);
+  complete &&= main && nextSeq > 0 && !pending;
   return {
+    compactions: main && (complete || completed.size) ? completed.size : null,
+    compactionsComplete: complete,
     lastSeq,
     running: open || queued || live.length > 0,
+    ...(complete && returnedUser && queued && pendingSteps === 0 && !live.length && openAt > afterSeq
+      ? {returnedUser: true} : {}),
     open,
     queued,
     jobs: live.map(([id, job]) => ({id, label: job.label.slice(0, 200)})),

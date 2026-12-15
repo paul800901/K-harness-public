@@ -111,7 +111,7 @@ export function QueuedMessages({state, action, request}) {
           item={item}
           threadId={state.threadId}
           busy={state.busy}
-          canSteer={state.capabilities?.steer !== false}
+          canSteer={!state.handingOff && state.capabilities?.steer !== false}
           action={action}
           request={request}
         />
