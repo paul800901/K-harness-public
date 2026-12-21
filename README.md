@@ -23,6 +23,7 @@ K 是 Windows 上的 AI 工作台。你可以在同一個視窗管理專案、�
 | 與艾瑪通話 | 選取「語音秘書艾瑪」，在「API 連線」設定自己的 Gemini Live 金鑰並允許麥克風。依 API 用量計費。預設關閉 Google 搜尋與額外資料夾，詳見[設定說明](docs/windows-install.md#如何核對這台電腦)。 |
 | 連結 Muse 等外接助理 | 勾選「外接助理」後，在電腦完成[本機配對](docs/external-assistants.md)。配對預設唯讀，可讀取聊天室與已登記工作區的文字檔。 |
 | 用手機連回工作台 | 在自己的電腦設定遠端連線、HTTPS 網址與登入。Android 手機端是連回 Windows 工作台的選用配件。 |
+| 用電腦聽寫中文 | 勾選「聽寫」，依[本機聽寫](#本機聽寫)選 Windows、Qwen3-ASR 臺灣版或 Whisper。使用 [GPT 辨識](#gpt-聽寫)可略過本機模型設定。 |
 | 使用本機模型或 Colab | 設定自己的推論環境、模型與位置。使用 Colab 時請確認所選帳號及運算費用。 |
 
 ## 秘書室
@@ -47,7 +48,27 @@ GPT 辨識把錄音送到 OpenAI，不需要 Python、Whisper、本機模型、N
 
 ## 本機聽寫
 
-選取「聽寫」後，Windows 桌面版和手機連線介面會顯示麥克風圖示；尚未設定時，點選即顯示說明。選擇本機辨識時，一般瀏覽器直接開啟網頁會使用瀏覽器提供的語音服務，啟用前會詢問同意；選 GPT 辨識則使用上述訂閱路徑。你可以選擇 Windows 語音辨識，或使用自己的離線 Whisper 環境。Whisper 可用相容的 NVIDIA 顯卡加速，程式也有 CPU 辨識路徑，速度依電腦而異。
+選取「聽寫」後，Windows 桌面版和手機連線介面會顯示麥克風圖示；尚未設定時，點選即顯示說明。選擇本機辨識時，一般瀏覽器直接開啟網頁會使用瀏覽器提供的語音服務，啟用前會詢問同意；選 GPT 辨識則使用上述訂閱路徑。Windows 桌面版與手機連線可選 Windows 語音辨識、Qwen3-ASR 臺灣版或 Whisper。後兩者都能用 CPU，也可選配 NVIDIA 加速。
+
+### Qwen3-ASR 臺灣版
+
+想用自己的電腦聽寫中文，可以選這一項。K 會在本機分段辨識、整理繁體字，遇到疑似重複抄寫提示詞時會拿掉提示再聽。模型回報截斷時會嘗試分段重聽，仍不完整就顯示失敗，保留原草稿。從手機連線使用時，錄音由執行 K 的電腦處理。
+
+這是選用功能。一般安裝和更新不會下載模型或改變原有聽寫方式。以下使用 Windows x64 和 Python 3.11。先完全離開 K，在儲存庫資料夾開啟 PowerShell。若你先前已安裝公開版，請確認這個資料夾的 `Setup-K.ps1` 已有 `-DownloadQwen` 選項。使用官方公開版 `main` 且沒有自行修改時，可先執行 `git pull --ff-only` 更新原始碼。
+
+下面前兩行建立獨立環境並安裝套件，最後一行會下載約 2.19 GB 的 [Maxkuo 臺灣版 Q8_0 模型](https://huggingface.co/Maxkuo/Qwen3-ASR-1.7B-zh-TW-GGUF)，並建置所選版本的 K。
+
+```powershell
+py -3.11 -m venv .local\asr
+.\.local\asr\Scripts\python.exe -m pip install transcribe-cpp==0.6.0 faster-whisper==1.2.1 numpy==2.2.1 opencc-python-reimplemented==0.1.7
+.\Setup-K.ps1 -DictationProvider qwen -DictationPython .\.local\asr\Scripts\python.exe -DownloadQwen
+```
+
+已有相同模型時，將最後一行的 `-DownloadQwen` 換成 `-DictationModel "模型的完整檔案路徑"`。安裝程式會核對檔案大小與 SHA-256，已有的檔案不會被覆寫。模型和 Python 套件各自依來源授權使用。K 透過 [transcribe.cpp](https://pypi.org/project/transcribe-cpp/0.6.0/) 辨識，使用 faster-whisper 內附的語音分段功能，無須另備 Whisper 模型。
+
+開啟 K，在「設定 → 元件」勾選「聽寫」，到「設定 → 聽寫」選「本機辨識」。按麥克風說一句話再按停止，核對文字有沒有進入草稿。需要顯卡加速或自訂詞彙時，請看[進階設定](docs/windows-install.md#本機聽寫進階設定)。
+
+### Windows 語音辨識和 Whisper
 
 設定 Windows 辨識時，安裝參數是 `-DictationProvider windows`。請先安裝 Windows 繁體中文（臺灣）的語音辨識引擎。選擇 Whisper 時，使用 `-DictationProvider whisper`、`-DictationPython` 與 `-DictationModel` 指定自己的 Python 和本機模型資料夾。Python 環境需可載入 faster-whisper、NumPy 與 OpenCC；目前已驗證 faster-whisper 1.2.1，舊環境須先核對語音分段介面相容性，詳見[核心與聽寫相容性](docs/windows-install.md#核心相容性與更新)。若要用顯卡加速，請在同一個標準 Windows Python venv 裡準備與模型執行套件相容的 NVIDIA cuBLAS、cuDNN 及 CUDA 執行程式庫。K 會檢查顯卡的使用率及可用記憶體。低於 2,500 MiB、三次取樣中至少兩次使用率達 70%，或無法載入 GPU 時，會改用 CPU。4,500 MiB 以上可選用 float16。重新開啟 K 後，先說一句話，停止並查看草稿，即可檢查辨識是否正常。
 

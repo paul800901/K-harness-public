@@ -26,7 +26,7 @@
 | --- | --- |
 | 元件 | 在「設定 → 元件」更改選擇。工作區與聊天室共用這台電腦的選擇。 |
 | 已選的 AI 核心 | 在「設定」查看個別核心是否已安裝、是否登入。用該核心開房收到回覆後，即可確認這個帳號能正常工作。 |
-| 本機聽寫 | 在安裝位置的 `.local/runtime.json` 核對 `dictationProvider`。選 Whisper 時還需核對 `dictationPython`、`dictationModel` 指向自己的檔案。用麥克風說一句話並停止，確認草稿出現文字。 |
+| 本機聽寫 | 在安裝位置的 `.local/runtime.json` 核對 `dictationProvider`。選 Qwen3-ASR 或 Whisper 時還需核對 `dictationPython` 指向自己的 python.exe，`dictationModel` 分別指向 Q8_0 檔案或 Whisper 模型資料夾。用麥克風說一句話並停止，確認草稿出現文字。 |
 | GPT 聽寫 | 選取 Codex 與聽寫元件，完成自己的 Codex 官方訂閱登入，在「設定 → 聽寫」選 GPT 辨識。偏好存在 K 私有狀態的 `.runtime/dictation-provider`，與本機引擎設定分開。不需安裝 Python 或模型；用一句話測試並核對草稿後，才可確認此帳號能使用。錄音送往 OpenAI，用量依帳號。 |
 | K 專用瀏覽器 | 在電腦上執行 `scripts/Setup-K-Browser.ps1` 設定自己的 Chrome；需要無痕操作時，在該擴充功能的詳細資料中勾選允許無痕模式。 |
 | 桌面控制 | 使用者自行安裝 Windows-MCP，將其程式位置以 `executable` 寫入 K 私有狀態內的 `.runtime/desktop-control.json`。此工具只提供給具備完整存取權的主對話。 |
@@ -39,6 +39,38 @@
 K 桌面啟動器使用的 `K_CANDIDATE_ROOT` 是本次安裝的執行目錄；表中的「K 私有狀態」位於其中的 `vault/private-state`。設定是否存在可以檢查，完整金鑰或權杖不需要貼給 AI。
 
 元件選擇與手機遠端授權分開保存。要撤銷已設定的遠端入口，可在安裝目錄執行 `node scripts/configure-remote.mjs --root "私有狀態完整路徑" --revoke`。
+
+## 本機聽寫進階設定
+
+先完成 [README 的本機聽寫設定](../README.md#本機聽寫)。只選 Windows 或 GPT 辨識可以跳過以下步驟。
+
+### Qwen3-ASR 下載與加速
+
+- `-DownloadQwen` 只在指定 `-DictationProvider qwen` 時可用。下載位置是安裝資料夾下的 `.local\models\Qwen3-ASR-1.7B-zh-TW-Q8_0.gguf`。安裝程式會先檢查既有檔案，相符就重用。檔案不符時請另行取得正確版本，用 `-DictationModel` 指定完整檔案路徑。
+- 版本固定在 [模型檔案清單](https://huggingface.co/Maxkuo/Qwen3-ASR-1.7B-zh-TW-GGUF/tree/f8c9aef94329e30f6c408a6d5c9255d83367a406) 的 Q8_0，大小 2,185,031,008 位元組，SHA-256 為 `86376ba5f4d1ca8c9be23da31c9fd1c0f7ee2c2d8e3a74fe2e764d76a6aced80`。
+- 只用 CPU 即可聽寫。若電腦支援 NVIDIA CUDA 12，可在完全離開 K 後，從原儲存庫資料夾執行下列選用指令，安裝 [transcribe.cpp 0.6.0 的加速套件](https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0)及其相依程式庫。這會額外下載檔案。重新開啟 K 後，若顯示記憶體可用量低於 3,000 MiB、三次取樣有兩次使用率達 70%、另一個聽寫工作正在使用顯卡或無法載入 CUDA，會以同一個 Q8 模型使用 CPU。
+
+```powershell
+.\.local\asr\Scripts\python.exe -m pip install "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe_cpp_native_cu12-0.6.0-py3-none-win_amd64.whl#sha256=7dc835d3bc2225746e726c6b5b9e71158e86276e80ee2fee93019363e07b7bbc"
+```
+
+### 自訂詞彙
+
+Qwen3-ASR 與 Whisper 內建少量通用名稱，包括 K HARNESS。要加入自己的常用詞，可在儲存庫內建立 `.local\words\config\asr_replacements.json`，用 UTF-8 儲存。範例中的 `hotwords` 提醒模型可能聽到哪些詞，`replacements` 會直接取代辨識結果中的每個相符字串，建議先只試提示詞。
+
+```json
+{
+  "hotwords": ["星光書店", "News Reader"],
+  "replacements": [{"from": "星光書電", "to": "星光書店"}]
+}
+```
+
+完全離開 K 後，從儲存庫的 PowerShell 視窗執行下列兩行。這次啟動會讀取指定資料夾的詞彙，下次要使用時同樣從這裡啟動。這份私人檔案放在 Git 忽略的資料夾中。請勿把真實姓名、客戶資料或私用詞庫加入公開版本。
+
+```powershell
+$env:K_DICTATION_VOCABULARY_ROOT = (Resolve-Path .\.local\words).Path
+.\Start-K-Desktop.ps1
+```
 
 ## 核心相容性與更新
 
