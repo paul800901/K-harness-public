@@ -550,6 +550,25 @@ test('unowned historical work remains unresolved but is separate from current ex
   }
 });
 
+test('worker details retain the first matching activity across native, shared and direct records', async () => {
+  const f = await fixture(), c = f.controller;
+  try {
+    const a = await c.open({model: codexModel}), source = f.room(a.threadId);
+    source.state.workers = ['a', 'b', 'c', 'd', 'none'].map(threadId => ({threadId, requestId: threadId}));
+    source.state.tools = [
+      {id: 'native:a', details: {path: 'first'}},
+      {id: 'group', details: {threadIds: ['a', 'b', 'c'], task: 'shared'}},
+      {id: 'single', details: {threadId: 'd', task: 'direct'}},
+      {id: 'native:b', details: {task: 'later'}}
+    ];
+    assert.deepEqual(c.state.workerDetails.map(row => row.task), ['first', 'shared', 'shared', 'direct', undefined]);
+    source.state.tools[1].details.task = 'changed';
+    assert.equal(c.state.workerDetails[1].task, 'changed');
+  } finally {
+    await c.close();
+  }
+});
+
 test('global worker details project only unresolved rows with their owning room and evidence', async () => {
   const f = await fixture(),
     c = f.controller;

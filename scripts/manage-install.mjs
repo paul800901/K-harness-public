@@ -3,6 +3,7 @@ import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {mkdir, copyFile, readdir, stat} from 'node:fs/promises';
 import {activateRuntime, rollbackRuntime, installationPaths, readSettings, assertStopped} from './install-runtime.mjs';
+import {dictationSettings} from './dictation-settings.mjs';
 import {recyclePath} from './recycle-path.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -10,7 +11,7 @@ const args = process.argv.slice(2),
   options = {};
 for (let i = 0; i < args.length; i++) {
   const key = args[i];
-  if (['--fetch', '--rollback', '--prepare-only'].includes(key)) options[key] = true;
+  if (['--fetch', '--rollback', '--prepare-only', '--download-qwen'].includes(key)) options[key] = true;
   else if (
     [
       '--root',
@@ -82,6 +83,7 @@ try {
   if (options['--fetch']) run('git', ['fetch', 'origin', '--tags']);
   const version = run('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
   const repository = run('git', ['rev-parse', '--show-toplevel']);
+  const dictation = await dictationSettings(root, options, await readSettings(root));
   prepared = path.join(p.candidate, `prepare-${Date.now()}`);
   await mkdir(prepared, {recursive: true});
   const archive = `${prepared}.zip`;
@@ -115,22 +117,7 @@ try {
   await provisionProviders(p);
   for (const directory of ['vault/private-state', 'vault/profiles', 'workspace', 'agent-home', 'browser-output'])
     await mkdir(path.join(p.candidate, directory), {recursive: true});
-  const settings = {...(await readSettings(root)), nodeExecutable: process.execPath};
-  if (options['--dictation-provider']) {
-    if (!['whisper', 'windows'].includes(options['--dictation-provider']))
-      throw Error('聽寫來源須為 whisper 或 windows。');
-    settings.dictationProvider = options['--dictation-provider'];
-  }
-  for (const [option, key] of [
-    ['--dictation-python', 'dictationPython'],
-    ['--dictation-model', 'dictationModel']
-  ])
-    if (options[option]) {
-      await stat(path.resolve(options[option]));
-      settings[key] = path.resolve(options[option]);
-    }
-  if (options['--dictation-provider'] === 'whisper' && (!settings.dictationPython || !settings.dictationModel))
-    throw Error('請以 -DictationPython 和 -DictationModel 指定 Whisper 的 Python 與本機模型資料夾。');
+  const settings = {...(await readSettings(root)), ...dictation, nodeExecutable: process.execPath};
   activating = true;
   console.log(JSON.stringify(await activateRuntime({root, prepared, version, settings}), null, 2));
   console.log(

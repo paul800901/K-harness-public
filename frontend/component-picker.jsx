@@ -51,7 +51,7 @@ const groups = [
         'dictation',
         '聽寫',
         '把說的話轉成文字草稿。',
-        '選 Codex 並登入自己的訂閱，可在「設定 → 聽寫」選 GPT 辨識。要在本機辨識，可依安裝說明設定 Windows 繁中語音辨識或 Whisper。'
+        '選 Codex 並登入自己的訂閱，可在「設定 → 聽寫」選 GPT 辨識。要在本機辨識，可依安裝說明設定 Windows 繁中語音辨識、Qwen3-ASR 臺灣版或 Whisper。'
       ],
       [
         'gptSecretary',

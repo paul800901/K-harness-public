@@ -1,3 +1,4 @@
+import {statSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {appendFile, mkdir} from 'node:fs/promises';
 import path from 'node:path';
@@ -125,10 +126,19 @@ function childEnvironment(source, modelPath, pythonPath, provider) {
   env.PATH = [...cudaBins, path.dirname(pythonPath), path.join(systemRoot, 'System32')].join(path.delimiter);
   if (source.K_DICTATION_VOCABULARY_ROOT) env.K_DICTATION_VOCABULARY_ROOT = source.K_DICTATION_VOCABULARY_ROOT;
   env.K_DICTATION_MODEL = modelPath;
+  env.K_DICTATION_PROVIDER = provider;
   env.HF_HUB_OFFLINE = '1';
   env.HF_HUB_DISABLE_TELEMETRY = '1';
   env.TRANSFORMERS_OFFLINE = '1';
   return env;
+}
+
+function isFile(file) {
+  try {
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
 }
 
 export function createLocalDictation({
@@ -141,9 +151,10 @@ export function createLocalDictation({
   stopTimeoutMs = 5000,
   prepareLeaseMs = (MAX_WAV_DURATION_SECONDS + 60) * 1000
 } = {}) {
-  const configured = provider === 'windows' || (provider === 'whisper' &&
+  const configured = provider === 'windows' || (['whisper', 'qwen'].includes(provider) &&
     typeof pythonPath === 'string' && path.isAbsolute(pythonPath) &&
-    typeof modelPath === 'string' && path.isAbsolute(modelPath));
+    typeof modelPath === 'string' && path.isAbsolute(modelPath) &&
+    (provider !== 'qwen' || (isFile(pythonPath) && isFile(modelPath))));
   if (!configured) {
     const unavailable = async () => {
       throw new LocalDictationError('本機聽寫尚未設定。請先選擇辨識方式。', {
@@ -356,7 +367,9 @@ export function createLocalDictation({
       if (code !== 0) {
         finish(
           job,
-          new LocalDictationError('本機語音辨識失敗。', {
+          new LocalDictationError(provider === 'qwen'
+            ? 'Qwen3-ASR 未能完整辨識。請確認已依說明安裝套件和模型，或分段再試。'
+            : '本機語音辨識失敗。', {
             code: 'LOCAL_DICTATION_PROCESS',
             statusCode: 500,
             diagnostic: job.errors.trim() || `exit=${code ?? childSignal ?? 'unknown'}`

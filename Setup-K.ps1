@@ -3,9 +3,10 @@
  [string]$InstallRoot=$PSScriptRoot,
  [string]$CodexExecutable,
  [string]$ClaudeExecutable,
- [ValidateSet('whisper','windows')][string]$DictationProvider,
+ [ValidateSet('whisper','windows','qwen')][string]$DictationProvider,
  [string]$DictationPython,
- [string]$DictationModel
+ [string]$DictationModel,
+ [switch]$DownloadQwen
 )
 $ErrorActionPreference='Stop'
 # Prerequisites a fresh Windows computer may lack; nothing is installed automatically.
@@ -20,8 +21,9 @@ if($LASTEXITCODE -ne 0){throw 'K 需要從 Git 取得的資料夾安裝（git cl
 $arguments=@((Join-Path $PSScriptRoot 'scripts\manage-install.mjs'),'--root',$InstallRoot,'--ref',$Ref)
 if($CodexExecutable){$arguments+=@('--codex',$CodexExecutable)}
 if($ClaudeExecutable){$arguments+=@('--claude',$ClaudeExecutable)}
-if($DictationProvider){$arguments+=@('--dictation-provider',$DictationProvider)}
+if($DictationProvider){$arguments+=@('--dictation-provider',$DictationProvider.ToLowerInvariant())}
 if($DictationPython){$arguments+=@('--dictation-python',$DictationPython)}
 if($DictationModel){$arguments+=@('--dictation-model',$DictationModel)}
+if($DownloadQwen){$arguments+='--download-qwen'}
 & $node.Source @arguments
 if($LASTEXITCODE -ne 0){throw 'K 設定失敗；請保留上方錯誤交給 AI 檢查。'}

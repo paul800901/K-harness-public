@@ -150,7 +150,7 @@ try {
   await unconfigured.waitForURL('http://127.0.0.1:*/');
   const setupMic = unconfigured.getByTitle('聽寫尚未設定，點選查看說明');
   await setupMic.click();
-  await unconfigured.getByText(/本機聽寫尚未設定。可選 Windows/).waitFor();
+  await unconfigured.getByText(/本機聽寫尚未設定。可選 Windows .*Qwen3-ASR 臺灣版.*Whisper/).waitFor();
   assert.equal(await unconfigured.getByRole('button', {name: '停止聽寫', exact: true}).count(), 0);
   assert.equal(await app.evaluate(() => fixture.calls.length), 0);
   const result = {

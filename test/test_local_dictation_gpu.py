@@ -14,6 +14,8 @@ SPEC = importlib.util.spec_from_file_location(
 )
 ld = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ld)
+requires_opencc = unittest.skipUnless(importlib.util.find_spec("opencc"), "requires OpenCC")
+requires_numpy = unittest.skipUnless(importlib.util.find_spec("numpy"), "requires NumPy")
 SPEECH = SimpleNamespace(duration_after_vad=2.0)
 
 
@@ -130,6 +132,95 @@ class TestGpuSamplingAndThresholds(unittest.TestCase):
         self.assertIsNone(ld.gpu_compute_type(query_fn=failing_query, sleep_fn=lambda _: None))
 
 
+class TestQwen(unittest.TestCase):
+    class Truncated(Exception):
+        pass
+
+    def setUp(self):
+        provider = patch.object(ld, "QWEN", True)
+        provider.start()
+        self.addCleanup(provider.stop)
+        self.model = ld.QwenASR.__new__(ld.QwenASR)
+        self.model.truncated = self.Truncated
+        self.model.session = MagicMock()
+        self.run_model = self.model.session.run
+        # These checks do not require the optional model or its Python packages.
+        convert = patch.object(ld, "to_traditional", side_effect=lambda text: text.replace("语", "語"))
+        convert.start()
+        self.addCleanup(convert.stop)
+
+    def test_gpu_load_and_fixed_q8_memory_threshold(self):
+        self.assertEqual(ld.evaluate_gpu_compute_type([(10, 3000)] * 3), "Q8_0")
+        self.assertIsNone(ld.evaluate_gpu_compute_type([(10, 2999), (0, 8000), (0, 9000)]))
+        self.assertIsNone(ld.evaluate_gpu_compute_type([(70, 8000)] * 3))
+        lib = MagicMock()
+        lib.errors.OutputTruncated = self.Truncated
+        model = lib.Model.return_value.__enter__.return_value
+        model.device.kind = "cpu"
+        with patch.dict(sys.modules, {"transcribe_cpp": lib, "transcribe_cpp.errors": lib.errors}):
+            with self.assertRaises(RuntimeError):
+                ld.load_model("cuda", "Q8_0")
+            lib.Model.return_value.__exit__.assert_called_once()
+            engine = ld.load_model("cpu", "Q8_0")
+            engine.close()
+            model.session.return_value.__exit__.assert_called_once()
+
+    def test_failed_gpu_model_cleanup_releases_lock_and_runs_cpu_retry(self):
+        gpu, cpu, mutex = MagicMock(), MagicMock(), MagicMock()
+        gpu.close.side_effect = RuntimeError("test close failure")
+        mutex.acquired = True
+        mutex.release.side_effect = lambda: setattr(mutex, "acquired", False)
+        def load(device, compute_type):
+            self.assertEqual(compute_type, "Q8_0")
+            if device == "cuda":
+                return gpu
+            self.assertFalse(mutex.acquired)
+            return cpu
+        with patch.object(ld, "MODEL", "fixture"), patch.object(ld, "load_model", side_effect=load), \
+                patch.object(ld, "load_cuda_dll_directories"), patch.object(ld, "load_vocabulary"), \
+                patch.object(ld, "read_pcm16_mono_16k"), patch.object(ld, "transcribe", side_effect=[RuntimeError(), "完成"]), \
+                patch.object(sys, "stdin"), patch.object(sys, "stderr"), patch.object(sys, "stdout") as output:
+            ld.main(lambda: mutex, query_fn=lambda: (10, 5000), sleep_fn=lambda s: None)
+            self.assertEqual(json.loads(output.write.call_args.args[0]), {"ok": True, "text": "完成"})
+        mutex.release.assert_called_once()
+        gpu.close.assert_called_once()
+        cpu.close.assert_called_once()
+
+    def test_suspect_output_is_reheard_without_vocabulary(self):
+        terms = ["K HARNESS", "Claude", "Gemma"]
+        for echo in ("K HARNESS，Claude、Gemma", "測試一下" * 4):
+            self.run_model.reset_mock()
+            self.run_model.side_effect = [seg(echo), seg("语音測試")]
+            with patch.object(ld, "dictation_chunks", return_value=["pcm"]):
+                self.assertEqual(ld.transcribe(self.model, "audio", (terms, [("測試", "辨識")])), "語音辨識")
+            calls = self.run_model.call_args_list
+            self.assertEqual([c.kwargs["vocabulary"] for c in calls], [terms, None])
+            self.assertEqual([c.args[0] for c in calls], ["pcm", "pcm"])
+
+    def test_unambiguous_speech_is_not_rewritten(self):
+        self.run_model.return_value = seg("請用 K HARNESS 處理語音。")
+        self.assertEqual(self.model.decode("pcm", ["K HARNESS"]), "請用 K HARNESS 處理語音。")
+        self.run_model.assert_called_once_with("pcm", language="zh", vocabulary=["K HARNESS"])
+
+    def test_incomplete_output_is_discarded_then_split_without_loss(self):
+        audio = range(3 * ld.SAMPLE_RATE + 1)
+        self.run_model.side_effect = [self.Truncated(), self.Truncated(), seg("前半"), seg("後半")]
+        self.assertEqual(self.model.decode(audio, ["K HARNESS"]), "前半後半")
+        calls = self.run_model.call_args_list
+        self.assertEqual([c.kwargs["vocabulary"] for c in calls], [["K HARNESS"], None, None, None])
+        mid = len(audio) // 2
+        self.assertEqual([c.args[0] for c in calls], [audio, audio, audio[:mid], audio[mid:]])
+
+    def test_unrecoverable_tail_cannot_return_a_partial_transcript(self):
+        self.run_model.side_effect = [self.Truncated(), seg("前半"), self.Truncated()]
+        with self.assertRaises(ld.IncompleteDictation):
+            self.model.decode(range(4 * ld.SAMPLE_RATE))
+        self.run_model.side_effect = self.Truncated()
+        with self.assertRaises(ld.IncompleteDictation):
+            self.model.decode(range(29 * ld.SAMPLE_RATE))
+        self.assertEqual(self.run_model.call_count, 3 + 4)
+
+
 class TestModelLoadFallback(unittest.TestCase):
     def test_load_model_device_kwargs(self):
         # Mock faster_whisper WhisperModel to verify kwargs without loading real model
@@ -177,11 +268,25 @@ class TestSharedVocabulary(unittest.TestCase):
         self.assertEqual(hotwords, " ".join(ld.GENERAL_HOTWORDS))
         self.assertEqual(replacements, [*ld.GENERAL_REPLACEMENTS, ("公骨", "肱骨")])
 
+    @patch.object(ld, "QWEN", True)
+    def test_qwen_uses_whole_terms_and_only_explicit_local_entries(self):
+        self.write("asr_replacements.json", {"hotwords": ["K HARNESS", " News Reader ", "News Reader"],
+                   "replacements": [{"from": "新聞讀取", "to": "News Reader"}, {"from": "甲", "to": "乙", "scope": "other"}]})
+        terms, replacements = ld.load_vocabulary(self.root)
+        self.assertEqual(terms, [*ld.GENERAL_HOTWORDS, "News Reader"])
+        self.assertIn("K HARNESS", terms)
+        self.assertEqual(replacements, [*ld.GENERAL_REPLACEMENTS, ("新聞讀取", "News Reader")])
+        self.assertEqual(ld.load_vocabulary(None)[0], list(ld.GENERAL_HOTWORDS))
+        self.write("asr_replacements.json", {"hotwords": "K HARNESS"})
+        with self.assertRaises(ValueError):
+            ld.load_vocabulary(self.root)
+
     def test_missing_shared_files_leave_only_k_words(self):
         hotwords, replacements = ld.load_vocabulary(os.path.join(self.root, "absent"))
         self.assertEqual(hotwords, " ".join(ld.GENERAL_HOTWORDS))
         self.assertEqual(replacements, list(ld.GENERAL_REPLACEMENTS))
 
+    @requires_opencc
     def test_transcribe_passes_hotwords_and_applies_replacements(self):
         model = MagicMock()
         model.transcribe.return_value = ([seg("病例裡寫公骨")], SPEECH)
@@ -191,6 +296,7 @@ class TestSharedVocabulary(unittest.TestCase):
         self.assertEqual(model.transcribe.call_args.kwargs["hotwords"], "Opus 肱骨")
         self.assertEqual(model.transcribe.call_args.kwargs["initial_prompt"], ld.PROMPT)
 
+    @requires_opencc
     def test_long_dictation_does_not_accumulate_history_beside_hotwords(self):
         # Model a lazy multi-window decode: the failure occurs while consuming segments,
         # not when transcribe returns its iterator. A separate archived probe exercised
@@ -295,6 +401,7 @@ class TestDictationChunks(unittest.TestCase):
         self.assertEqual(chunks, [])
 
 
+@requires_opencc
 class TestHallucinationGuard(unittest.TestCase):
     def setUp(self):
         chunks = patch.object(ld, "dictation_chunks", return_value=["audio"])
@@ -374,6 +481,8 @@ class TestHallucinationGuard(unittest.TestCase):
         self.assertNotIn("word_timestamps", kwargs)
 
 
+@requires_opencc
+@requires_numpy
 class TestWeakWindowRedecode(unittest.TestCase):
     """Synthetic weak-speech and prompt-bias regression fixtures."""
 

@@ -9,7 +9,7 @@ import {saveMainSession} from '../src/main-sessions.mjs';
 import {observeAtomicWrite} from './fixtures/observe-atomic-write.mjs';
 import {scratchBase} from './scratch.mjs';
 
-async function fixture(root, {historyTurnStatus} = {}) {
+async function fixture(root, {historyTurnStatus, closeError} = {}) {
   let hook,
     hostFactoryCalls = 0;
   const calls = [];
@@ -23,7 +23,10 @@ async function fixture(root, {historyTurnStatus} = {}) {
       }),
       notify() {},
       waitForMcp: async () => {},
-      close: async () => closeHost(),
+      close: async () => {
+        closeHost();
+        if (closeError?.()) throw Error('close-failed');
+      },
       request: async (method, p) => {
         calls.push({method, p});
         if (method === 'account/read') return {account: {type: 'chatgpt'}};
@@ -97,6 +100,108 @@ async function fixture(root, {historyTurnStatus} = {}) {
     }
   };
 }
+
+test('cancelled open flushes the pending tool to its original room and restores its time on reopen', async t => {
+  const root = await mkdtemp(path.join(scratchBase, 'tool-cancel-'));
+  const threadId = 'timing-thread', model = 'gpt-6-astra';
+  await saveMainSession(root, {threadId, model});
+  const f = await fixture(root), abort = new AbortController();
+  t.after(() => f.controller.close());
+  let createdAt;
+  await assert.rejects(f.controller.open({model, threadId}, {
+    signal: abort.signal,
+    onHistory() {
+      f.hook.onEvent({
+        method: 'item/started',
+        params: {threadId, turnId: 'turn-a', item: {id: 'tool-a', type: 'commandExecution'}}
+      });
+      createdAt = f.controller.state.tools.find(tool => tool.id === 'tool-a').createdAt;
+      abort.abort();
+    }
+  }), {name: 'AbortError'});
+  assert.ok(createdAt);
+  assert.equal((await loadUiMessageTiming(root, threadId)).tools['tool-a'].createdAt, createdAt);
+  await f.controller.close();
+  const next = await fixture(root);
+  t.after(() => next.controller.close());
+  await next.controller.open({model, threadId});
+  assert.equal(next.controller.state.tools.find(tool => tool.id === 'tool-a').createdAt, createdAt);
+});
+
+test('a cancelled same-room reconnect retains both in-flight and subsequent timing', async t => {
+  const root = await mkdtemp(path.join(scratchBase, 'tool-reconnect-'));
+  const threadId = 'timing-thread', model = 'gpt-6-astra', abort = new AbortController();
+  const f = await fixture(root);
+  t.after(() => f.controller.close());
+  await f.controller.open({model});
+  const tool = id => f.hook.onEvent({
+    method: 'item/started',
+    params: {threadId, turnId: 'turn-a', item: {id, type: 'commandExecution'}}
+  });
+  await assert.rejects(f.controller.open({model, threadId, effort: 'high'}, {
+    signal: abort.signal,
+    onHistory() {
+      tool('during');
+      abort.abort();
+    }
+  }), {name: 'AbortError'});
+  tool('after');
+  await f.controller.close();
+  const saved = await loadUiMessageTiming(root, threadId);
+  assert.ok(saved.tools.during.createdAt);
+  assert.ok(saved.tools.after.createdAt);
+});
+
+test('failed reconnect and failed close drain tool times before rejection', async t => {
+  for (const failure of ['open', 'close']) {
+    const root = await mkdtemp(path.join(scratchBase, 'tool-error-'));
+    const threadId = 'timing-thread', model = 'gpt-6-astra';
+    let failClose = false;
+    const f = await fixture(root, {closeError: () => failClose});
+    t.after(() => f.controller.close().catch(() => {}));
+    await f.controller.open({model});
+    const emit = () => f.hook.onEvent({
+      method: 'item/started',
+      params: {threadId, turnId: 'turn-a', item: {id: 'last-tool', type: 'commandExecution'}}
+    });
+    if (failure === 'open') {
+      await assert.rejects(f.controller.open({model, threadId, effort: 'high'}, {
+        onHistory() {
+          emit();
+          throw Error('open-failed');
+        }
+      }), /open-failed/);
+    } else {
+      emit();
+      failClose = true;
+      await assert.rejects(f.controller.close(), /close-failed/);
+    }
+    assert.ok((await loadUiMessageTiming(root, threadId)).tools['last-tool'].createdAt);
+  }
+});
+
+test('tool bursts share one timed write and close flushes the trailing batch', async t => {
+  const root = await mkdtemp(path.join(scratchBase, 'tool-burst-'));
+  const f = await fixture(root);
+  t.after(() => f.controller.close());
+  await f.controller.open({model: 'gpt-6-astra'});
+  const writes = [];
+  const persisted = observeAtomicWrite(t, path.join(root, '.runtime/ui-message-timing/timing-thread.json'), record => {
+    writes.push(Object.keys(record.tools).length);
+    return !!record.tools['burst-184'];
+  });
+  const tool = i => f.hook.onEvent({
+    method: 'item/started',
+    params: {threadId: 'timing-thread', turnId: 'turn-live', item: {id: 'burst-' + i, type: 'commandExecution'}}
+  });
+  for (let i = 0; i < 185; i++) tool(i);
+  await persisted;
+  assert.deepEqual(writes, [185]);
+  tool(185);
+  await f.controller.close();
+  assert.deepEqual(writes, [185, 186]);
+  assert.ok((await loadUiMessageTiming(root, 'timing-thread')).tools['burst-185'].createdAt);
+});
 
 test('live timestamps and groups survive native ID reconciliation and reload without inventing old times', async t => {
   const base = scratchBase;

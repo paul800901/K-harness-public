@@ -11,8 +11,10 @@ import sys
 import time
 import traceback
 import wave
+from contextlib import ExitStack
 
 MODEL = os.environ.get("K_DICTATION_MODEL")
+QWEN = os.environ.get("K_DICTATION_PROVIDER") == "qwen"
 MAX_SECONDS = 5 * 60
 SAMPLE_RATE = 16_000
 # Dictation takes the fastest option that fits in free GPU memory and leaves the rest to other GPU
@@ -25,7 +27,7 @@ PROMPT = "好，我們繼續。"
 # Product names often misheard by the recognizer.
 GENERAL_HOTWORDS = (
     "DeepSeek", "DeepSeek Harness", "Claude", "Sonnet", "Haiku", "Antigravity", "Grok",
-    "Gemma",
+    "Gemma", "K HARNESS",
 )
 # Spellings Whisper still writes even with the hotwords; English-only, so no everyday Chinese hits.
 GENERAL_REPLACEMENTS = (
@@ -201,6 +203,8 @@ def evaluate_gpu_compute_type(samples):
     if high_util_count >= 2:
         return None
     min_free_mb = min(free_mb for _, free_mb in samples)
+    if QWEN:
+        return "Q8_0" if min_free_mb >= 3000 else None
     if min_free_mb >= GPU_FLOAT16_MIN_FREE_MB:
         return "float16"
     if min_free_mb >= GPU_INT8_MIN_FREE_MB:
@@ -218,7 +222,55 @@ def gpu_compute_type(query_fn=query_gpu_sample, sleep_fn=time.sleep):
         return None
 
 
+class IncompleteDictation(Exception):
+    """No complete transcript could be recovered from a chunk."""
+
+
+class QwenASR:
+    def __init__(self, device):
+        # Use only the installed Python package, never code or DLLs next to the weights.
+        import transcribe_cpp
+        from transcribe_cpp.errors import OutputTruncated
+        self.truncated = OutputTruncated
+        with ExitStack() as stack:
+            model = stack.enter_context(transcribe_cpp.Model(MODEL, backend=device))
+            if model.device.kind != device or not model.supports("vocabulary"):
+                raise RuntimeError("Qwen3-ASR 裝置或詞彙提示功能不符")
+            self.session = stack.enter_context(model.session(n_threads=8))
+            self.resources = stack.pop_all()
+
+    def close(self):
+        self.resources.close()
+
+    def decode(self, audio, terms=None, depth=0):
+        try:
+            result = self.session.run(audio, language="zh", vocabulary=terms)
+        except self.truncated:
+            # Discard the partial output. Listen without bias, then bisect only if necessary.
+            if terms:
+                return self.decode(audio)
+            if depth >= 3 or len(audio) < 3 * SAMPLE_RATE:
+                raise IncompleteDictation("語音辨識不完整，請分段再試。") from None
+            mid = len(audio) // 2
+            return self.decode(audio[:mid], depth=depth + 1) + self.decode(audio[mid:], depth=depth + 1)
+
+        text = to_traditional(result.text)
+        if terms and looks_like_echo(text, terms):
+            return self.decode(audio)
+        return text
+
+
+def looks_like_echo(text, terms):
+    compact = re.sub(r"[\W_]", "", text).lower()
+    hints = {re.sub(r"[\W_]", "", term).lower() for term in terms}
+    hits = {term for term in hints if term and term in compact}
+    hits = {term for term in hits if not any(term != other and term in other for other in hits)}
+    return (len(hits) >= 3 and sum(map(len, hits)) * 2 >= len(compact)) or bool(re.search(r"(.{4,}?)\1{3}", text))
+
+
 def load_model(device, compute_type):
+    if QWEN:
+        return QwenASR(device)
     from faster_whisper import WhisperModel
     kwargs = {"device": device, "compute_type": compute_type, "local_files_only": True}
     if device == "cpu":
@@ -228,16 +280,29 @@ def load_model(device, compute_type):
 
 def load_vocabulary(asr_root):
     """Use K names and optionally an explicitly selected local vocabulary folder."""
-    if not asr_root:
-        return " ".join(GENERAL_HOTWORDS), list(GENERAL_REPLACEMENTS)
-    config = os.path.join(asr_root, "config")
+    terms = list(GENERAL_HOTWORDS)
     replacements = list(GENERAL_REPLACEMENTS)
-    try:
-        with open(os.path.join(config, "asr_replacements.json"), encoding="utf-8-sig") as fh:
-            replacements += [(row["from"], row["to"]) for row in json.load(fh)["replacements"] if "scope" not in row]
-    except FileNotFoundError:
-        pass
-    return " ".join(GENERAL_HOTWORDS), replacements
+    if asr_root:
+        try:
+            with open(os.path.join(asr_root, "config", "asr_replacements.json"), encoding="utf-8-sig") as fh:
+                config = json.load(fh)
+        except FileNotFoundError:
+            config = {}
+        hotwords = config.get("hotwords", [])
+        if not isinstance(hotwords, list):
+            raise ValueError("hotwords 須為詞彙清單")
+        for term in hotwords:
+            if not isinstance(term, str) or not term.strip() or "\0" in term:
+                raise ValueError("hotwords 須為非空白文字")
+            if term.strip() not in terms:
+                terms.append(term.strip())
+        for row in config.get("replacements", []):
+            if "scope" in row:
+                continue
+            if not isinstance(row["from"], str) or not row["from"] or not isinstance(row["to"], str):
+                raise ValueError("請檢查 replacements 的 from 和 to")
+            replacements.append((row["from"], row["to"]))
+    return (terms if QWEN else " ".join(terms)), replacements
 
 
 _SIMPLIFIED_ONLY = None
@@ -356,7 +421,10 @@ def transcribe(model, audio, vocabulary, on_gpu=True):
     options = dict(beam_size=5, language="zh", condition_on_previous_text=False, no_speech_threshold=0.5, **pause_check)
     parts = []
     for chunk in dictation_chunks(audio):
-        parts.extend(to_traditional(segment.text) for segment in decode_chunk(model, chunk, hotwords, options))
+        if QWEN:
+            parts.append(model.decode(chunk, hotwords))
+        else:
+            parts.extend(to_traditional(segment.text) for segment in decode_chunk(model, chunk, hotwords, options))
     text = remove_hallucinations("".join(parts).strip())
     for old, new in replacements:
         text = text.replace(old, new)
@@ -399,30 +467,46 @@ def main(mutex_cls=WindowsGpuMutex, query_fn=query_gpu_sample, sleep_fn=time.sle
             gc.collect()
             gpu_mutex.release()
 
-    on_gpu = model is not None
-    if not on_gpu:
-        model = load_model("cpu", "int8")
+    def release_model():
+        nonlocal model
+        try:
+            if QWEN and model is not None:
+                model.close()
+        except Exception as exc:
+            sys.stderr.write(f"Model cleanup failed: {type(exc).__name__}\n")
+        finally:
+            model = None
+            if gpu_mutex.acquired:
+                gc.collect()
+                gpu_mutex.release()
 
-    sys.stderr.write(f"Dictation device={'cuda' if on_gpu else 'cpu'}, compute_type={compute_type if on_gpu else 'int8'}\n")
-
-    vocabulary = load_vocabulary(os.environ.get("K_DICTATION_VOCABULARY_ROOT"))
-    raw = sys.stdin.buffer.read()
-    if not raw:
-        raise ValueError("Empty WAV input")
-    audio = read_pcm16_mono_16k(raw)
     try:
-        text = transcribe(model, audio, vocabulary, on_gpu)
-    except Exception as exc:
+        on_gpu = model is not None
+        cpu_type = "Q8_0" if QWEN else "int8"
         if not on_gpu:
+            model = load_model("cpu", cpu_type)
+        sys.stderr.write(f"Dictation device={'cuda' if on_gpu else 'cpu'}, compute_type={compute_type if on_gpu else cpu_type}\n")
+        vocabulary = load_vocabulary(os.environ.get("K_DICTATION_VOCABULARY_ROOT"))
+        raw = sys.stdin.buffer.read()
+        if not raw:
+            raise ValueError("Empty WAV input")
+        audio = read_pcm16_mono_16k(raw)
+        try:
+            text = transcribe(model, audio, vocabulary, on_gpu)
+        except IncompleteDictation:
             raise
-        sys.stderr.write(f"GPU transcription failed, retrying on CPU: {type(exc).__name__}: {exc}\n")
-        text = None
+        except Exception as exc:
+            if not on_gpu:
+                raise
+            sys.stderr.write(f"GPU transcription failed, retrying on CPU: {type(exc).__name__}\n")
+            text = None
 
-    if text is None:
-        model = None  # Free the GPU memory before the slower CPU retry.
-        gc.collect()
-        gpu_mutex.release()
-        text = transcribe(load_model("cpu", "int8"), audio, vocabulary, on_gpu=False)
+        if text is None:
+            release_model()
+            model = load_model("cpu", cpu_type)
+            text = transcribe(model, audio, vocabulary, on_gpu=False)
+    finally:
+        release_model()
 
     sys.stdout.write(json.dumps({"ok": True, "text": text}, ensure_ascii=False) + "\n")
     # Retain the DLL directory handles through model inference.

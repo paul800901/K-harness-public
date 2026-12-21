@@ -216,6 +216,7 @@ test(
     const version = git(['rev-parse', 'HEAD']);
     for (const name of [
       'scripts/manage-install.mjs',
+      'scripts/dictation-settings.mjs',
       'scripts/install-runtime.mjs',
       'scripts/recycle-path.mjs',
       'src/atomic-write.mjs'

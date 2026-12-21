@@ -310,19 +310,38 @@ export function createDesktopController({
     quotaReadAt = 0,
     uiTiming = {version: 1, messages: {}, tools: {}},
     uiTimingWrite = Promise.resolve(),
+    pendingToolTiming = null,
     activeGroupId = null,
     workerRead = 0;
-  const persistUiTiming = () => {
-    const threadId = state.threadId;
+  const writeUiTiming = (threadId, projection) => {
     if (!threadId) return;
-    const snapshot = structuredClone(uiTiming);
+    // Capture the room, not a deep copy. The writer serializes its latest
+    // projection synchronously before the first await, in write order.
     uiTimingWrite = uiTimingWrite
       .catch(() => {})
-      .then(() => saveUiMessageTiming(root, threadId, snapshot))
+      .then(() => saveUiMessageTiming(root, threadId, projection))
       .catch(error => {
+        if (state.threadId !== threadId) {
+          console.error('[ui-message-timing]', threadId, error.code ?? 'WRITE_FAILED');
+          return;
+        }
         state.error = `對話時間資料保存失敗：${error.message}`;
         changed();
       });
+  };
+  const flushUiTiming = () => {
+    if (pendingToolTiming) {
+      const {timer, threadId, projection} = pendingToolTiming;
+      pendingToolTiming = null;
+      clearTimeout(timer);
+      writeUiTiming(threadId, projection);
+    }
+    return uiTimingWrite;
+  };
+  const persistUiTiming = () => {
+    const covered = pendingToolTiming?.projection === uiTiming && pendingToolTiming.threadId === state.threadId;
+    flushUiTiming();
+    if (!covered) writeUiTiming(state.threadId, uiTiming);
   };
   const updateTiming = (kind, id, metadata, persist = true) => {
     if (!id) return;
@@ -333,29 +352,24 @@ export function createDesktopController({
       if (metadata[key] !== undefined) next[key] = metadata[key];
     if (JSON.stringify(prior) !== JSON.stringify(next)) {
       table[id] = next;
-      if (persist) persistUiTiming();
+      if (!persist) return;
+      // Bound the delay from the first tool even under continuous activity.
+      // Message saves include pending tools and still start immediately.
+      if (kind === 'tools') {
+        if (pendingToolTiming && (pendingToolTiming.projection !== uiTiming || pendingToolTiming.threadId !== state.threadId))
+          flushUiTiming();
+        pendingToolTiming ??= {timer: setTimeout(flushUiTiming, 500), threadId: state.threadId, projection: uiTiming};
+      } else persistUiTiming();
     }
   };
-  const transferTiming = (kind, from, to) => {
+  const transferTiming = (kind, from, to, persist = true) => {
     if (!from || !to || from === to) return;
     const table = uiTiming[kind];
     if (table[from]) {
       table[to] = {...table[from], ...(table[to] ?? {})};
       delete table[from];
-      persistUiTiming();
+      if (persist) persistUiTiming();
     }
-  };
-  const historyMessageTiming = (item, role, turn) => {
-    if (uiTiming.messages[item.id]) return uiTiming.messages[item.id];
-    // A native fork can re-key items. Only transfer a lone timing to a lone item of that role.
-    if (turn.items.filter(candidate => candidate.type === item.type).length !== 1) return {};
-    const matches = Object.entries(uiTiming.messages).filter(
-      ([, meta]) => meta.role === role && meta.turnId === turn.id
-    );
-    if (matches.length !== 1) return {};
-    const [oldId, metadata] = matches[0];
-    transferTiming('messages', oldId, item.id);
-    return metadata;
   };
   let settlingWorkers = 0,
     terminalRead = 0,
@@ -443,7 +457,7 @@ export function createDesktopController({
     ];
   };
   const message = (id, role, text, attachments = [], messageTurnId = null, source, meta = {}) => {
-    let m = state.messages.find(m => m.id === id);
+    let m = meta.historyMessages ? meta.historyMessages.get(id) : state.messages.find(m => m.id === id);
     const previousId = m?.id;
     if (m) {
       m.text = text;
@@ -452,6 +466,7 @@ export function createDesktopController({
     } else {
       m = {id, role, text, attachments, turnId: messageTurnId ?? null, ...(source ? {source} : {})};
       state.messages.push(m);
+      meta.historyMessages?.set(id, m);
     }
     const stored = uiTiming.messages[id] ?? {};
     const groupId = meta.groupId ?? stored.groupId ?? (meta.historical ? turnGroupId(messageTurnId) : activeGroupId);
@@ -528,15 +543,17 @@ export function createDesktopController({
             : null),
       output: String(i.aggregatedOutput ?? '').slice(-20000),
       ...(i.type === 'fileChange' && changes ? {patchChanges: structuredClone(changes)} : {}),
-      ...(meta.historical ? {} : {createdAt: stored.createdAt ?? new Date().toISOString()}),
+      ...(meta.historical && !stored.createdAt ? {} : {createdAt: stored.createdAt ?? new Date().toISOString()}),
       ...(stored.groupId || meta.groupId || activeGroupId
         ? {groupId: stored.groupId ?? meta.groupId ?? activeGroupId}
         : {}),
       ...(stored.turnId || meta.turnId ? {turnId: stored.turnId ?? meta.turnId} : {})
     };
-    const n = state.tools.findIndex(t => t.id === tool.id);
-    if (n < 0) state.tools.push(tool);
-    else state.tools[n] = tool;
+    const n = meta.historyIndex ? (meta.historyIndex.get(id) ?? -1) : state.tools.findIndex(t => t.id === id);
+    if (n < 0) {
+      meta.historyIndex?.set(id, state.tools.length);
+      state.tools.push(tool);
+    } else state.tools[n] = tool;
     if (!meta.historical && (tool.createdAt || tool.groupId || tool.turnId))
       updateTiming('tools', id, {createdAt: tool.createdAt, groupId: tool.groupId, turnId: tool.turnId});
   };
@@ -1058,6 +1075,7 @@ export function createDesktopController({
           if (confirmed.length) persistUiTiming();
         }
       }
+      flushUiTiming();
       turnId = null;
       flashDeliveryUncertain = null;
       state.busy = stopping;
@@ -2823,6 +2841,7 @@ export function createDesktopController({
         reasoningParts.clear();
         turnId = null;
         await closeBrowser();
+        await flushUiTiming();
         Object.assign(state, {
           workspace,
           backgroundWork: null,
@@ -3180,6 +3199,7 @@ export function createDesktopController({
         finishOpen = resolve;
       });
       const previousState = structuredClone(state),
+        previousTiming = uiTiming,
         previousCompactionIds = new Set(compactionIds),
         previousItems = new Map(items),
         previousInheritedWorkers = new Set(inheritedWorkerItems);
@@ -3437,10 +3457,12 @@ export function createDesktopController({
             (!threadId && !forkSource) ||
             prepared ||
             (Array.isArray(prior?.thread?.turns) && prior.thread.turns.every(turn => Array.isArray(turn.items)));
-          await abortable(uiTimingWrite, signal);
-          const nextUiTiming = threadId
-            ? await loadUiMessageTiming(root, threadId)
-            : {version: 1, messages: {}, tools: {}};
+          await abortable(flushUiTiming(), signal);
+          // A reused host may still emit events during a same-room reconnect.
+          // Keep its live table on both success and cancellation.
+          const nextUiTiming = !threadId
+            ? {version: 1, messages: {}, tools: {}}
+            : threadId === state.threadId ? uiTiming : await loadUiMessageTiming(root, threadId);
           state.previousWorkspaces = relocation?.previousWorkspaces ?? saved?.previousWorkspaces ?? [];
           state.previousArtifacts = relocation?.previousArtifacts ?? saved?.previousArtifacts ?? [];
           compactionIds = new Set();
@@ -3499,14 +3521,32 @@ export function createDesktopController({
           );
           state.lastUsedModel = saved?.lastUsedModel ?? (priorHasUser ? (saved?.model ?? null) : null);
           state.modelChanges = [...(saved?.modelChanges ?? [])];
-          const savedTurnGroups = new Map();
-          for (const meta of Object.values(uiTiming.messages)) {
+          const savedTurnGroups = new Map(), historyIndex = new Map(), historyMessages = new Map();
+          const uniqueTimings = {user: new Map(), assistant: new Map()};
+          let rekeyedTiming = false;
+          for (const [id, meta] of Object.entries(uiTiming.messages)) {
+            if (meta.role === 'user' || meta.role === 'assistant') {
+              const byTurn = uniqueTimings[meta.role];
+              byTurn.set(meta.turnId, byTurn.has(meta.turnId) ? null : id);
+            }
             if (!meta.turnId || !meta.groupId) continue;
             const priorGroup = savedTurnGroups.get(meta.turnId);
             savedTurnGroups.set(meta.turnId, priorGroup === undefined || priorGroup === meta.groupId ? meta.groupId : null);
           }
           for (const turn of prior?.thread.turns ?? []) {
             const historyGroup = savedTurnGroups.get(turn.id) ?? turnGroupId(turn.id);
+            // A fork may re-key a lone item. Check uniqueness only when a
+            // transfer is possible, at most once per role in this turn.
+            const historyMessageTiming = (item, role) => {
+              if (uiTiming.messages[item.id]) return uiTiming.messages[item.id];
+              const matches = uniqueTimings[role], oldId = matches.get(turn.id);
+              if (!oldId) return {};
+              matches.delete(turn.id);
+              if (turn.items.filter(candidate => candidate.type === item.type).length !== 1) return {};
+              transferTiming('messages', oldId, item.id, false);
+              rekeyedTiming = true;
+              return uiTiming.messages[item.id] ?? {};
+            };
             for (const i of turn.items ?? []) {
               // Native history materializes completed compactions, not item/started.
               if (i.type === 'contextCompaction') recordCompaction(i.id);
@@ -3520,9 +3560,10 @@ export function createDesktopController({
                   error: null
                 };
                 if (error) state.error = error;
-                const timing = historyMessageTiming(i, 'user', turn),
+                const timing = historyMessageTiming(i, 'user'),
                   groupId = timing.groupId ?? historyGroup;
                 message(i.id, 'user', text, attachments, turn.id, undefined, {
+                  historyMessages,
                   historical: true,
                   persist: false,
                   groupId,
@@ -3530,7 +3571,7 @@ export function createDesktopController({
                 });
               }
               if (i.type === 'agentMessage') {
-                const timing = historyMessageTiming(i, 'assistant', turn),
+                const timing = historyMessageTiming(i, 'assistant'),
                   groupId = timing.groupId ?? historyGroup;
                 const partial =
                   turn.status === 'completed'
@@ -3539,6 +3580,7 @@ export function createDesktopController({
                       ? true
                       : timing.partial;
                 const row = message(i.id, 'assistant', i.text ?? '', [], turn.id, undefined, {
+                  historyMessages,
                   historical: true,
                   persist: false,
                   groupId,
@@ -3557,11 +3599,13 @@ export function createDesktopController({
                 inheritedWorkerItems.add(i.id);
               recordTool(i, 'completed', {
                 historical: true,
+                historyIndex,
                 turnId: turn.id,
                 groupId: uiTiming.tools[i.id]?.groupId ?? historyGroup
               });
             }
           }
+          if (rekeyedTiming) persistUiTiming();
           const lastTurn = prior?.thread.turns?.at(-1);
           activeGroupId = lastTurn
             ? (uiTiming.messages[(lastTurn.items ?? []).findLast(i => i.type === 'userMessage')?.id]?.groupId ??
@@ -3815,7 +3859,10 @@ export function createDesktopController({
           return {threadId: state.threadId};
         } catch (e) {
           if (signal.aborted) {
-            if (!freshSource || !createdContinuationId) Object.assign(state, previousState);
+            if (!freshSource || !createdContinuationId) {
+              Object.assign(state, previousState);
+              uiTiming = previousTiming;
+            }
             compactionIds = previousCompactionIds;
             items.clear();
             for (const [id, item] of previousItems) items.set(id, item);
@@ -3856,6 +3903,9 @@ export function createDesktopController({
           throw new Error(state.error);
         }
       } catch (error) {
+        // A cancelled or failed open can leave a reused controller alive.
+        // Drain the captured room's writes before exposing the failure.
+        await flushUiTiming();
         if (continuation && !continuationCreationAttempted) error.notCreated = true;
         if (createdContinuationId) error.createdThreadId = createdContinuationId;
         throw error;
@@ -3988,7 +4038,7 @@ export function createDesktopController({
             sendOwnership;
           try {
             if (discussionTurn) {
-              await uiTimingWrite;
+              await flushUiTiming();
               await discussionTurn.bind({groupId: activeGroupId, messageId: sentMessage.id});
             }
             wasPrepared = await markSubmitted();
@@ -4235,7 +4285,6 @@ export function createDesktopController({
           }
         } else await closeFlashGateway();
         await closeBrowser();
-        await uiTimingWrite;
         state.status = 'offline';
         state.backgroundWork = null;
         state.busy = false;
@@ -4246,6 +4295,7 @@ export function createDesktopController({
         }
         throw error;
       } finally {
+        await flushUiTiming();
         // Host exit can succeed before its close() reports a drain/cleanup error.
         // Retain an unconfirmed host for cleanup; an exited one must be reconnectable.
         if (!host) {

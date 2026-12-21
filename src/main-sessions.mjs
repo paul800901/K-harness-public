@@ -213,16 +213,17 @@ export async function listMainSessions(root, {threadId} = {}) {
   }
   const sessions = new Map();
   let unreadable = 0;
-  for (const name of names.filter(
+  const candidates = names.filter(
     n => n.endsWith('.json') && (threadId === undefined || n === `${threadId}.json` || n.startsWith(`${threadId}-`))
-  )) {
+  );
+  const readRecord = async name => {
     try {
       const target = path.join(directory, name);
       const info = await lstat(target);
       if (!info.isFile() || info.isSymbolicLink() || info.size > 1048576) throw new Error('Unsupported record.');
       const record = JSON.parse(await readFile(target, 'utf8'));
       if (!validId(record.threadId) || !validMainModel(record.model)) throw new Error('Invalid record.');
-      if (threadId !== undefined && record.threadId !== threadId) continue;
+      if (threadId !== undefined && record.threadId !== threadId) return;
       // Records written before workspace selection have no field; they remain
       // attached to K's root. A stored external workspace is intentionally
       // allowed, but still must be absolute and not a drive root/HOME.
@@ -268,10 +269,16 @@ export async function listMainSessions(root, {threadId} = {}) {
         mtime: Math.max(info.mtimeMs * 1000, record.saveOrder ?? 0)
       };
       Object.assign(item, moved);
-      if (!sessions.has(item.threadId) || sessions.get(item.threadId).mtime < item.mtime)
-        sessions.set(item.threadId, item);
+      return item;
     } catch {
       unreadable++;
+    }
+  };
+  // Bound concurrent reads and preserve directory order when timestamps tie.
+  for (let i = 0; i < candidates.length; i += 8) {
+    for (const item of await Promise.all(candidates.slice(i, i + 8).map(readRecord))) {
+      if (item && (!sessions.has(item.threadId) || sessions.get(item.threadId).mtime < item.mtime))
+        sessions.set(item.threadId, item);
     }
   }
   return {

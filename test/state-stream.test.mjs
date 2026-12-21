@@ -83,6 +83,41 @@ test('mutated messages and tools stream compact append patches without drift', (
   assert.deepEqual(client, state);
 });
 
+test('long room tail updates stay compact while nested edits, insertions and moves survive', () => {
+  const stream = createStateStream();
+  const state = stateWith([], Array.from({length: 16143}, (_, i) => ({id: 't' + i, output: '', details: {i}})));
+  let client = applyStateEvent(null, stream.snapshot(stateWith()));
+  const apply = () => {
+    const event = JSON.parse(JSON.stringify(stream.update(state)));
+    client = applyStateEvent(client, event);
+    assert.deepEqual(client, state);
+    return event.changes.tools;
+  };
+  assert.equal(apply().order, undefined);
+  state.tools[0].details.i++;
+  state.tools[0].output = 'changed';
+  state.tools.push({id: 'last', output: 'ok'});
+  const delta = apply();
+  assert.equal(delta.order, undefined);
+  assert.ok(JSON.stringify(delta).length < 500);
+  state.tools.splice(1, 0, {id: 'middle', output: ''});
+  assert.equal(apply().order[1], 'middle');
+  state.tools.reverse();
+  assert.equal(apply().order[0], 'last');
+});
+
+test('batch indexes include new items and partial orders keep omitted items', () => {
+  const tools = {
+    upsert: [
+      {id: 'b', op: 'set', tool: {id: 'b', output: '1'}},
+      {id: 'b', op: 'append', output: '2'}
+    ],
+    order: ['b']
+  };
+  const result = applyStateEvent(stateWith([], [{id: 'a'}]), {type: 'patch', changes: {tools}});
+  assert.deepEqual(result.tools, [{id: 'b', output: '12'}, {id: 'a'}]);
+});
+
 test('removal and reordering are represented and applied', () => {
   const stream = createStateStream();
   const state = stateWith(

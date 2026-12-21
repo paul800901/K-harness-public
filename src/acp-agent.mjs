@@ -79,7 +79,9 @@ export async function openAcpAgent({
     if (exited || !child.stdin.writable) throw Object.assign(Error(`${label} 程序已結束；未送出。`), {notSent: true});
     child.stdin.write(JSON.stringify({jsonrpc: '2.0', ...message}) + '\n');
   };
-  readline.createInterface({input: child.stdout}).on('line', line => {
+  const lines = readline.createInterface({input: child.stdout});
+  const outputClosed = new Promise(resolve => lines.once('close', () => resolve(true)));
+  lines.on('line', line => {
     let message;
     try {
       message = JSON.parse(line);
@@ -140,6 +142,16 @@ export async function openAcpAgent({
     },
     notify(method, params) {
       write({method, params});
+    },
+    // Process exit can precede the final stdout line. A descendant can also
+    // keep the pipe open, so callers waiting for trailing updates need a bound.
+    async drainOutput(timeoutMs) {
+      let timer;
+      try {
+        return await Promise.race([outputClosed, new Promise(r => { timer = setTimeout(r, timeoutMs, false); })]);
+      } finally {
+        clearTimeout(timer);
+      }
     },
     // Confirms the process tree ended; a failure to confirm is thrown, never assumed.
     async close({graceMs = 3000} = {}) {

@@ -1,5 +1,5 @@
 import {createWorkActivity} from './work-activity.mjs';
-import {restoreGeminiReplyOrder} from './gemini-reply-order.mjs';
+import {geminiFinalText, geminiReplyBoundary, restoreGeminiReplyOrder} from './gemini-reply-order.mjs';
 import {
   discardStaleWorkerQuestions,
   workerNoticeKey,
@@ -107,6 +107,22 @@ export async function geminiCompactions(home, id, messages) {
   complete &&= inputTime >= since && last?.source === 'MODEL' && last.type === 'PLANNER_RESPONSE' &&
     last.status === 'DONE' && !last.tool_calls?.length;
   return {compactions: complete || checkpoints.size ? checkpoints.size : null, compactionsComplete: complete};
+}
+
+// Steering can interleave two user messages before either assistant reply.
+// Never use a neighbouring group's timestamp as evidence that a repeat is safe.
+function ambiguousRepeat(messages, user, second) {
+  const repeats = new Map();
+  for (const message of messages) {
+    if (message === user) break;
+    if (message.role === 'user' && message.text === user.text) {
+      if (!message.groupId) return true;
+      repeats.set(message.groupId, false);
+    } else if (message.role === 'assistant' && repeats.has(message.groupId)) {
+      repeats.set(message.groupId, !message.partial && Date.parse(message.completedAt) < second);
+    }
+  }
+  return [...repeats.values()].includes(false);
 }
 
 const roomOperations = new Map();
@@ -1665,6 +1681,28 @@ export function createGeminiController({
           };
           current.startPrompt = startPrompt;
 
+          const appendReply = (target, delta) => {
+            target.rawText += delta;
+            if (!target.assistant) {
+              target.assistant = {
+                id: randomUUID(),
+                role: 'assistant',
+                text: '',
+                attachments: [],
+                createdAt: now(),
+                groupId: target.groupId,
+                streaming: true
+              };
+              state.messages.push(target.assistant);
+            }
+            target.assistant.text = current.goalConfirmed
+              ? target.rawText.replace(/<!-- GOAL_COMPLETE -->/g, '').trim()
+              : target.rawText;
+            if (target.stopReason === 'end_turn') {
+              delete target.assistant.streaming;
+              target.assistant.completedAt ??= now();
+            }
+          };
           const handleUpdate = params => {
             if (!params || (record.nativeSessionId && params.sessionId && params.sessionId !== record.nativeSessionId))
               return;
@@ -1734,25 +1772,11 @@ export function createGeminiController({
               }
               const target =
                 current.inFlight.get(current.activeAssistantPromptId) ??
-                current.inFlight.get(current.latestPromptId);
+                current.inFlight.get(current.latestPromptId) ??
+                (activeTurn && !reuse && !proc.commands.size && current.prompts.length === 1 &&
+                  current.prompts[0].stopReason === 'end_turn' ? current.prompts[0] : null);
               if (!target) return;
-              target.rawText += delta;
-              if (!target.assistant) {
-                const msg = {
-                  id: randomUUID(),
-                  role: 'assistant',
-                  text: '',
-                  attachments: [],
-                  createdAt: now(),
-                  groupId: target.groupId,
-                  streaming: true
-                };
-                state.messages.push(msg);
-                target.assistant = msg;
-              }
-              target.assistant.text = current.goalConfirmed
-                ? target.rawText.replace(/<!-- GOAL_COMPLETE -->/g, '').trim()
-                : target.rawText;
+              appendReply(target, delta);
               if (activeTurn) activity.record();
               changed();
               return;
@@ -1964,6 +1988,14 @@ export function createGeminiController({
                 })
               );
               current.abort.signal.throwIfAborted();
+              // Native input times have second precision. After a resume, an identical
+              // previous prompt could still be waiting for its transcript write.
+              const submittedAt = now();
+              const second = Math.floor(Date.parse(submittedAt) / 1000) * 1000;
+              const ambiguous = !sessionNewAttempted && ambiguousRepeat(state.messages, user, second);
+              const boundary = !reuse && !internal && !discussionTurn && !goalObjective && !ambiguous
+                ? await geminiReplyBoundary(roomHome, record.nativeSessionId) : null;
+              current.abort.signal.throwIfAborted();
               startPrompt(
                 {
                   id: randomUUID(),
@@ -1991,16 +2023,34 @@ export function createGeminiController({
               // that ends normally with one still running keeps the process for this room.
               keep =
                 !current.stopCloseError && !current.abort.signal.aborted && !agent.exited && proc.commands.size > 0;
+              const entry = current.prompts[0];
+              const ordinary = !reuse && !current.stopCloseError && !current.abort.signal.aborted &&
+                !current.error && !current.uncertain && !current.denied.length && !internal && !discussionTurn &&
+                !goalObjective && current.prompts.length === 1 && entry?.stopReason === 'end_turn' &&
+                !keep && !state.workers.some(w => w.provider === 'gemini-native' && !w.settled);
+              let outputDrained = true;
               if (!current.stopCloseError && !keep) {
                 try {
                   await agent.close({graceMs: stopGraceMs});
+                  if (ordinary && !current.abort.signal.aborted && agent.drainOutput)
+                    outputDrained = await agent.drainOutput(stopGraceMs);
                 } catch (error) {
                   unresolvedProcess = agent;
                   state.status = 'uncertain';
                   state.error = `agy 程序結束未確認，未重送：${error.message}`;
                 }
               }
-              const entry = current.prompts[0];
+              if (!keep) proc.route.request = proc.route.update = null;
+              // The public CLI provides no stable account identity for idle process reuse.
+              // Check the matching native reply only after the stream has closed.
+              if (ordinary && boundary && !unresolvedProcess && outputDrained && !current.abort.signal.aborted) {
+                const final = await geminiFinalText(boundary, initialBlocks.map(b => b.text).join(''), submittedAt);
+                const prefix = entry.rawText.trim() ? entry.rawText : '';
+                if (!current.abort.signal.aborted && final?.trim() && final.startsWith(prefix) && final !== prefix) {
+                  entry.rawText = prefix;
+                  appendReply(entry, final.slice(prefix.length));
+                }
+              }
               if (reuse && !unresolvedProcess && !current.abort.signal.aborted && !current.uncertain &&
                   !current.error && current.prompts.length === 1 && entry?.awaitEcho && !entry.error &&
                   entry.stopReason === 'end_turn' && !entry.rawText && proc.wake?.groupId === user.groupId) {
@@ -2018,11 +2068,22 @@ export function createGeminiController({
               const anyOutput = current.prompts.some(p => p.rawText.trim().length > 0);
               const anyGoalComplete = current.prompts.some(p => p.goalCompleted);
               const firstError = current.error ?? current.prompts.find(p => p.error)?.error ?? null;
+              const saveEmptyNotice = () => {
+                if (!entry.assistant) appendReply(entry, '');
+                entry.assistant.text = state.error;
+                entry.assistant.nativeError = 'empty_reply';
+                delete entry.assistant.completedAt;
+              };
               if (unresolvedProcess) {
                 // Keep uncertain status & error set during close/stop escalation.
               } else if (current.abort.signal.aborted) {
                 state.status = 'interrupted';
                 state.error = null;
+              } else if (!outputDrained) {
+                state.status = 'failed';
+                state.error = 'Gemini 程序已結束，無法確認回覆是否收齊。已保留收到的內容，未重送。';
+                if (anyOutput) delete entry.assistant.completedAt;
+                else saveEmptyNotice();
               } else if (current.uncertain || firstError?.processEnded) {
                 state.status = 'uncertain';
                 state.error = firstError?.message
@@ -2048,6 +2109,7 @@ export function createGeminiController({
                 state.error = entry?.awaitEcho && proc.wake
                   ? 'Gemini 已回傳文字，但未能確認屬於這次提問或先前的背景工作。內容已保留，未重送。'
                   : 'Gemini 結束了這次回合，沒有回傳最終回答。';
+                if (ordinary) saveEmptyNotice();
               } else if (!record.nativeSessionId) {
                 state.status = 'uncertain';
                 state.error = 'agy 沒有回傳原生對話 ID；不能自動重送。';
@@ -2131,8 +2193,12 @@ export function createGeminiController({
               }
               keep &&= !current.abort.signal.aborted && !proc.agent.exited;
               if (keep) holdProcess(proc, accountLease);
-              else if (proc.commands.size)
-                settleCommands(proc, unresolvedProcess ? 'unresolved' : current.abort.signal.aborted ? 'stopped' : 'ended');
+              else {
+                // Also detach on exceptions before the regular close/drain path.
+                proc.route.request = proc.route.update = null;
+                if (proc.commands.size)
+                  settleCommands(proc, unresolvedProcess ? 'unresolved' : current.abort.signal.aborted ? 'stopped' : 'ended');
+              }
               if (keep) accountLease = null;
               const heldKeys = new Set(keep ? [...proc.commands.values()].map(c => c.key) : []);
               for (const tool of state.tools)

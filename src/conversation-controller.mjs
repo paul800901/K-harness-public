@@ -372,18 +372,24 @@ export function createConversationController({
       const summary = value =>
         typeof value === 'string' ? value.split(/\r?\n/u, 1)[0].trim().slice(0, 240) : undefined;
       const safeError = value => (typeof value === 'string' ? value.slice(0, 500) : undefined);
-      return (s.workers ?? [])
-        .filter(worker => worker.kind !== 'command')
-        .map(worker => {
+      const workers = (s.workers ?? []).filter(worker => worker.kind !== 'command');
+      // Match the first activity per worker in a single pass, including group calls.
+      const pending = new Set(workers.map(worker => worker.threadId).filter(Boolean));
+      const activities = new Map();
+      const match = (id, tool) => {
+        if (pending.delete(id)) activities.set(id, tool);
+      };
+      for (const tool of s.tools ?? []) {
+        if (!pending.size) break;
+        if (typeof tool.id === 'string' && tool.id.startsWith('native:')) match(tool.id.slice(7), tool);
+        if (tool.details?.threadId) match(tool.details.threadId, tool);
+        const ids = tool.details?.threadIds;
+        if (Array.isArray(ids)) for (const id of ids) match(id, tool);
+        else if (typeof ids === 'string') for (const id of pending) if (ids.includes(id)) match(id, tool);
+      }
+      return workers.map(worker => {
           const nativeThreadId = worker.threadId;
-          const activityTool = nativeThreadId
-            ? (s.tools ?? []).find(
-                tool =>
-                  tool.id === `native:${nativeThreadId}` ||
-                  tool.details?.threadId === nativeThreadId ||
-                  tool.details?.threadIds?.includes?.(nativeThreadId)
-              )
-            : undefined;
+          const activityTool = activities.get(nativeThreadId);
           const question = nativeThreadId
             ? (s.questions ?? []).find(item => item.isSubagent && item.threadId === nativeThreadId)
             : null;

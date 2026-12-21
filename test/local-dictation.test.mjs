@@ -238,10 +238,36 @@ test('local dictation starts one offline child, forwards WAV only on stdin, and 
     assert.equal(invocation[2].env.HF_HUB_OFFLINE, '1');
     assert.equal(invocation[2].env.TRANSFORMERS_OFFLINE, '1');
     assert.equal(invocation[2].env.K_DICTATION_MODEL, LOCAL_DICTATION_MODEL);
+    assert.equal(invocation[2].env.K_DICTATION_PROVIDER, 'whisper');
     assert.equal(invocation[2].env.ProgramFiles, process.env.ProgramFiles, 'nvidia-smi needs ProgramFiles');
     assert.deepEqual(Buffer.concat(child.input), audio);
   } finally {
     await backend.close();
+  }
+});
+
+test('Qwen needs both local files and forwards only its explicit provider and offline settings', async () => {
+  const opts = {provider: 'qwen', pythonPath: process.execPath, modelPath: fileURLToPath(import.meta.url)};
+  for (const missing of [{pythonPath: LOCAL_DICTATION_PYTHON}, {modelPath: LOCAL_DICTATION_MODEL}, {modelPath: scratchBase}]) {
+    const unavailable = createEngine({...opts, ...missing, spawnImpl: () => assert.fail('unexpected spawn')});
+    assert.equal(unavailable.configured, false);
+    await assert.rejects(unavailable.prepare(), {code: 'DICTATION_NOT_CONFIGURED'});
+  }
+  const engine = createEngine({...opts, spawnImpl: (file, args, {env}) => {
+    assert.equal(file, opts.pythonPath);
+    assert.deepEqual(args.slice(0, 2), ['-I', '-B']);
+    assert.equal(env.K_DICTATION_PROVIDER, 'qwen');
+    assert.equal(env.K_DICTATION_MODEL, opts.modelPath);
+    assert.equal(env.TRANSCRIBE_LIBRARY, undefined);
+    assert.equal(env.PYTHONPATH, undefined);
+    assert.equal(env.HF_HUB_OFFLINE, '1');
+    assert.equal(env.OPENAI_API_KEY, undefined);
+    return new FakeChild({response: {ok: true, text: '測試語音'}});
+  }});
+  try {
+    assert.equal((await engine.transcribe(makeWav().toString('base64'))).text, '測試語音');
+  } finally {
+    await engine.close();
   }
 });
 
@@ -997,7 +1023,7 @@ test('shutdown route returns partial failure and a later request can complete sh
 test('Python local-dictation helper passes all GPU mutex, sampling, and fallback unit tests', t => {
   const scriptPath = fileURLToPath(new URL('test_local_dictation_gpu.py', import.meta.url));
   // -B: no __pycache__ left in scripts/.
-  const result = spawnSync('python', ['-B', scriptPath], {encoding: 'utf8', env: {...process.env, K_TEST_SCRATCH: scratchBase}});
+  const result = spawnSync('python', ['-B', scriptPath], {encoding: 'utf8', env: {...process.env, K_DICTATION_PROVIDER: 'whisper', K_TEST_SCRATCH: scratchBase}});
   if (result.error?.code === 'ENOENT') return t.skip('python is not on PATH');
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });

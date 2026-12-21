@@ -77,7 +77,7 @@ export function SettingsDialog({
           <label className="setting-row">
             <input type="radio" name="dictation-provider" checked={!gptDictation} disabled={disabled}
               onChange={() => onGptDictation(false)} />
-            <span>本機辨識<small>Windows 桌面版與手機連線由執行 K 的電腦辨識，需自行設定 Windows 語音辨識或 Whisper；一般瀏覽器直接開啟時改用瀏覽器語音服務。</small></span>
+            <span>本機辨識<small>Windows 桌面版與手機連線由執行 K 的電腦辨識，可設定 Windows 語音辨識、Qwen3-ASR 臺灣版或 Whisper。一般瀏覽器直接開啟時改用瀏覽器語音服務。</small></span>
           </label>
           <label className="setting-row">
             <input type="radio" name="dictation-provider" checked={!!gptDictation} disabled={disabled || !gptVoiceAvailable}

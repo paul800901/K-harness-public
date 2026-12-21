@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {appendFile, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {compactionLabel} from '../frontend/compaction-status.mjs';
 import {createGeminiController, geminiCompactions, geminiModelsFrom} from '../src/gemini-controller.mjs';
@@ -1834,6 +1834,258 @@ test('Gemini room uses separate short native references for the private document
     assert.doesNotMatch(missing, /@\[/);
     await assert.rejects(readFile(globalRule), {code: 'ENOENT'});
     await assert.rejects(readFile(file), {code: 'ENOENT'});
+  } finally {
+    await c.close();
+  }
+});
+
+async function replyRoom(onPrompt) {
+  const root = await mkdtemp(path.join(scratchBase, 'reply-'));
+  const agents = [], sessionId = 'f'.repeat(36);
+  let index = 0;
+  const c = createGeminiController({
+    root, geminiExecutable: 'fixture',
+    loginFactory: () => ({status: async () => ({available: true, models: ['gemini-4-neon-high']})}),
+    openAgent: async opts => {
+      const end = Promise.withResolvers();
+      const agent = {
+        pid: 1200 + agents.length, closed: end.promise, requests: [], exited: false,
+        update(update) { opts.onNotification({method: 'session/update', params: {sessionId, update}}); },
+        chunk(text) { this.update({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text}}); },
+        async request(method, params) {
+          this.requests.push(method);
+          if (method === 'session/new') return {sessionId};
+          assert.equal(params.sessionId, sessionId);
+          if (method !== 'session/prompt') return {};
+          const text = params.prompt.at(-1).text;
+          const dir = path.join(opts.env.USERPROFILE, '.gemini/antigravity-cli/brain', sessionId, '.system_generated/logs');
+          const log = async (answer, input = params.prompt.map(p => p.text).join('')) => {
+            await mkdir(dir, {recursive: true});
+            const rows = [
+              {type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\n' + input + '\n</USER_REQUEST>'},
+              {type: 'PLANNER_RESPONSE', source: 'MODEL', content: answer, thinking: 'not public'}
+            ];
+            await appendFile(path.join(dir, 'transcript_full.jsonl'), rows.map(row => JSON.stringify({
+              step_index: index++, status: 'DONE', created_at: new Date().toISOString(), ...row
+            }) + '\n').join(''));
+          };
+          if (onPrompt) await onPrompt({text, agent: this, log});
+          else {
+            this.chunk(text);
+            await log(text);
+          }
+          return {stopReason: 'end_turn'};
+        },
+        async close() {
+          this.exited = true;
+          end.resolve();
+        }
+      };
+      agents.push(agent);
+      return agent;
+    }
+  });
+  await c.open({model: 'gemini-4-neon', effort: 'high'});
+  const send = async (text, accessMode, expected = text) => {
+    await c.send({text, accessMode});
+    await finish(c);
+    if (expected !== null) {
+      assert.equal(c.state.status, 'completed', c.state.error);
+      assert.equal(c.state.messages.at(-1).text, expected);
+    }
+  };
+  return {root, c, agents, send};
+}
+
+test('only matching native public text extends a reply, with no duplicates or replay after reopen', async () => {
+  const {c, agents, send} = await replyRoom(async ({text, agent, log}) => {
+    if (text === 'prefix') agent.chunk('正文');
+    else if (text === 'empty') agent.chunk('\n');
+    await log(text === 'empty' ? '\n' : '正文完整');
+  });
+  try {
+    await send('prefix', undefined, '正文完整');
+    assert.ok(agents[0].exited);
+    await send('missing', undefined, '正文完整');
+    assert.ok(agents[1].exited);
+    await send('empty', undefined, null);
+    assert.equal(c.state.status, 'failed');
+    const note = c.state.messages.at(-1);
+    assert.equal(note.nativeError, 'empty_reply');
+    assert.equal(note.text, c.state.error);
+    assert.equal(note.completedAt, undefined);
+    assert.equal(note.partial, true);
+    assert.ok(agents[2].exited);
+    await send('more', undefined, '正文完整');
+    const {threadId, model} = c.state;
+    await c.open({threadId, model});
+    assert.deepEqual(c.state.messages[5], note);
+    assert.equal(c.state.messages.length, 8);
+    assert.equal(agents.length, 4);
+    assert.equal(agents.flatMap(a => a.requests).filter(x => x === 'session/prompt').length, 4);
+  } finally {
+    await c.close();
+  }
+});
+
+test('missing final evidence drains trailing bytes before close and never routes the old process into a new turn', async () => {
+  let n = 0;
+  const {c, agents, send} = await replyRoom(async ({agent, log}) => {
+    if (++n === 1) {
+      agent.chunk('A-start');
+      agent.drainOutput = async () => {
+        assert.ok(agent.exited);
+        agent.chunk('-tail');
+        return true;
+      };
+    } else {
+      agents[0].chunk('old');
+      agent.chunk('B');
+      await log('B');
+    }
+  });
+  try {
+    await send('same', undefined, 'A-start-tail');
+    assert.ok(agents[0].exited);
+    await send('same', undefined, 'B');
+    assert.equal(agents.length, 2);
+    assert.deepEqual(c.state.messages.map(m => m.text), ['same','A-start-tail','same','B']);
+  } finally {
+    await c.close();
+  }
+});
+
+test('unconfirmed trailing output preserves a partial reply and never certifies or replays it', async () => {
+  const {c, send, agents} = await replyRoom(async ({text, agent}) => {
+    if (text === 'request') agent.chunk('partial');
+    agent.drainOutput = async () => false;
+  });
+  try {
+    await send('request', undefined, null);
+    assert.equal(c.state.status, 'failed');
+    assert.equal(c.state.messages.at(-1).text, 'partial');
+    assert.equal(c.state.messages.at(-1).partial, true);
+    assert.equal(agents[0].requests.filter(m => m === 'session/prompt').length, 1);
+    await send('empty', undefined, null);
+    assert.equal(c.state.messages.at(-1).nativeError, 'empty_reply');
+    assert.match(c.state.messages.at(-1).text, /無法確認回覆是否收齊/);
+    assert.equal(c.state.messages.at(-1).partial, true);
+  } finally {
+    await c.close();
+  }
+});
+
+test('a transcript ahead of ACP must not let its pending suffix enter the next prompt', async () => {
+  const {c, send, agents} = await replyRoom(async ({text, agent, log}) => {
+    if (text === 'A') {
+      agent.chunk('start');
+      await log('start-tail');
+    } else {
+      agents[0].chunk('-tail');
+      agent.chunk('answer');
+    }
+  });
+  try {
+    await send('A', undefined, 'start-tail');
+    await send('B', undefined, 'answer');
+    assert.equal(agents.length, 2);
+    assert.equal(c.state.messages[1].text, 'start-tail');
+  } finally {
+    await c.close();
+  }
+});
+
+test('a repeated prompt on resume cannot recover a delayed prior answer within the same timestamp', async () => {
+  let delayed;
+  const {c, send, agents} = await replyRoom(async ({agent, log}) => {
+    if (!delayed) {
+      delayed = () => log('old');
+      agent.chunk('old');
+    } else await delayed();
+  });
+  try {
+    await send('?', undefined, 'old');
+    assert.ok(agents[0].exited);
+    // Keep the interval ambiguous even across a wall-clock second boundary.
+    c.state.messages.at(-1).completedAt = new Date(Date.now() + 10000).toISOString();
+    await send('?', undefined, null);
+    assert.equal(c.state.status, 'failed');
+    assert.equal(c.state.messages.at(-1).nativeError, 'empty_reply');
+    assert.notEqual(c.state.messages.at(-1).text, 'old');
+  } finally {
+    await c.close();
+  }
+});
+
+test('a different native input never supplies the answer for this turn', async () => {
+  const {c, send, agents} = await replyRoom(async ({log}) => log('unrelated', 'other'));
+  try {
+    await send('question', undefined, null);
+    assert.equal(c.state.status, 'failed');
+    assert.equal(c.state.messages.at(-1).nativeError, 'empty_reply');
+    assert.ok(agents[0].exited);
+  } finally {
+    await c.close();
+  }
+});
+
+test('an empty prior turn has no confirmed end even if its user message was saved much earlier', async () => {
+  let delayed;
+  const {c, send} = await replyRoom(async ({log}) => {
+    if (delayed) await delayed();
+    else delayed = () => log('A-only');
+  });
+  try {
+    await send('?', undefined, null);
+    assert.equal(c.state.messages.at(-1).nativeError, 'empty_reply');
+    c.state.messages[0].createdAt = new Date(Date.now() - 10000).toISOString();
+    await send('?', undefined, null);
+    assert.equal(c.state.status, 'failed');
+    assert.equal(c.state.messages.at(-1).nativeError, 'empty_reply');
+    assert.notEqual(c.state.messages.at(-1).text, 'A-only');
+  } finally {
+    await c.close();
+  }
+});
+
+test('interleaved prompts cannot borrow a different reply completion time to accept an old answer', async () => {
+  let attempts = 0;
+  const {c, send} = await replyRoom(async ({log}) => {
+    // A late record with the exact same wire input as the new prompt arrives.
+    if (++attempts === 2) await log('previous answer');
+  });
+  try {
+    await send('?', undefined, null);
+    const completedAt = new Date(Date.now() - 10000).toISOString();
+    const other = {id: randomUUID(), groupId: randomUUID(), role: 'user', text: 'another'};
+    c.state.messages.unshift(other);
+    c.state.messages.splice(2, 0, {
+      id: randomUUID(), groupId: other.groupId, role: 'assistant', text: 'other reply', completedAt
+    });
+    await send('?', undefined, null);
+    assert.equal(c.state.status, 'failed');
+    assert.equal(c.state.messages.at(-1).nativeError, 'empty_reply');
+    assert.notEqual(c.state.messages.at(-1).text, 'previous answer');
+  } finally {
+    await c.close();
+  }
+});
+
+test('an unconfirmed Gemini process cannot mutate the room with late tool events', async () => {
+  const {c, agents, send} = await replyRoom(async ({agent}) => {
+    agent.chunk('text');
+    const close = agent.close.bind(agent);
+    agent.close = async () => {
+      agent.close = close;
+      throw Error('fixture close failure');
+    };
+  });
+  try {
+    await send('question', undefined, null);
+    assert.equal(c.state.status, 'uncertain');
+    const before = structuredClone(c.state.tools);
+    agents[0].update({sessionUpdate: 'tool_call', toolCallId: 'late', title: 'late', kind: 'read', status: 'completed'});
+    assert.deepEqual(c.state.tools, before);
   } finally {
     await c.close();
   }

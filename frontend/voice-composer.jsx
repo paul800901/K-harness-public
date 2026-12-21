@@ -242,7 +242,7 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
     if (needsSetup) {
       setNotice(gpt
         ? 'GPT 聽寫尚未接通。請選取 Codex 與聽寫元件，從正式 K 開啟並使用自己的訂閱登入。'
-        : '本機聽寫尚未設定。可選 Windows 語音辨識或離線 Whisper，也可在設定改選 GPT 辨識。請查看 README 的「本機聽寫」，也可以請你的 AI 協助設定。');
+        : '本機聽寫尚未設定。可選 Windows 語音辨識、Qwen3-ASR 臺灣版或離線 Whisper，也可在設定改選 GPT 辨識。請查看 README 的「本機聽寫」，也可以請你的 AI 協助設定。');
       activity.current?.(false);
       return;
     }

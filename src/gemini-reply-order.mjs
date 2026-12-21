@@ -1,6 +1,52 @@
 import {createReadStream} from 'node:fs';
+import {stat} from 'node:fs/promises';
 import {createInterface} from 'node:readline';
 import path from 'node:path';
+
+const transcript = (home, id) =>
+  path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs', 'transcript_full.jsonl');
+
+// Record the boundary before submitting. A repeated short prompt in the same
+// second must never recover the previous answer from a stale transcript.
+export async function geminiReplyBoundary(home, id) {
+  if (!/^[a-f0-9-]{36}$/i.test(id ?? '')) return null;
+  const file = transcript(home, id);
+  try {
+    return {file, start: (await stat(file)).size};
+  } catch (error) {
+    return error.code === 'ENOENT' ? {file, start: 0} : null;
+  }
+}
+
+export async function geminiFinalText(boundary, prompt, createdAt) {
+  if (!boundary || !prompt) return null;
+  const input = '<USER_REQUEST>\n' + prompt + '\n</USER_REQUEST>';
+  const since = Math.floor(Date.parse(createdAt) / 1000) * 1000;
+  const stream = createReadStream(boundary.file, {start: boundary.start, encoding: 'utf8'});
+  let matched = false, last;
+  try {
+    for await (const line of createInterface({input: stream, crlfDelay: Infinity})) {
+      if (!line.trim()) continue;
+      const row = JSON.parse(line);
+      if (!Number.isSafeInteger(row.step_index) || (last && row.step_index !== last.step_index + 1)) return null;
+      if (row.type === 'USER_INPUT') {
+        const time = Date.parse(row.created_at);
+        if (matched || row.source !== 'USER_EXPLICIT' || row.status !== 'DONE' ||
+            !(time >= since && time <= Date.now()) ||
+            !(row.content === input || row.content?.startsWith(input + '\n<ADDITIONAL_METADATA>'))) return null;
+        matched = true;
+      }
+      last = row;
+    }
+    return matched && last?.source === 'MODEL' && last.type === 'PLANNER_RESPONSE' &&
+      last.status === 'DONE' && !last.tool_calls?.length && typeof last.content === 'string'
+      ? last.content : null;
+  } catch {
+    return null;
+  } finally {
+    stream.destroy();
+  }
+}
 
 // agy may omit the prompt echo on a retained process. Only move an already
 // received reply if the native conversation independently records that exact pair.
@@ -14,7 +60,7 @@ export async function restoreGeminiReplyOrder(messages, home, sessionId, onlyUse
       candidates.push({i, user, reply, text: reply.text, hits: 0, confirmed: false});
   }
   if (!candidates.length || !/^[a-f0-9-]{36}$/i.test(sessionId ?? '')) return;
-  const file = path.join(home, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript_full.jsonl');
+  const file = transcript(home, sessionId);
   const stream = createReadStream(file, {encoding: 'utf8'});
   try {
     let current = null;

@@ -15,21 +15,24 @@ function signatures(items, key) {
   return entities(items).map(item => ({
     id: item.id,
     value: typeof item[key] === 'string' ? item[key] : '',
-    rest: clone(withoutPayload(item, key))
+    // Retain the wire representation once. It survives in-place mutations
+    // without cloning and re-serializing both sides on every comparison.
+    rest: JSON.stringify(withoutPayload(item, key))
   }));
 }
 
 function buildCollection(previous, current, key) {
-  const oldItems = new Map(previous.map(item => [item.id, item]));
   const newItems = current;
-  const newIds = new Set(newItems.map(item => item.id));
-  const remove = [...oldItems.keys()].filter(id => !newIds.has(id));
+  const prefix = previous.length <= newItems.length && previous.every((item, i) => item.id === newItems[i].id);
+  const oldItems = prefix ? null : new Map(previous.map(item => [item.id, item]));
+  const newIds = prefix ? null : new Set(newItems.map(item => item.id));
+  const remove = prefix ? [] : [...oldItems.keys()].filter(id => !newIds.has(id));
   const upsert = [];
-  for (const item of newItems) {
-    const old = oldItems.get(item.id);
+  for (const [i, item] of newItems.entries()) {
+    const old = prefix ? previous[i] : oldItems.get(item.id);
     const payloadKey = key === 'text' ? 'message' : 'tool';
     if (!old) {
-      upsert.push({id: item.id, op: 'set', [payloadKey]: {id: item.id, ...item.rest, [key]: item.value}});
+      upsert.push({id: item.id, op: 'set', [payloadKey]: {id: item.id, ...JSON.parse(item.rest), [key]: item.value}});
       continue;
     }
     if (old.value !== item.value) {
@@ -39,18 +42,18 @@ function buildCollection(previous, current, key) {
       else if (key === 'output') upsert.push({id: item.id, op: 'tail', output: after});
       else upsert.push({id: item.id, op: 'set', [key]: after});
     }
-    if (!jsonEqual(old.rest, item.rest))
-      upsert.push({id: item.id, op: 'fields', [payloadKey]: {id: item.id, ...item.rest}});
+    if (old.rest !== item.rest)
+      upsert.push({id: item.id, op: 'fields', [payloadKey]: {id: item.id, ...JSON.parse(item.rest)}});
   }
-  const order = newItems.map(item => item.id);
-  const oldOrder = previous.map(item => item.id);
-  return {remove, ...(upsert.length ? {upsert} : {}), ...(jsonEqual(order, oldOrder) ? {} : {order})};
+  // New items are already emitted in arrival order. Only send a full order for
+  // removals, insertions and moves, never for a simple tail extension.
+  return {remove, ...(upsert.length ? {upsert} : {}), ...(prefix ? {} : {order: newItems.map(item => item.id)})};
 }
 
 /**
  * Makes compact SSE state events while tolerating controllers that mutate state
  * and entities in place. The retained entity baseline contains only IDs, the
- * message/output string, and a clone of the other entity fields; bulky message
+ * message/output string, and serialized metadata; bulky message
  * text and tool output are never repeatedly JSON-serialized.
  */
 export function createStateStream() {
@@ -121,12 +124,15 @@ export function applyStateEvent(previous, event) {
       const removed = new Set(delta.remove);
       values = values.filter(item => !removed.has(item.id));
     }
+    const indexes = delta.upsert?.length > 1 ? new Map(values.map((item, i) => [item.id, i])) : null;
     for (const op of delta.upsert ?? []) {
-      const index = values.findIndex(item => item.id === op.id);
+      const index = indexes ? (indexes.get(op.id) ?? -1) : values.findIndex(item => item.id === op.id);
       const payloadKey = collection === 'messages' ? 'message' : 'tool';
       if (op.op === 'set' && op[payloadKey]) {
-        if (index < 0) values.push(clone(op[payloadKey]));
-        else values[index] = clone(op[payloadKey]);
+        if (index < 0) {
+          indexes?.set(op.id, values.length);
+          values.push(clone(op[payloadKey]));
+        } else values[index] = clone(op[payloadKey]);
       } else if (op.op === 'append' && index >= 0) {
         const field = collection === 'messages' ? 'text' : 'output';
         values[index] = {...values[index], [field]: (values[index][field] ?? '') + op[field]};
@@ -146,7 +152,8 @@ export function applyStateEvent(previous, event) {
       const byId = new Map(values.map(item => [item.id, item]));
       values = delta.order.map(id => byId.get(id)).filter(Boolean);
       // Preserve any items omitted by a partial order defensively.
-      for (const item of byId.values()) if (!delta.order.includes(item.id)) values.push(item);
+      const ordered = new Set(delta.order);
+      for (const item of byId.values()) if (!ordered.has(item.id)) values.push(item);
     }
     next[collection] = values;
   }
