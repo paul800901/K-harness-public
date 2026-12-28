@@ -20,6 +20,14 @@
 
 需要本機聽寫時，可在安裝時指定 [README 的聽寫選項](../README.md#本機聽寫)。其餘工作電腦依賴按你選擇的功能設定。安裝遇到錯誤時，保留畫面上的錯誤訊息供查詢；送給別人前先遮掉個人資料夾路徑。
 
+## 更新已安裝的工作台
+
+先結束進行中的工作，完全離開 K。若你使用這個儲存庫的公開主分支，在原安裝資料夾開啟 PowerShell，執行 `.\Update-K.ps1 -Ref origin/main`。要重現特定版本，可把 `origin/main` 換成完整的 Git 提交編號。更新程式會先取得版本、建置並測試。成功後執行 `.\Start-K-Desktop.ps1`。若需退回上一版，完全離開 K 後執行 `.\Update-K.ps1 -Rollback`。程式退版不還原對話。
+
+**有使用 K 專用 Chrome 的人**，從舊版升級到這一版後，還要執行 `.\scripts\Setup-K-Browser.ps1`。到 K 專用 Chrome 的擴充功能頁重新載入「K 瀏覽器助手」，確認是 0.1.6 版。工作台與 Chrome 已載入的擴充功能是分開更新的。沒有啟用瀏覽器的人可略過。
+
+工作台更新不會修改 Git 工作目錄裡的原始碼。若要從新原始碼建置手機 App，請先確認沒有未儲存的修改，沿用官方主分支時可執行 `git pull --ff-only`，再按照[手機 K 建置方式](../README.md#手機-k)操作。
+
 ## 如何核對這台電腦
 
 | 功能 | 可以怎麼查 |
@@ -29,7 +37,7 @@
 | 本機聽寫 | 在安裝位置的 `.local/runtime.json` 核對 `dictationProvider`。選 Qwen3-ASR 或 Whisper 時還需核對 `dictationPython` 指向自己的 python.exe，`dictationModel` 分別指向 Q8_0 檔案或 Whisper 模型資料夾。用麥克風說一句話並停止，確認草稿出現文字。 |
 | GPT 聽寫 | 選取 Codex 與聽寫元件，完成自己的 Codex 官方訂閱登入，在「設定 → 聽寫」選 GPT 辨識。偏好存在 K 私有狀態的 `.runtime/dictation-provider`，與本機引擎設定分開。不需安裝 Python 或模型；用一句話測試並核對草稿後，才可確認此帳號能使用。錄音送往 OpenAI，用量依帳號。 |
 | K 專用瀏覽器 | 在電腦上執行 `scripts/Setup-K-Browser.ps1` 設定自己的 Chrome；需要無痕操作時，在該擴充功能的詳細資料中勾選允許無痕模式。 |
-| 桌面控制 | 使用者自行安裝 Windows-MCP，將其程式位置以 `executable` 寫入 K 私有狀態內的 `.runtime/desktop-control.json`。此工具只提供給具備完整存取權的主對話。 |
+| 桌面控制 | 使用者自行安裝 Windows-MCP，將其程式位置以 `executable` 寫入 K 私有狀態內的 `.runtime/desktop-control.json`。此工具只提供給具備完整存取權的主對話。若虛擬環境的 `Scripts` 內有 `windows-mcp.exe` 和同環境的 `python.exe`，且伺服器支援擴充，可在工具清單看到 `InsertText`。它只處理部分 Windows 原生 Edit、RichEdit 欄位。 |
 | GPT 秘書 | 勾選 GPT 秘書與 Codex，完成訂閱登入。在秘書室選擇聲音並試說一句，核對通話紀錄。可用性依帳號與 Codex 版本。 |
 | 秘書室 | 同時選取兩位秘書時，第一次先在「語音設定」選擇下一通。兩家共用秘書室筆記和近期紀錄，通話會將這些資料與共同偏好送往所選服務。可要求秘書覆述一則測試內容，確認逐字稿和語音。 |
 | 外接助理 | 勾選後需要在電腦[配對](external-assistants.md)。預設只供本機讀取，依名稱在設定中核對及撤銷。 |
