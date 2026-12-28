@@ -1,0 +1,15 @@
+.mark-stage {display:flex; justify-content:center; min-width:0}
+.mark-paper {position:relative; min-width:0; max-width:100%; line-height:0}
+.mark-paper img.image-viewer-picture {display:block; max-width:100%; max-height:max(140px,calc(90dvh / var(--k-ui-scale) - 260px)); height:auto; margin:0}
+.mark-paper canvas {position:absolute; inset:0; width:100%; height:100%; pointer-events:none}
+.mark-paper .mark-editing {cursor:crosshair; touch-action:none; pointer-events:auto}
+.mark-tools {display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-bottom:12px}
+.mark-tools button,.mark-reply figcaption button {display:inline-flex; gap:6px; align-items:center; padding:7px 10px; border:1px solid var(--k-line); border-radius:8px; background:var(--k-raised); color:var(--k-ink); font-size:var(--k-text-sm)}
+.mark-tools button[aria-pressed=true],.mark-reply figcaption button[aria-pressed=true] {border-color:var(--k-brass-line); background:var(--k-brass-wash)}
+.mark-tools input {flex:1; min-width:9em; padding:7px; border:1px solid var(--k-line-strong); border-radius:8px; color:var(--k-ink); background:var(--k-raised)}
+.mark-hint {color:var(--k-ink-2); font-size:var(--k-text-sm); margin:10px 0}
+.mark-reply {margin:12px 0; border:1px solid var(--k-line); border-radius:var(--k-radius-lg); background:var(--k-raised); padding:10px; white-space:normal}
+.mark-reply>button {display:block; width:100%; cursor:zoom-in; padding:0; background:transparent}
+.mark-reply figcaption {display:grid; gap:5px; margin-top:8px}
+.mark-reply figcaption button {text-align:left; line-height:1.55; overflow-wrap:anywhere; white-space:normal}
+.mark-reply figcaption b {border-radius:6px; background:var(--k-guide-marker); color:var(--k-guide-marker-text); padding:1px 6px; align-self:flex-start}

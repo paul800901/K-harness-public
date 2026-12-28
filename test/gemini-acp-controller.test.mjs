@@ -30,13 +30,14 @@ async function createTempRoot() {
   return mkdtemp(path.join(scratchBase, 'gemini-acp-ctrl-'));
 }
 
-function ruleAcpFixture(root, onPrompt) {
+function ruleAcpFixture(root, onPrompt, onConversationSettled) {
   const sessionId = randomUUID();
   const requests = [];
   const c = createGeminiController({
     root,
     geminiExecutable: 'fixture',
     loginFactory,
+    onConversationSettled,
     openAgent: async opts => ({
       pid: 7130,
       exited: false,
@@ -55,6 +56,104 @@ function ruleAcpFixture(root, onPrompt) {
   });
   return {c, requests, sessionId};
 }
+
+const quotaWarning = '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h1m12s.\n';
+test('quota-only ACP end_turn fails the room and settlement, retains the warning and does not replay', async () => {
+  const root = await createTempRoot(), events = [];
+  let reply = quotaWarning, stopReason = 'end_turn';
+  const {c, requests} = ruleAcpFixture(root, async (_, emit) => {
+    for (const text of [reply.slice(0, 10), reply.slice(10)])
+      emit({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text}});
+    return {stopReason};
+  }, e => events.push(e.status));
+  try {
+    const room = await c.open({model: 'gemini-3.8-flash', effort: 'low'});
+    await c.goal({objective: 'check'});
+    await finish(c);
+    assert.equal(c.state.status, 'failed');
+    assert.equal(c.state.goal.status, 'failed');
+    assert.match(c.state.error, /額度.*4 小時 1 分 12 秒/);
+    const message = c.state.messages.at(-1);
+    assert.equal(message.nativeError, quotaWarning);
+    assert.equal(message.text, c.state.error);
+    assert.equal(message.completedAt, undefined);
+    assert.equal(message.partial, true);
+    await c.open({threadId: room.threadId, model: 'gemini-3.8-flash'});
+    assert.deepEqual(c.state.messages.at(-1), message);
+    await c.goal({clear: true});
+    reply = '範例' + quotaWarning;
+    await c.send({text: 'quote'});
+    await finish(c);
+    assert.equal(c.state.messages.at(-1).text, reply);
+    assert.equal(c.state.messages.at(-1).nativeError, undefined);
+    reply = quotaWarning;
+    stopReason = 'cancelled';
+    await c.send({text: 'cancel'});
+    await finish(c);
+    assert.deepEqual(events, ['failed', 'completed', 'interrupted']);
+    assert.equal(requests.filter(r => r.method === 'session/prompt').length, 3);
+  } finally {
+    await c.close();
+  }
+});
+
+test('quota warning on both the main turn and a steer is preserved separately without a completed answer', async () => {
+  const pending = [];
+  const {c} = ruleAcpFixture(await createTempRoot(), (_, emit) =>
+    new Promise(resolve => pending.push(() => {
+      emit({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: quotaWarning}});
+      resolve({stopReason: 'end_turn'});
+    })));
+  try {
+    await c.open({model: 'gemini-3.8-flash', effort: 'low'});
+    await c.send({text: 'one'});
+    await until(() => pending.length === 1, 'first prompt');
+    await c.steer({text: 'two'});
+    await until(() => pending.length === 2, 'second prompt');
+    pending[0]();
+    await new Promise(resolve => setImmediate(resolve));
+    pending[1]();
+    await finish(c);
+    assert.equal(c.state.status, 'failed');
+    const replies = c.state.messages.filter(m => m.role === 'assistant');
+    assert.equal(replies.length, 2);
+    assert.ok(replies.every(m => m.nativeError === quotaWarning && m.text === c.state.error && !m.completedAt));
+  } finally {
+    await c.close();
+  }
+});
+
+test('steer exposes the running work and invokes the close hook only when submitting', async () => {
+  const pending = [];
+  let closeCount = 0;
+  const {c} = ruleAcpFixture(await createTempRoot(), (_params, emit) =>
+    new Promise(resolve => pending.push(() => {
+      emit({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'done'}});
+      resolve({stopReason: 'end_turn'});
+    })));
+  try {
+    await c.open({model: 'gemini-3.8-flash', effort: 'low'});
+    assert.equal(c.runningWorkId, undefined);
+    await c.send({text: 'one'});
+    await until(() => pending.length === 1, 'first prompt');
+    const workId = c.runningWorkId;
+    assert.ok(workId);
+    await c.steer({text: 'two', beforeSteer: () => {
+      assert.equal(c.runningWorkId, workId);
+      assert.equal(pending.length, 1);
+      closeCount++;
+    }});
+    assert.equal(closeCount, 1);
+    assert.equal(pending.length, 2);
+    pending[0]();
+    pending[1]();
+    await finish(c);
+    assert.equal(c.runningWorkId, undefined);
+  } finally {
+    for (const end of pending) end();
+    await c.close();
+  }
+});
 
 test('per-turn ACP lifecycle runs initialize -> session/new (saved immediately) -> set_model/mode -> prompt -> close, then session/resume on turn 2', async () => {
   const root = await createTempRoot();
@@ -1186,10 +1285,12 @@ test('goal mode disallows steer() while slash rules keep /learn unprefixed and n
     await c.goal({objective: 'run loop'});
     await until(() => typeof releaseGoal === 'function', 'goal turn active');
 
+    let cuts = 0;
     await assert.rejects(
-      c.steer({text: 'try steer during goal'}),
+      c.steer({text: 'try steer during goal', beforeSteer: () => cuts++}),
       err => err.notSent === true && /目標模式回合不支援立即送入/.test(err.message)
     );
+    assert.equal(cuts, 0);
     assert.equal(prompts.length, 1);
 
     releaseGoal();
@@ -1824,6 +1925,172 @@ test('steer() rolls back user message and title on initial save failure without 
     mocked.mock.restore();
     syncBuiltinESMExports();
     resolveP1?.();
+    await c.close();
+  }
+});
+
+test('Gemini ACP records non-empty agent_thought_chunk as activity without adding chat messages', async () => {
+  const root = await createTempRoot();
+  let emit, finishPrompt;
+  const promptStarted = Promise.withResolvers();
+  const {c} = ruleAcpFixture(root, (_params, sendUpdate) => {
+    emit = sendUpdate;
+    promptStarted.resolve();
+    return new Promise(resolve => {
+      finishPrompt = () => resolve({stopReason: 'end_turn'});
+    });
+  });
+
+  try {
+    await c.open({model: 'gemini-3.8-flash', effort: 'low'});
+    await c.send({text: 'think deeply'});
+    await promptStarted.promise;
+
+    assert.equal(c.state.activity.lastEventAt, null);
+    // Whitespace-only thought chunk is not progress.
+    emit({sessionUpdate: 'agent_thought_chunk', content: {type: 'text', text: '   \n\n'}});
+    assert.equal(c.state.activity.lastEventAt, null);
+
+    // Real thought chunk refreshes activity without polluting visible messages or reasoning.
+    emit({sessionUpdate: 'agent_thought_chunk', content: {type: 'text', text: 'Evaluating constraints carefully.'}});
+    const firstAt = c.state.activity.lastEventAt;
+    assert.ok(Number.isFinite(firstAt));
+    assert.equal(c.state.activity.phase, 'active');
+    assert.equal(c.state.messages.filter(m => m.role === 'assistant').length, 0);
+    assert.equal(c.state.reasoning.length, 0);
+
+    emit({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'final answer'}});
+    finishPrompt();
+    await finish(c);
+    assert.deepEqual(
+      c.state.messages.filter(m => m.role === 'assistant').map(m => m.text),
+      ['final answer']
+    );
+  } finally {
+    finishPrompt?.();
+    await c.close();
+  }
+});
+
+test('Gemini ACP ignores agent_thought_chunk before session/prompt, after stop, and before echo on a reused held process', async () => {
+  const root = await createTempRoot();
+  const sessionId = randomUUID();
+  let turn = 0;
+  let notify;
+  let resumeGate;
+  let promptGate;
+  const resumeStarted = Promise.withResolvers();
+  const turn3PromptStarted = Promise.withResolvers();
+  const turn4PromptStarted = Promise.withResolvers();
+
+  const c = createGeminiController({
+    root,
+    geminiExecutable: 'fixture',
+    loginFactory,
+    stopGraceMs: 25,
+    openAgent: async opts => {
+      notify = update => opts.onNotification({method: 'session/update', params: {sessionId, update}});
+      return {
+        pid: 7400 + turn,
+        exited: false,
+        closed: Promise.resolve(),
+        initialize: {protocolVersion: 1},
+        async request(method) {
+          if (method === 'session/new') return {sessionId};
+          if (method === 'session/resume') {
+            if (turn === 1) {
+              resumeStarted.resolve();
+              await new Promise(resolve => (resumeGate = resolve));
+            }
+            return {};
+          }
+          if (method === 'session/prompt') {
+            turn++;
+            if (turn === 1) {
+              notify({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'turn 1'}});
+              return {stopReason: 'end_turn'};
+            }
+            if (turn === 2) {
+              // Start a background execute command so this process stays held after turn 2 ends.
+              notify({sessionUpdate: 'tool_call', toolCallId: 'bg-1', kind: 'execute', name: 'run_command', status: 'in_progress'});
+              notify({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'turn 2 bg'}});
+              return {stopReason: 'end_turn'};
+            }
+            if (turn === 3) {
+              turn3PromptStarted.resolve();
+              return new Promise(resolve => (promptGate = resolve));
+            }
+            if (turn === 4) {
+              turn4PromptStarted.resolve();
+              return new Promise(resolve => (promptGate = resolve));
+            }
+          }
+          return {};
+        },
+        notify() {},
+        async close() {
+          this.exited = true;
+          promptGate?.({stopReason: 'cancelled'});
+        }
+      };
+    }
+  });
+
+  try {
+    await c.open({model: 'gemini-3.8-flash', effort: 'low'});
+    // Turn 1: establishes nativeSessionId so Turn 2 enters session/resume.
+    await c.send({text: 'turn 1'});
+    await finish(c);
+
+    // Turn 2: thought chunk arriving during session/resume (before session/prompt) must not mark turn active.
+    const t2 = c.send({text: 'turn 2'});
+    await resumeStarted.promise;
+    assert.equal(c.state.activity.lastEventAt, null);
+    notify({sessionUpdate: 'agent_thought_chunk', content: {type: 'text', text: 'replayed old thought'}});
+    assert.equal(c.state.activity.lastEventAt, null, 'pre-prompt thought during resume must be ignored');
+    resumeGate();
+    await t2;
+    await finish(c);
+
+    // Process is now held (bg-1 still running). Thought while idle/held must not refresh activity.
+    const heldActivity = structuredClone(c.state.activity);
+    await new Promise(r => setTimeout(r, 20));
+    notify({sessionUpdate: 'agent_thought_chunk', content: {type: 'text', text: 'held idle thought'}});
+    assert.deepEqual(c.state.activity, heldActivity);
+
+    // Turn 3 reuses the held process (awaitEcho === true until user_message_chunk arrives).
+    const t3 = c.send({text: 'turn 3 reuse'});
+    await turn3PromptStarted.promise;
+    assert.equal(c.state.activity.lastEventAt, null);
+    notify({sessionUpdate: 'agent_thought_chunk', content: {type: 'text', text: 'prior command thought before echo'}});
+    assert.equal(c.state.activity.lastEventAt, null, 'thought before prompt echo on reused process must be ignored');
+
+    // Echo clears awaitEcho; subsequent thought chunk counts as real activity for turn 3.
+    notify({sessionUpdate: 'user_message_chunk', content: {type: 'text', text: 'turn 3 reuse'}});
+    const echoAt = c.state.activity.lastEventAt;
+    assert.ok(Number.isFinite(echoAt));
+    await new Promise(r => setTimeout(r, 20));
+    notify({sessionUpdate: 'agent_thought_chunk', content: {type: 'text', text: 'turn 3 real thinking'}});
+    assert.ok(c.state.activity.lastEventAt > echoAt, 'thought after prompt echo must refresh activity');
+
+    // End the background command and turn 3 cleanly.
+    notify({sessionUpdate: 'tool_call_update', toolCallId: 'bg-1', status: 'completed'});
+    notify({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'turn 3 done'}});
+    promptGate({stopReason: 'end_turn'});
+    await t3;
+    await finish(c);
+
+    // Turn 4: stop() followed by a late agent_thought_chunk must not revive activity.
+    const t4 = c.send({text: 'turn 4 stop'});
+    await turn4PromptStarted.promise;
+    await c.stop();
+    await t4.catch(() => {});
+    const afterStopActivity = c.state.activity;
+    notify({sessionUpdate: 'agent_thought_chunk', content: {type: 'text', text: 'late thought after stop'}});
+    assert.deepEqual(c.state.activity, afterStopActivity);
+  } finally {
+    resumeGate?.();
+    promptGate?.({stopReason: 'cancelled'});
     await c.close();
   }
 });

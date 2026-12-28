@@ -68,10 +68,22 @@ try {
   const codex = picker.getByRole('checkbox', {name: 'Codex', exact: true});
   assert.equal(await gpt.isChecked(), false);
   assert.equal(await picker.getByRole('checkbox', {name: '外接助理（Muse／MCP）'}).isChecked(), false);
+  const control = picker.getByRole('checkbox', {name: '語音更正與喊停'});
+  assert.equal(await control.isDisabled(), true);
   await gpt.check();
+  assert.equal(await control.isChecked(), false);
+  await control.check();
   assert.equal(await codex.isChecked(), true);
   assert.equal(await picker.getByRole('checkbox', {name: '語音秘書艾瑪'}).isChecked(), false);
   await codex.uncheck();
+  assert.equal(await control.isDisabled(), true);
+  assert.equal(await control.isChecked(), false);
+  const emma = picker.getByRole('checkbox', {name: '語音秘書艾瑪'});
+  await emma.check();
+  assert.equal(await control.isChecked(), false);
+  await control.check();
+  await emma.uncheck();
+  assert.equal(await control.isChecked(), false);
   assert.equal(await gpt.isChecked(), false);
   await picker.getByRole('checkbox', {name: 'Gemini（Antigravity）'}).check();
   await picker.getByRole('button', {name: '下一步'}).click();
@@ -95,6 +107,10 @@ try {
   await settings.getByRole('button', {name: '更新 Antigravity'}).waitFor();
   assert.equal(await settings.locator('.core-updates button').count(), 1);
   assert.equal(await settings.locator('.provider-auth-row').count(), 1);
+  assert.deepEqual(await settings.locator('.settings-section-label').allTextContents(), [
+    '帳號與核心', '顯示', '訊息', '元件', '資料'
+  ]);
+  await desk.screenshot({path: path.join(evidence, 'desktop-settings.png')});
   await settings.getByRole('button', {name: '完成', exact: true}).click();
   assert.equal(await desk.getByRole('button', {name: '秘書室', exact: true}).count(), 0);
   assert.equal(await desk.getByRole('button', {name: '開始聽寫', exact: true}).count(), 0);

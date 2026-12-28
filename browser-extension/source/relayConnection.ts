@@ -26,6 +26,7 @@ type ProtocolCommand = {
   id: number;
   method: string;
   params?: any;
+  cleanupOnly?: boolean;
 };
 
 type ProtocolResponse = {
@@ -74,6 +75,7 @@ export class RelayConnection {
   onclose?: () => void;
   ontabattached?: (tabId: number) => void;
   ontabdetached?: (tabId: number) => void;
+  belongsToGroup?: (tab: chrome.tabs.Tab) => boolean;
 
   get attachedTabs(): ReadonlySet<number> {
     return this._attachedTabs;
@@ -111,7 +113,9 @@ export class RelayConnection {
   attachTab(tab: chrome.tabs.Tab): void {
     if (this._closed || this._attachedTabs.has(tab.id!))
       return;
-    this._sendMessage({ method: 'chrome.tabs.onCreated', params: [tab] });
+    // Navigation can update the URL before the reattach timer fires.
+    const reattached = this._pendingReattach.has(tab.id!);
+    this._sendMessage({ method: 'chrome.tabs.onCreated', params: reattached ? [tab, 'reattached'] : [tab] });
   }
 
   // Called when the UI removes a tab from the Playwright group. We detach the
@@ -119,8 +123,13 @@ export class RelayConnection {
   // onDetach for the caller, so we synthesize one so the relay notices the
   // tab is gone.
   detachTab(tabId: number): void {
-    if (this._closed || !this._attachedTabs.has(tabId))
+    if (this._closed)
       return;
+    this._pendingReattach.delete(tabId);
+    if (!this._attachedTabs.has(tabId)) {
+      this._checkLastTabDetached();
+      return;
+    }
     chrome.debugger.detach({ tabId }).catch(error => {
       debugLog('Error detaching tab:', error);
     });
@@ -179,6 +188,13 @@ export class RelayConnection {
   // Forwards chrome.* events concerning attached tabs to the relay, then runs
   // shared detach bookkeeping.
   private _onChromeEvent(fullMethod: string, args: any[]): void {
+    // Chrome sometimes reports the visible tab as opener of a background page's popup.
+    // A grouped popup goes only to its own connection, never to the one on screen.
+    if (fullMethod === 'chrome.tabs.onCreated' && args[0].groupId >= 0 && this._mode === 'regular') {
+      if (this.belongsToGroup?.(args[0]))
+        this.attachTab(args[0]);
+      return;
+    }
     const tabId = this._tabIdForEventArgs(fullMethod, args);
     if (tabId === undefined || !this._attachedTabs.has(tabId))
       return;
@@ -224,8 +240,10 @@ export class RelayConnection {
     }
     if (this._reattachAborted(tabId))
       return;
-    if (this._attachedTabs.has(tabId)) {
+    if (this._attachedTabs.has(tabId) ||
+        (this._mode === 'regular' && this.belongsToGroup && !this.belongsToGroup(tab))) {
       this._pendingReattach.delete(tabId);
+      this._checkLastTabDetached();
       return;
     }
     this.attachTab(tab);
@@ -333,8 +351,13 @@ export class RelayConnection {
       // Attach bookkeeping; detach flows through the chrome.debugger.onDetach event.
       if (message.method === 'chrome.debugger.attach') {
         const target = args[0] as chrome.debugger.Debuggee | undefined;
-        if (target?.tabId !== undefined)
-          this._notifyTabAttached(target.tabId);
+        if (target?.tabId !== undefined) {
+          // While verifying an old ID, do not move a possibly unrelated page into our group.
+          if (message.cleanupOnly)
+            this._attachedTabs.add(target.tabId);
+          else
+            this._notifyTabAttached(target.tabId);
+        }
       }
       return result ?? {};
     } finally {

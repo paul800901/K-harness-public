@@ -2,6 +2,7 @@ import {createUnifiedController} from './unified-controller.mjs';
 import {conversationPreview} from '../shared/conversation-preview.mjs';
 import {listMainSessions} from './main-sessions.mjs';
 import {deleteArchived} from './archive-delete.mjs';
+import {randomUUID} from 'node:crypto';
 import {createCompletionAttention} from './completion-attention.mjs';
 import {createDiscussionController} from './discussion-controller.mjs';
 import {sessionAttachment, messageAttachment} from './session-workspace.mjs';
@@ -63,6 +64,7 @@ export function createConversationController({
   discussionApi,
   discussionOptions = {},
   browserRequest,
+  browserEndTurn = async () => {},
   scheduleClock,
   ...options
 }) {
@@ -115,7 +117,8 @@ export function createConversationController({
     if (accountChanging)
       throw Object.assign(Error('帳號正在登出，請稍候再開始工作。'), {notSent: true, notCreated: true});
   };
-  const attention = createCompletionAttention();
+  const endBrowserTurn = (state, finished) => void browserEndTurn(state, {finished}).catch(() => {});
+  const attention = createCompletionAttention({onFinished: state => endBrowserTurn(state, true)});
   const roomNotes = createRoomNotes({root, onChange: () => !closing && onChange()});
   // Main-chat tools for leaving a note in another room's inbox. The target is never woken;
   // the note rides once with the person's next send there. Workers and discussion sessions
@@ -286,6 +289,7 @@ export function createConversationController({
     finishNavigation,
     releasing = Promise.resolve(),
     idleProbe;
+  const voiceWork = new WeakMap();
   const create = () => {
     let controller;
     controller = sessionFactory({
@@ -296,6 +300,7 @@ export function createConversationController({
       workerApi: discussionApi,
       prepareHumanSend: data => discussion(controller)?.handoff(data.text ?? '', data.discussionNote ?? ''),
       handoffPending: () => holdingInput(controller),
+      onStop: state => endBrowserTurn(state, false),
       onContinueConversation: data => requestContinuation(controller, data),
       onConversationSettled: data => {
         const task = finishContinuation(controller, data);
@@ -305,6 +310,7 @@ export function createConversationController({
       onChange: () => {
         if (!closing) {
           if (controller) {
+            if (voiceWork.has(controller) && !controller.state.busy) voiceWork.delete(controller);
             historyVersions.set(controller, {});
             attention.observe(projected(controller));
             if (armedDiscussions.has(controller)) void checkArmedDiscussion(controller);
@@ -1296,7 +1302,7 @@ export function createConversationController({
     return {threadId: controller.state.threadId, title: controller.state.title || ''};
   };
   // A due schedule reaches its room like a person's send: queued while busy, never resent when uncertain.
-  const sendScheduled = async ({threadId, text}) => {
+  const sendScheduled = async ({threadId, text}, source = 'schedule') => {
     const notSent = message => Object.assign(Error(message), {notSent: true});
     if (closing) throw notSent('K 正在關閉。');
     const session = (await listMainSessions(root, {threadId})).sessions[0];
@@ -1313,7 +1319,8 @@ export function createConversationController({
     const d = discussion(controller);
     if (locked.has(controller) || d?.busy || d?.held || continuations.has(controller))
       throw notSent('聊天室正在更新、討論中或有未結束的換房交接。');
-    return api.send({threadId, text});
+    // A scheduled or relayed message cannot select a local native command or interject as the user.
+    return api.send({threadId, text, source});
   };
   const deliverScheduled = async item => {
     try {
@@ -1346,17 +1353,62 @@ export function createConversationController({
       return projected(await openInBackground(threadId, session));
     },
     peek: threadId => (ownRoom(threadId) ? projected(ownRoom(threadId)) : null),
-    send: sendScheduled,
+    send: item => sendScheduled(item, fromThreadId === 'k-voice-secretary' ? 'voice' : 'external'),
     create: createInBackground,
     workspaces: async () => (await listProjects(root, (await listMainSessions(root)).sessions)).projects,
     models: async () => (await api.models()).models,
     note: (threadId, text) => roomNotes.add(threadId, {fromThreadId, fromTitle, fromProvider: null, text})
   });
+  // A short-lived reference to one live turn, never a room-wide permission. Do not
+  // reopen a room or send to a later turn if a voice command arrives late.
+  function currentVoiceWork(id) {
+    const c = ownRoom(id);
+    if (c && !c.state.busy) voiceWork.delete(c);
+    if (!c || closing || accountChanging || locked.has(c) || continuations.has(c) ||
+        discussion(c)?.busy || discussion(c)?.held) return null;
+    const s = c.state, run = c.runningWorkId;
+    if (!run || !s.busy || s.status !== 'working' || s.threadId !== id) return null;
+    let work = voiceWork.get(c);
+    if (work?.run !== run || work.threadId !== id) {
+      work = {run, threadId: id, id: randomUUID(), requests: new Set()};
+      voiceWork.set(c, work);
+    }
+    return work;
+  }
+  async function controlVoiceWork({threadId, workId, action, text, request, source}) {
+    const reject = message => Object.assign(Error(message), {notSent: true});
+    const work = currentVoiceWork(threadId);
+    if (!work || work.id !== workId) throw reject('該房工作已結束或變更，未執行。請勿自動改送下一份工作。');
+    const c = target({threadId}, {allowSending: true});
+    if (work.requests.has(request)) throw reject('這次語音指令已受理過，不重送。');
+    work.requests.add(request);
+    const current = () => currentVoiceWork(threadId) === work && !work.stopping &&
+      options.componentEnabled?.('voiceControl') === true &&
+      options.componentEnabled?.(source === 'gpt' ? 'gptSecretary' : 'emma') === true;
+    if (action === 'stop') {
+      if (work.stopping) throw reject('該次工作已要求停止。');
+      work.stopping = true;
+      // Same synchronous entry as the person's stop, including browser cancellation,
+      // native interrupt and queue pause.
+      const result = await api.stop({threadId});
+      return result?.stopRequested === true || result?.stopped === true;
+    }
+    if (!current() || c.state.questions?.length || c.state.goalPending || c.state.capabilities?.steer === false)
+      throw reject('該房目前無法接收更正，沒有排隊。');
+    const result = await c.steer({threadId, text, source: 'voice'}, () =>
+      current() && !c.state.questions?.length && !c.state.goalPending);
+    return result?.steered === true;
+  }
   voiceSecretary = createVoiceSecretary({
     enabled: (source = 'emma') => options.componentEnabled?.(source === 'gpt' ? 'gptSecretary' : 'emma') !== false,
     root,
     connections: discussionApi,
-    rooms: secretaryRooms('k-voice-secretary', 'K 語音秘書'),
+    allowControl: () => options.componentEnabled?.('voiceControl') === true,
+    rooms: {
+      ...secretaryRooms('k-voice-secretary', 'K 語音秘書'),
+      workId: id => currentVoiceWork(id)?.id,
+      control: controlVoiceWork
+    },
     onChange: () => {
       voiceRevision++;
       if (!closing) onChange();

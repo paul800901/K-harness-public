@@ -64,6 +64,12 @@ const groups = [
         '語音秘書艾瑪',
         '通話聊天、唯讀查看聊天室與工作區文字檔、轉達訊息和記事。',
         '在 API 連線設定自己的 Gemini Live 金鑰。通話需要麥克風，依用量付費。語音、共用紀錄及讀取的資料會送往 Google。Google 搜尋與工作區以外的唯讀資料夾預設關閉，可寫入私有狀態的 .runtime/voice-emma.json 開啟。'
+      ],
+      [
+        'voiceControl',
+        '語音更正與喊停',
+        '通話時，可以請秘書更正或停止指定聊天室正在做的工作。已執行的動作無法撤回。',
+        '先說明聊天室和當次工作，聽完秘書複述再確認。部分核心不支援即時更正。'
       ]
     ]
   ],
@@ -117,8 +123,8 @@ const groups = [
       [
         'android',
         'Android App',
-        '接收通知、從通知回房、選字加入聊天。',
-        '先完成手機遠端，再用 android/build.ps1 -ServerOrigin 你的網址建置。'
+        '同一個 App 可在手機工作，或連回電腦接收通知和回到聊天室。',
+        '依 README 的「手機 K」用自己的網址及簽章建置。連回電腦需設定手機遠端，在手機工作則要另設 Termux 與核心。'
       ]
     ]
   ]
@@ -138,6 +144,7 @@ export function ComponentPicker({selection, firstRun, readError, onSaved, onSett
       if (next.delete(id)) {
         if (id === 'remote') next.delete('android');
         if (id === 'codex') next.delete('gptSecretary');
+        if (!next.has('gptSecretary') && !next.has('emma')) next.delete('voiceControl');
       } else {
         next.add(id);
         if (id === 'android') next.add('remote');
@@ -180,10 +187,10 @@ export function ComponentPicker({selection, firstRun, readError, onSaved, onSett
               <div className="component-grid">
                 {items.map(([id, name, description]) => (
                   <label key={id}>
-                    <input type="checkbox" checked={has(id)} onChange={() => toggle(id)} aria-label={name} />
+                    <input type="checkbox" disabled={id === 'voiceControl' && !has('emma') && !has('gptSecretary')} checked={has(id)} onChange={() => toggle(id)} aria-label={name} />
                     <span>
                       <strong>{name}</strong>
-                      <small>{description}</small>
+                      <small>{id === 'voiceControl' && !has('emma') && !has('gptSecretary') ? '先選擇 GPT 秘書或語音秘書艾瑪，才能開啟這個功能。' : description}</small>
                     </span>
                   </label>
                 ))}

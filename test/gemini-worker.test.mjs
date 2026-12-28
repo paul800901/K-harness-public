@@ -961,6 +961,49 @@ for (const [name, parsed, processResult, pattern] of [
     assert.equal(r.status, 'failed');
     assert.match(r.error, pattern);
   });
+
+test('a standalone native quota notice fails without changing account state or hiding its original response', async () => {
+  const warning = '\n⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h1m12s.\n';
+  const result = {status: 'SUCCESS', response: warning};
+  const outcome = geminiOutcome({result}, {code: 0});
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.failureKind, 'quota-notice');
+  assert.equal(outcome.output, warning);
+  assert.match(outcome.error, /額度.*4 小時 1 分 12 秒/);
+  assert.equal(outcome.quotaCheckNeeded, undefined);
+  const plain = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits.';
+  const withoutReset = geminiOutcome({result: {...result, response: plain}}, {code: 0, stderr: 'quota'});
+  assert.equal(withoutReset.failureKind, 'quota-notice');
+  assert.equal(withoutReset.output, plain);
+  assert.equal(withoutReset.quotaCheckNeeded, undefined);
+
+  for (const quoted of ['範例：' + warning, warning + '引用結束', '"' + warning.trim() + '"']) {
+    const quotedOutcome = geminiOutcome({result: {...result, response: quoted}}, {code: 0});
+    assert.equal(quotedOutcome.status, 'completed');
+    assert.equal(quotedOutcome.output, quoted);
+  }
+
+  const cancelled = geminiOutcome({result}, {code: 1, reason: 'cancelled'});
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.failureKind, 'cancelled');
+  assert.equal(cancelled.output, warning);
+  const denied = geminiOutcome({result, deniedTools: [{tool: 'read_file', target: 'a.txt'}]}, {code: 0});
+  assert.equal(denied.failureKind, 'permission-denied');
+  assert.match(denied.error, /存取被拒絕/);
+  const refusal = geminiOutcome({result: {...result, status: 'ERROR', error: 'refused'}}, {code: 0});
+  assert.equal(refusal.failureKind, 'native-result-error');
+  assert.equal(refusal.error, 'refused');
+
+  const fake = fakeSpawn(success(warning));
+  let quotaHints = 0;
+  const workerResult = await make(fake).run({task: 'notice fixture', effort: 'low', onQuotaHint: () => quotaHints++});
+  assert.equal(workerResult.status, 'failed');
+  assert.equal(workerResult.output, warning);
+  assert.equal(workerResult.quotaCheckNeeded, undefined);
+  assert.equal(quotaHints, 0);
+  assert.equal(fake.calls.filter(call => call.args[0] === '-p').length, 1);
+});
+
 test('Gemini no-output reports evidenced denied targets, not an invented permission cause', () => {
   const result = {status: 'SUCCESS', response: ''};
   const native = {code: 0, stderr: 'jetski: no output produced'};
@@ -2116,4 +2159,917 @@ test('long reports remain complete in the worker record and compact-result outpu
   assert.equal(await readFile(compact.outputPath, 'utf8'), text);
   assert.equal((await bridge.list()).find(r => r.requestId === 'long-report').output, text);
   await bridge.close();
+});
+
+test('geminiStream records textless tool ERROR and FAILED states as diagnostics without forging deniedTools', () => {
+  const diagnostics = [];
+  const parser = geminiStream(() => {}, d => diagnostics.push(d));
+  const feed = obj => parser.write(Buffer.from(JSON.stringify(obj) + '\n'));
+
+  // Tool fails with FAILED and no error text.
+  feed({event: 'step_update', step_update: {step_index: 1, state: 'FAILED', step_type: 'tool', tool_name: 'run_command'}});
+  // Tracked tool starts with name/target, then fails via minimal step_index + ERROR follow-up.
+  feed({
+    event: 'step_update',
+    step_update: {step_index: 2, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'notes.md'}}}
+  });
+  feed({event: 'step_update', step_update: {step_index: 2, state: 'ERROR'}});
+  // Unnamed tool fails with FAILED and no error text.
+  feed({event: 'step_update', step_update: {step_index: 3, state: 'FAILED', step_type: 'tool'}});
+  // Canceled tool or non-tool step without error text must not forge toolErrors.
+  feed({event: 'step_update', step_update: {step_index: 4, state: 'CANCELED', step_type: 'tool', tool_name: 'run_command'}});
+  feed({event: 'step_update', step_update: {step_index: 5, state: 'ERROR', step_type: 'agent_response'}});
+
+  const parsed = parser.end();
+  assert.deepEqual(parsed.toolErrors, [
+    {tool: 'run_command', target: '', error: 'FAILED'},
+    {tool: 'read_file', target: 'notes.md', error: 'ERROR'},
+    {tool: 'unknown', target: '', error: 'FAILED'}
+  ]);
+  assert.deepEqual(parsed.deniedTools, []);
+  assert.equal(diagnostics.length, 3);
+});
+
+test('interleaved tool completions never attribute a normal command as denied via denied_actions', () => {
+  // Case 1: Command A starts, Command B is explicitly denied, Command A finishes with minimal {step_index, DONE},
+  // and result carries denied_actions for command -> only B is denied (both in parser and geminiOutcome).
+  const p1 = geminiStream();
+  const feed1 = obj => p1.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed1({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  });
+  feed1({
+    event: 'step_update',
+    step_update: {
+      step_index: 2,
+      state: 'ERROR',
+      tool_info: {
+        name: 'run_command',
+        parameters: {CommandLine: 'rm -rf /'},
+        error: {message: 'Permission denied for command(rm -rf /)'}
+      }
+    }
+  });
+  feed1({event: 'step_update', step_update: {step_index: 1, state: 'DONE'}});
+  feed1({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', denied_actions: [{action: 'command', display_name: 'RunCommand'}]}
+  });
+  const parsed1 = p1.end();
+  assert.deepEqual(parsed1.deniedTools, [{tool: 'run_command', target: 'rm -rf /'}]);
+  const out1 = geminiOutcome(parsed1, {code: 0, stderr: 'jetski: no output produced'});
+  assert.match(out1.error, /rm -rf \//);
+  assert.doesNotMatch(out1.error, /echo A/);
+
+  // Case 2: Even if Command A finishes with full tool_info after Command B's explicit denial,
+  // denied_actions for the same action does not forge a second denial on Command A,
+  // while a different denied action (read_url) is still annotated normally.
+  const p2 = geminiStream();
+  const feed2 = obj => p2.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed2({
+    event: 'step_update',
+    step_update: {
+      step_index: 1,
+      state: 'ERROR',
+      tool_info: {
+        name: 'run_command',
+        parameters: {CommandLine: 'blocked-cmd'},
+        error: {message: 'Permission denied for command(blocked-cmd)'}
+      }
+    }
+  });
+  feed2({
+    event: 'step_update',
+    step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo ok'}}}
+  });
+  feed2({
+    event: 'step_update',
+    step_update: {step_index: 3, state: 'DONE', tool_info: {name: 'read_url_content', parameters: {Url: 'https://blocked.test'}}}
+  });
+  feed2({
+    event: 'result',
+    result: {
+      status: 'SUCCESS',
+      response: 'done',
+      denied_actions: [
+        {action: 'command', display_name: 'RunCommand'},
+        {action: 'read_url', display_name: 'ReadUrlContent'}
+      ]
+    }
+  });
+  assert.deepEqual(p2.end().deniedTools, [
+    {tool: 'run_command', target: 'blocked-cmd'},
+    {tool: 'read_url_content', target: 'https://blocked.test'}
+  ]);
+
+  // Case 3: Without explicit error text, minimal completion of A (including empty tool_info: {} or nameless/targetless
+  // completion) does not overwrite lastTools of B.
+  for (const completion of [
+    {step_index: 1, state: 'DONE'},
+    {step_index: 1, state: 'DONE', tool_info: {}},
+    {step_index: 1, state: 'DONE', tool_info: {parameters: {}}},
+    {step_index: 1, state: 'DONE', tool_info: {name: 'run_command'}}
+  ]) {
+    const p3 = geminiStream();
+    const feed3 = obj => p3.write(Buffer.from(JSON.stringify(obj) + '\n'));
+    feed3({
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+    });
+    feed3({
+      event: 'step_update',
+      step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo B'}}}
+    });
+    feed3({event: 'step_update', step_update: completion});
+    feed3({
+      event: 'result',
+      result: {status: 'SUCCESS', response: 'denied', denied_actions: [{action: 'command', display_name: 'RunCommand'}]}
+    });
+    assert.deepEqual(p3.end().deniedTools, [{tool: 'run_command', target: 'echo B'}]);
+  }
+
+  // Case 4: After a tool ends (or a turn emits result), its step target is released so a reused step_index
+  // in a follow-up turn does not inherit the previous tool's target.
+  const p4 = geminiStream();
+  const feed4 = obj => p4.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed4({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'old.txt'}}}
+  });
+  feed4({event: 'step_update', step_update: {step_index: 1, state: 'DONE'}});
+  feed4({event: 'result', result: {status: 'SUCCESS', response: '{"k_worker_question":"next?"}', num_turns: 1}});
+  feed4({event: 'step_update', step_update: {step_index: 1, state: 'FAILED', step_type: 'tool', tool_name: 'run_command'}});
+  assert.deepEqual(p4.end().toolErrors, [{tool: 'run_command', target: '', error: 'FAILED'}]);
+
+  // Case 5: Cross-turn denials stay scoped to the active turn so a Turn 1 explicit denial does not mask
+  // a Turn 2 command reported only via denied_actions, while Turn 1's diagnostic history is preserved.
+  const p5 = geminiStream();
+  const feed5 = obj => p5.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed5({
+    event: 'step_update',
+    step_update: {
+      step_index: 1,
+      state: 'ERROR',
+      tool_info: {
+        name: 'run_command',
+        parameters: {CommandLine: 'old-denied'},
+        error: {message: 'Permission denied for command(old-denied)'}
+      }
+    }
+  });
+  feed5({event: 'result', result: {status: 'SUCCESS', response: '{"k_worker_question":"next?"}', num_turns: 1}});
+  feed5({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'new-only-command'}}}
+  });
+  feed5({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', num_turns: 2, denied_actions: [{action: 'command', display_name: 'RunCommand'}]}
+  });
+  const parsed5 = p5.end();
+  assert.deepEqual(parsed5.deniedTools, [
+    {tool: 'run_command', target: 'old-denied'},
+    {tool: 'run_command', target: 'new-only-command'}
+  ]);
+  const out5 = geminiOutcome(parsed5, {code: 0, stderr: 'jetski: no output produced'});
+  assert.match(out5.error, /new-only-command/);
+});
+
+test('multi-turn askParent preserves Turn 2 denied_actions and ignores stale Turn 1 results during Turn 2', {timeout: 3000}, async () => {
+  const fake = fakeSpawn(null);
+  let started, asked, reply;
+  const ready = new Promise(resolve => (started = resolve));
+  const question = new Promise(resolve => (asked = resolve));
+  const response = new Promise(resolve => (reply = resolve));
+  const run = make(fake).run({
+    task: 'multi-turn denial check',
+    effort: 'low',
+    onStart: started,
+    askParent: text => {
+      asked(text);
+      return response;
+    }
+  });
+  await ready;
+  const child = fake.children.at(-1);
+  child.stdin.read();
+
+  // Turn 1: explicit denial on old-denied, then ask parent.
+  child.stdout.write(
+    JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        step_index: 1,
+        state: 'ERROR',
+        tool_info: {
+          name: 'run_command',
+          parameters: {CommandLine: 'old-denied'},
+          error: {message: 'Permission denied for command(old-denied)'}
+        }
+      }
+    }) + '\n'
+  );
+  const turn1Result = nativeResult('{"k_worker_question":"proceed?"}', 1, 'conv-multi-deny');
+  child.stdout.write(turn1Result);
+  assert.equal(await question, 'proceed?');
+  const sentTurn2 = new Promise(resolve => child.stdin.once('data', resolve));
+  reply('go ahead');
+  await sentTurn2;
+
+  // Turn 2: runs new-only-command, stale Turn 1 result arrives mid-turn (must be ignored), then Turn 2 completes with denied_actions.
+  child.stdout.write(
+    JSON.stringify({
+      event: 'step_update',
+      step_update: {step_index: 2, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'new-only-command'}}}
+    }) + '\n'
+  );
+  child.stdout.write(turn1Result);
+  child.stdout.write(
+    JSON.stringify({event: 'step_update', step_update: {step_index: 2, state: 'DONE'}}) + '\n'
+  );
+  child.stdout.write(
+    JSON.stringify({
+      event: 'result',
+      result: {
+        status: 'SUCCESS',
+        response: '',
+        conversation_id: 'conv-multi-deny',
+        num_turns: 2,
+        denied_actions: [{action: 'command', display_name: 'RunCommand'}]
+      }
+    }) + '\n'
+  );
+  // A trailing step_update after finalResult must not clear Turn 2's lastTools/turnDeniedActions before end().
+  child.stdout.write(
+    JSON.stringify({event: 'step_update', step_update: {step_index: 3, state: 'DONE', step_type: 'agent_response'}}) + '\n'
+  );
+  child.stderr.write('jetski: no output produced\n');
+  child.emit('close', 0);
+
+  const outcome = await run;
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.failureKind, 'permission-denied');
+  assert.deepEqual(outcome.deniedTools, [
+    {tool: 'run_command', target: 'old-denied'},
+    {tool: 'run_command', target: 'new-only-command'}
+  ]);
+  assert.match(outcome.error, /new-only-command/);
+});
+
+test('denied_actions settles immediately when each accepted result arrives and survives trailing steps or clean follow-up turns', () => {
+  // 1. Late tool_info metadata after accepted result cannot wipe the settled command target.
+  const p1 = geminiStream();
+  const feed1 = obj => p1.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed1({
+    event: 'step_update',
+    step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'only-command'}}}
+  });
+  feed1({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', num_turns: 2, denied_actions: [{action: 'command', display_name: 'RunCommand'}]}
+  });
+  feed1({event: 'step_update', step_update: {step_index: 2, tool_info: {name: 'run_command'}}});
+  assert.deepEqual(p1.end().deniedTools, [{tool: 'run_command', target: 'only-command'}]);
+
+  // 2. Late full completion of an earlier command A after result cannot replace settled denial target B.
+  const p2 = geminiStream();
+  const feed2 = obj => p2.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed2({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  });
+  feed2({
+    event: 'step_update',
+    step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo B'}}}
+  });
+  feed2({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', denied_actions: [{action: 'command', display_name: 'RunCommand'}]}
+  });
+  feed2({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  });
+  assert.deepEqual(p2.end().deniedTools, [{tool: 'run_command', target: 'echo B'}]);
+
+  // 3. Default geminiStream() with num_turns followed by trailing agent_response DONE keeps settled denial target.
+  const p3 = geminiStream();
+  const feed3 = obj => p3.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed3({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'only-command'}}}
+  });
+  feed3({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', num_turns: 1, denied_actions: [{action: 'command', display_name: 'RunCommand'}]}
+  });
+  feed3({event: 'step_update', step_update: {step_index: 2, state: 'DONE', step_type: 'agent_response'}});
+  assert.deepEqual(p3.end().deniedTools, [{tool: 'run_command', target: 'only-command'}]);
+
+  // 4. Turn 1 denial reported ONLY via result.denied_actions is preserved even when Turn 2 succeeds cleanly.
+  const p4 = geminiStream();
+  const feed4 = obj => p4.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed4({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'turn1-denied'}}}
+  });
+  feed4({
+    event: 'result',
+    result: {
+      status: 'SUCCESS',
+      response: '{"k_worker_question":"continue?"}',
+      num_turns: 1,
+      denied_actions: [{action: 'command', display_name: 'RunCommand'}]
+    }
+  });
+  feed4({event: 'step_update', step_update: {step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: 'ok'}});
+  feed4({event: 'result', result: {status: 'SUCCESS', response: 'ok', num_turns: 2}});
+  assert.deepEqual(p4.end().deniedTools, [{tool: 'run_command', target: 'turn1-denied'}]);
+
+  // 5. Same tool+target denied via result.denied_actions then explicit permission error (or across turns with
+  // different error messages) is deduplicated across both write paths.
+  const p5 = geminiStream();
+  const feed5 = obj => p5.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed5({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'rm -rf /'}}}
+  });
+  feed5({
+    event: 'result',
+    result: {
+      status: 'SUCCESS',
+      response: '{"k_worker_question":"continue?"}',
+      num_turns: 1,
+      denied_actions: [{action: 'command', display_name: 'RunCommand'}]
+    }
+  });
+  feed5({
+    event: 'step_update',
+    step_update: {
+      step_index: 2,
+      state: 'ERROR',
+      tool_info: {
+        name: 'run_command',
+        parameters: {CommandLine: 'rm -rf /'},
+        error: {message: 'Permission denied for command(rm -rf /)'}
+      }
+    }
+  });
+  feed5({
+    event: 'step_update',
+    step_update: {
+      step_index: 3,
+      state: 'ERROR',
+      tool_info: {
+        name: 'run_command',
+        parameters: {CommandLine: 'rm -rf /'},
+        error: {message: 'Permission was denied for command(rm -rf /) on retry'}
+      }
+    }
+  });
+  assert.deepEqual(p5.end().deniedTools, [{tool: 'run_command', target: 'rm -rf /'}]);
+
+  // 6. Late explicit denial arriving AFTER result.denied_actions corrects the inferred target B to explicit target A,
+  // both with full tool_info and with num_turns + minimal tracked step_index error.
+  const p6 = geminiStream();
+  const feed6 = obj => p6.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed6({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  });
+  feed6({
+    event: 'step_update',
+    step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo B'}}}
+  });
+  feed6({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', num_turns: 1, denied_actions: [{action: 'command', display_name: 'RunCommand'}]}
+  });
+  feed6({
+    event: 'step_update',
+    step_update: {
+      step_index: 1,
+      state: 'ERROR',
+      error: {message: 'Permission denied for command(echo A)'}
+    }
+  });
+  const parsed6 = p6.end();
+  assert.deepEqual(parsed6.deniedTools, [{tool: 'run_command', target: 'echo A'}]);
+  const out6 = geminiOutcome(parsed6, {code: 0, stderr: 'jetski: no output produced'});
+  assert.match(out6.error, /echo A/);
+  assert.doesNotMatch(out6.error, /echo B/);
+
+  // 7. Same late explicit denial with full tool_info (no num_turns) also replaces inferred target B.
+  const p7 = geminiStream();
+  const feed7 = obj => p7.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed7({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  });
+  feed7({
+    event: 'step_update',
+    step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo B'}}}
+  });
+  feed7({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', denied_actions: [{action: 'command', display_name: 'RunCommand'}]}
+  });
+  feed7({
+    event: 'step_update',
+    step_update: {
+      step_index: 1,
+      state: 'ERROR',
+      tool_info: {
+        name: 'run_command',
+        parameters: {CommandLine: 'echo A'},
+        error: {message: 'Permission denied for command(echo A)'}
+      }
+    }
+  });
+  assert.deepEqual(p7.end().deniedTools, [{tool: 'run_command', target: 'echo A'}]);
+
+  // 8. Reused step_index in Turn 2 ignores late named DONE from Turn 1's superseded tool,
+  // keeping Turn 2's tool tracked so a subsequent minimal FAILED still records Turn 2's diagnostic.
+  const p8 = geminiStream(() => {}, () => {}, {acceptResult: () => true});
+  const feed8 = obj => p8.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed8({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'old.txt'}}}
+  });
+  p8.resetTurn();
+  feed8({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'cmd-turn2'}}}
+  });
+  feed8({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'read_file'}
+  });
+  feed8({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'FAILED'}
+  });
+  assert.deepEqual(p8.end().toolErrors, [{tool: 'run_command', target: 'cmd-turn2', error: 'FAILED'}]);
+
+  // 9. Cross-turn late explicit denial for Turn 1's A arriving AFTER Turn 2 starts (both before and
+  // after Turn 2's result) corrects Turn 1's inferred B without wiping or polluting Turn 2's C.
+  for (const afterTurn2Result of [false, true]) {
+    const p9 = geminiStream(() => {}, () => {}, {acceptResult: () => true});
+    const feed9 = obj => p9.write(Buffer.from(JSON.stringify(obj) + '\n'));
+    feed9({
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+    });
+    feed9({
+      event: 'step_update',
+      step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo B'}}}
+    });
+    feed9({
+      event: 'result',
+      result: {status: 'SUCCESS', response: '{"k_worker_question":"go?"}', num_turns: 1, denied_actions: [{action: 'command', display_name: 'RunCommand'}]}
+    });
+    p9.resetTurn();
+    feed9({
+      event: 'step_update',
+      step_update: {step_index: 3, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo C'}}}
+    });
+    const lateDenialA = {
+      event: 'step_update',
+      step_update: {
+        step_index: 1,
+        state: 'ERROR',
+        tool_info: {
+          name: 'run_command',
+          parameters: {CommandLine: 'echo A'},
+          error: {message: 'Permission denied for command(echo A)'}
+        }
+      }
+    };
+    const turn2Result = {
+      event: 'result',
+      result: {status: 'SUCCESS', response: '', num_turns: 2, denied_actions: [{action: 'command', display_name: 'RunCommand'}]}
+    };
+    if (afterTurn2Result) {
+      feed9(turn2Result);
+      feed9(lateDenialA);
+    } else {
+      feed9(lateDenialA);
+      feed9(turn2Result);
+    }
+    const parsed9 = p9.end();
+    assert.deepEqual(
+      parsed9.deniedTools.map(d => d.target).sort(),
+      ['echo A', 'echo C'],
+      `afterTurn2Result=${afterTurn2Result} must keep A and C without B`
+    );
+    const out9 = geminiOutcome(parsed9, {code: 0, stderr: 'jetski: no output produced'});
+    assert.match(out9.error, /echo A/);
+    assert.match(out9.error, /echo C/);
+    assert.doesNotMatch(out9.error, /echo B/);
+  }
+
+  // 10. Reused step_index 1 across turns (A running -> Turn 2 reuses step 1 for C):
+  // late explicit denial for A arriving while C is running OR after C finishes (both before and
+  // after Turn 2 result) corrects Turn 1's inferred B to A without losing Turn 2's C.
+  for (const mode of ['c-running-before-r2', 'c-running-after-r2', 'c-done-before-r2', 'c-done-after-r2']) {
+    const p10 = geminiStream(() => {}, () => {}, {acceptResult: () => true});
+    const feed10 = obj => p10.write(Buffer.from(JSON.stringify(obj) + '\n'));
+    feed10({
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+    });
+    feed10({
+      event: 'step_update',
+      step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo B'}}}
+    });
+    feed10({
+      event: 'result',
+      result: {status: 'SUCCESS', response: '{"k_worker_question":"?"}', num_turns: 1, denied_actions: [{action: 'command'}]}
+    });
+    p10.resetTurn();
+    feed10({
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo C'}}}
+    });
+    if (mode.startsWith('c-done')) {
+      feed10({
+        event: 'step_update',
+        step_update: {step_index: 1, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo C'}}}
+      });
+    }
+    const lateA = {
+      event: 'step_update',
+      step_update: {
+        step_index: 1,
+        state: 'ERROR',
+        tool_info: {
+          name: 'run_command',
+          parameters: {CommandLine: 'echo A'},
+          error: {message: 'Permission denied for command(echo A)'}
+        }
+      }
+    };
+    const r2 = {
+      event: 'result',
+      result: {status: 'SUCCESS', response: '', num_turns: 2, denied_actions: [{action: 'command'}]}
+    };
+    if (mode.endsWith('after-r2')) {
+      feed10(r2);
+      feed10(lateA);
+    } else {
+      feed10(lateA);
+      feed10(r2);
+    }
+    assert.deepEqual(
+      p10.end().deniedTools.map(d => d.target).sort(),
+      ['echo A', 'echo C'],
+      `mode=${mode} must keep A and C without B`
+    );
+  }
+
+  // 11. Duplicate replay of Turn 1's explicit denial A arriving in Turn 2 must not suppress Turn 2's C.
+  for (const afterR2 of [false, true]) {
+    const p11 = geminiStream(() => {}, () => {}, {acceptResult: () => true});
+    const feed11 = obj => p11.write(Buffer.from(JSON.stringify(obj) + '\n'));
+    const denyA = {
+      event: 'step_update',
+      step_update: {
+        step_index: 1,
+        state: 'ERROR',
+        tool_info: {
+          name: 'run_command',
+          parameters: {CommandLine: 'echo A'},
+          error: {message: 'Permission denied for command(echo A)'}
+        }
+      }
+    };
+    feed11({
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+    });
+    feed11(denyA);
+    feed11({
+      event: 'result',
+      result: {status: 'SUCCESS', response: '{"k_worker_question":"?"}', num_turns: 1, denied_actions: [{action: 'command'}]}
+    });
+    p11.resetTurn();
+    feed11({
+      event: 'step_update',
+      step_update: {step_index: 3, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo C'}}}
+    });
+    const r2 = {
+      event: 'result',
+      result: {status: 'SUCCESS', response: '', num_turns: 2, denied_actions: [{action: 'command'}]}
+    };
+    if (afterR2) {
+      feed11(r2);
+      feed11(denyA);
+    } else {
+      feed11(denyA);
+      feed11(r2);
+    }
+    assert.deepEqual(
+      p11.end().deniedTools.map(d => d.target).sort(),
+      ['echo A', 'echo C'],
+      `duplicate A (afterR2=${afterR2}) must preserve C`
+    );
+  }
+
+  // 12. Two turns both provisionally inferring the same target B: once BOTH turns receive explicit
+  // denials (A and C), B is completely removed; if only Turn 1 is corrected, B stays for Turn 2.
+  for (const correctTurn2 of [true, false]) {
+    const p12 = geminiStream(() => {}, () => {}, {acceptResult: () => true});
+    const feed12 = obj => p12.write(Buffer.from(JSON.stringify(obj) + '\n'));
+    feed12({
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+    });
+    feed12({
+      event: 'step_update',
+      step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo B'}}}
+    });
+    feed12({
+      event: 'result',
+      result: {status: 'SUCCESS', response: '{"k_worker_question":"?"}', num_turns: 1, denied_actions: [{action: 'command'}]}
+    });
+    p12.resetTurn();
+    feed12({
+      event: 'step_update',
+      step_update: {step_index: 3, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo C'}}}
+    });
+    feed12({
+      event: 'step_update',
+      step_update: {step_index: 4, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo B'}}}
+    });
+    feed12({
+      event: 'result',
+      result: {status: 'SUCCESS', response: '', num_turns: 2, denied_actions: [{action: 'command'}]}
+    });
+    feed12({
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ERROR', error: 'Permission denied for command(echo A)'}
+    });
+    if (correctTurn2) {
+      feed12({
+        event: 'step_update',
+        step_update: {step_index: 3, state: 'ERROR', error: 'Permission denied for command(echo C)'}
+      });
+    }
+    assert.deepEqual(
+      p12.end().deniedTools.map(d => d.target).sort(),
+      correctTurn2 ? ['echo A', 'echo C'] : ['echo A', 'echo B'],
+      `correctTurn2=${correctTurn2} must derive exact denials`
+    );
+  }
+
+  // 13. Post-DONE name-only metadata patch in the same turn must not clear lastTools target or re-open tool.
+  const p13 = geminiStream();
+  const feed13 = obj => p13.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed13({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  });
+  feed13({event: 'step_update', step_update: {step_index: 1, tool_name: 'run_command'}});
+  feed13({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', num_turns: 1, denied_actions: [{action: 'command', display_name: 'RunCommand'}]}
+  });
+  assert.deepEqual(p13.end().deniedTools, [{tool: 'run_command', target: 'echo A'}]);
+
+  // 14. Duplicate unnamed or name-only DONE after Turn 2 finishes C on reused step 1 must NOT consume
+  // superseded Turn 1 entry A; Turn 1's late explicit denial A still corrects B -> A while keeping C.
+  for (const dup of [
+    {step_index: 1, state: 'DONE'},
+    {step_index: 1, state: 'DONE', tool_name: 'run_command'}
+  ]) {
+    const p14 = geminiStream(() => {}, () => {}, {acceptResult: () => true});
+    const feed14 = obj => p14.write(Buffer.from(JSON.stringify(obj) + '\n'));
+    feed14({
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+    });
+    feed14({
+      event: 'step_update',
+      step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo B'}}}
+    });
+    feed14({
+      event: 'result',
+      result: {status: 'SUCCESS', response: '{"k_worker_question":"?"}', num_turns: 1, denied_actions: [{action: 'command'}]}
+    });
+    p14.resetTurn();
+    feed14({
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo C'}}}
+    });
+    feed14({
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'DONE'}
+    });
+    feed14({event: 'step_update', step_update: dup});
+    feed14({
+      event: 'result',
+      result: {status: 'SUCCESS', response: '', num_turns: 2, denied_actions: [{action: 'command'}]}
+    });
+    feed14({
+      event: 'step_update',
+      step_update: {
+        step_index: 1,
+        state: 'ERROR',
+        tool_info: {
+          name: 'run_command',
+          parameters: {CommandLine: 'echo A'},
+          error: {message: 'Permission denied for command(echo A)'}
+        }
+      }
+    });
+    assert.deepEqual(
+      p14.end().deniedTools.map(d => d.target).sort(),
+      ['echo A', 'echo C'],
+      `duplicate ${JSON.stringify(dup)} must not consume superseded Turn 1 entry A`
+    );
+  }
+
+  // 15. Duplicate minimal step_index + error replay (no tool_info) must not forge {tool: 'unknown'}
+  // or corrupt Turn 2's inferred target C.
+  const p15 = geminiStream(() => {}, () => {}, {acceptResult: () => true});
+  const feed15 = obj => p15.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed15({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  });
+  const minDenyA = {
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ERROR', error: 'Permission denied for command(echo A)'}
+  };
+  feed15(minDenyA);
+  feed15(minDenyA);
+  feed15({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '{"k_worker_question":"?"}', num_turns: 1, denied_actions: [{action: 'command'}]}
+  });
+  p15.resetTurn();
+  feed15({
+    event: 'step_update',
+    step_update: {step_index: 3, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo C'}}}
+  });
+  feed15(minDenyA);
+  feed15({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', num_turns: 2, denied_actions: [{action: 'command'}]}
+  });
+  const parsed15 = p15.end();
+  assert.deepEqual(parsed15.toolErrors, [
+    {tool: 'run_command', target: 'echo A', error: 'Permission denied for command(echo A)'}
+  ]);
+  assert.deepEqual(
+    parsed15.deniedTools.map(d => d.target).sort(),
+    ['echo A', 'echo C']
+  );
+
+  // 16. Legitimate independent Turn 2 ACTIVE -> ERROR for the exact same step/command/error as Turn 1
+  // still counts as an explicit Turn 2 denial so Turn 2's other command D is not falsely blamed.
+  const p16 = geminiStream(() => {}, () => {}, {acceptResult: () => true});
+  const feed16 = obj => p16.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  const startA = {
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  };
+  const denyA16 = {
+    event: 'step_update',
+    step_update: {
+      step_index: 1,
+      state: 'ERROR',
+      tool_info: {
+        name: 'run_command',
+        parameters: {CommandLine: 'echo A'},
+        error: {message: 'Permission denied for command(echo A)'}
+      }
+    }
+  };
+  feed16(startA);
+  feed16(denyA16);
+  feed16({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '{"k_worker_question":"?"}', num_turns: 1, denied_actions: [{action: 'command'}]}
+  });
+  p16.resetTurn();
+  feed16(startA);
+  feed16(denyA16);
+  feed16({
+    event: 'step_update',
+    step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo D'}}}
+  });
+  feed16({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', num_turns: 2, denied_actions: [{action: 'command'}]}
+  });
+  assert.deepEqual(p16.end().deniedTools, [{tool: 'run_command', target: 'echo A'}]);
+
+  // 17. Turn 1 run_command(A) superseded by Turn 2 single-shot DONE read_file(foo.txt):
+  // Turn 1's late name-only ERROR (run_command, no parameters) still resolves target A and corrects B -> A.
+  const p17 = geminiStream(() => {}, () => {}, {acceptResult: () => true});
+  const feed17 = obj => p17.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed17({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  });
+  feed17({
+    event: 'step_update',
+    step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo B'}}}
+  });
+  feed17({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '{"k_worker_question":"?"}', num_turns: 1, denied_actions: [{action: 'command'}]}
+  });
+  p17.resetTurn();
+  feed17({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'DONE', tool_info: {name: 'view_file', parameters: {FilePath: 'secret.txt'}}}
+  });
+  feed17({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', num_turns: 2, denied_actions: [{action: 'read_file'}]}
+  });
+  feed17({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ERROR', tool_name: 'run_command', error: 'Permission denied'}
+  });
+  assert.deepEqual(p17.end().deniedTools, [
+    {tool: 'run_command', target: 'echo A'},
+    {tool: 'view_file', target: 'secret.txt'}
+  ]);
+
+  // 18. Minimal step.error carrying target (no tool_info) while Turn 2 runs C on reused step 1
+  // still disambiguates back to Turn 1's superseded A without clearing C or misattributing to Turn 2.
+  const p18 = geminiStream(() => {}, () => {}, {acceptResult: () => true});
+  const feed18 = obj => p18.write(Buffer.from(JSON.stringify(obj) + '\n'));
+  feed18({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  });
+  feed18({
+    event: 'step_update',
+    step_update: {step_index: 2, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo B'}}}
+  });
+  feed18({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '{"k_worker_question":"?"}', num_turns: 1, denied_actions: [{action: 'command'}]}
+  });
+  p18.resetTurn();
+  feed18({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo C'}}}
+  });
+  feed18({
+    event: 'step_update',
+    step_update: {step_index: 1, state: 'ERROR', error: 'Permission denied for command(echo A)'}
+  });
+  feed18({
+    event: 'result',
+    result: {status: 'SUCCESS', response: '', num_turns: 2, denied_actions: [{action: 'command'}]}
+  });
+  assert.deepEqual(
+    p18.end().deniedTools.map(d => d.target).sort(),
+    ['echo A', 'echo C']
+  );
+});
+
+test('malformed denied_actions and primitive NDJSON lines never throw inside geminiProcess onChunk', {timeout: 3000}, async () => {
+  const payload = [
+    'null',
+    '42',
+    '[]',
+    JSON.stringify({event: 'step_update', step_update: null}),
+    JSON.stringify({event: 'step_update', step_update: []}),
+    JSON.stringify({event: 'step_update', step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'keep.txt'}}}}),
+    JSON.stringify({event: 'step_update', step_update: {step_index: [1], state: 'DONE', step_type: 'tool'}}),
+    JSON.stringify({event: 'step_update', step_update: {step_index: {toString: null}, state: 'DONE', step_type: 'tool'}}),
+    JSON.stringify({event: 'step_update', step_update: {step_index: 1, state: 'ERROR'}}),
+    JSON.stringify({event: 'step_update', step_update: {step_index: 1, state: 'DONE', tool_info: 'bad'}}),
+    JSON.stringify({event: 'step_update', step_update: {step_index: 2, state: 'ACTIVE', tool_info: []}}),
+    JSON.stringify({event: 'result', result: {status: 'SUCCESS', response: 'a', denied_actions: {}}}),
+    JSON.stringify({
+      event: 'result',
+      result: {
+        status: 'SUCCESS',
+        response: 'ok',
+        denied_actions: [
+          null,
+          123,
+          {},
+          {action: '   ', display_name: '\t\n'},
+          {action: 123, display_name: {}},
+          {action: 'command', display_name: 'RunCommand'}
+        ]
+      }
+    })
+  ].join('\n') + '\n';
+  const fake = fakeSpawn(payload);
+  const worker = make(fake);
+  const res = await worker.run({task: 'malformed stream resilience', effort: 'low'});
+  assert.equal(res.status, 'completed');
+  assert.equal(res.output, 'ok');
+  assert.deepEqual(res.toolErrors, [{tool: 'read_file', target: 'keep.txt', error: 'ERROR'}]);
+  assert.deepEqual(res.deniedTools, [{tool: 'RunCommand', target: ''}]);
 });

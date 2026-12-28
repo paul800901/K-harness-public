@@ -1748,7 +1748,11 @@ export function createDesktopController({
           scan: args.hook === true,
           source: args.hook ? 'turns' : args.source,
           original: args.original,
-          request: (method, p) => active.request(method, p, Math.max(1, Math.min(5000, deadline - Date.now()))),
+          request: (method, p) => {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) throw Error('Native context read timed out');
+            return active.request(method, p, Math.min(5000, remaining));
+          },
           workers: state.workers.filter(w => w.settled !== true),
           compactions: {count: state.progress.compactions, complete: state.progress.compactionsComplete}
         });
@@ -2724,6 +2728,7 @@ export function createDesktopController({
   }
   return {
     state,
+    get runningWorkId() { return stopping || opening ? null : turnId; },
     sessions: () => listMainSessions(root),
     backgroundCommands,
     workers,
@@ -4139,7 +4144,7 @@ export function createDesktopController({
       if (!turnId) throw Error('主持回合識別碼未確認；未假稱停止。');
       await host.request('turn/interrupt', {threadId: state.threadId, turnId});
     },
-    async steer({text = '', attachmentIds = [], automatic = false, canDeliver}) {
+    async steer({text = '', attachmentIds = [], automatic = false, canDeliver, beforeSteer}) {
       if (
         typeof text !== 'string' ||
         text.length > 32000 ||
@@ -4184,6 +4189,7 @@ export function createDesktopController({
         const input = codexInput(acceptedText, attachments, {audio: supportsAudio(state)});
         attempt.inputText = input[0].text;
         cancelGeminiHandoff();
+        beforeSteer?.();
         attempted = true;
         const result = await activeHost.request('turn/steer', {
           threadId,

@@ -12,7 +12,8 @@ export const GROK_WORKER_PROFILE = {
   home: grokHome,
   ensureHome: ensureGrokHome,
   openAgent: openGrokAgent,
-  workerEnvironment: (env, home) => ({...grokEnvironment(env, home), GROK_SUBAGENTS: '0'}),
+  // Background workflows have a separate switch. K workers cannot launch child work.
+  workerEnvironment: (env, home) => ({...grokEnvironment(env, home), GROK_SUBAGENTS: '0', GROK_WORKFLOWS: '0'}),
   toolName: toolCall => String(toolCall.title ?? toolCall._meta?.['x.ai/tool']?.name ?? 'tool'),
   metaRules: true,
   preflight(agent, model, effort) {

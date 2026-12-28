@@ -403,3 +403,282 @@ test('a tool name that arrives after its first running status still becomes pend
   assert.deepEqual(f.state.activity.pendingTool, {name: 'run_command', since});
   assert.equal(f.state.activity.lastEventAt, lastEventAt, 'a repeated status is not new output');
 });
+
+test('Gemini activity clears failed/canceled tools, tracks tool-only steps, and records done agent_response without faking active pulses', () => {
+  const f = fixture();
+  // User input echo (even with text_delta) and empty ACTIVE agent_response are not model progress.
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 0, state: 'DONE', step_type: 'user_input'}});
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 0, state: 'DONE', step_type: 'user_input', text_delta: 'delegated task echo'}
+  });
+  geminiWorkActivity(f.activity, {step_update: {step_index: 1, state: 'ACTIVE', step_type: 'agent_response'}});
+  assert.equal(f.state.activity.lastEventAt, null);
+
+  // A thinking-only agent_response step completing with DONE (no text_delta) is real progress,
+  // and repeated DONE for the same step_index does not refresh lastEventAt.
+  f.tick();
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 1, state: 'DONE', step_type: 'agent_response', usage: {thinking_tokens: 4200}}
+  });
+  const firstDone = f.now;
+  assert.equal(f.state.activity.lastEventAt, firstDone);
+  assert.equal(f.state.activity.phase, 'active');
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 1, state: 'DONE', step_type: 'agent_response'}});
+  assert.equal(f.state.activity.lastEventAt, firstDone, 'duplicate agent_response DONE must not refresh activity');
+
+  // Text-bearing agent_response DONE also suppresses a trailing duplicate empty DONE for the same step.
+  f.tick();
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 6, state: 'DONE', step_type: 'agent_response', text_delta: 'hi'}
+  });
+  const textDone = f.now;
+  assert.equal(f.state.activity.lastEventAt, textDone);
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 6, state: 'DONE', step_type: 'agent_response'}});
+  assert.equal(f.state.activity.lastEventAt, textDone);
+
+  // Tool steps identified by step_type/tool_name without tool_info are tracked and deduped.
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command'}});
+  const toolStart = f.now;
+  assert.equal(f.state.activity.phase, 'tool');
+  assert.deepEqual(f.state.activity.pendingTool, {name: 'run_command', since: toolStart});
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command'}});
+  assert.equal(f.state.activity.lastEventAt, toolStart, 'repeated ACTIVE tool pulse is not new progress');
+
+  // Non-DONE terminal tool states clear pendingTool even without tool_info.error.
+  for (const [idx, state] of [
+    [2, 'ERROR'],
+    [3, 'FAILED'],
+    [4, 'CANCELED'],
+    [5, 'CANCELLED']
+  ]) {
+    if (idx > 2) {
+      f.tick();
+      geminiWorkActivity(f.activity, {
+        step_update: {step_index: idx, state: 'ACTIVE', tool_info: {name: `tool_${idx}`}}
+      });
+      assert.equal(f.state.activity.pendingTool?.name, `tool_${idx}`);
+    }
+    f.tick();
+    geminiWorkActivity(f.activity, {
+      step_update: {step_index: idx, state, tool_info: {name: idx === 2 ? 'run_command' : `tool_${idx}`}}
+    });
+    assert.equal(f.state.activity.pendingTool, undefined, `state ${state} must clear pendingTool`);
+    assert.equal(f.state.activity.phase, 'active');
+  }
+
+  // Minimal follow-up for a tracked tool (step_index + state/error only, no tool_info/step_type/tool_name)
+  // still clears pendingTool and ignores repeated ACTIVE pulses.
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 7, state: 'ACTIVE', tool_info: {name: 'read_file'}}});
+  const trackedStart = f.now;
+  assert.equal(f.state.activity.pendingTool?.name, 'read_file');
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 7, state: 'ACTIVE'}});
+  assert.equal(f.state.activity.lastEventAt, trackedStart);
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 7, state: 'ERROR', error: 'boom'}});
+  assert.equal(f.state.activity.pendingTool, undefined);
+  assert.equal(f.state.activity.phase, 'active');
+
+  // An unnamed unfinished tool keeps phase === 'tool' even across subsequent agent_response updates,
+  // returning to 'active' only after the tool itself ends.
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 8, state: 'ACTIVE', step_type: 'tool'}});
+  const unnamedStart = f.now;
+  assert.equal(f.state.activity.phase, 'tool');
+  assert.equal(f.state.activity.pendingTool, undefined);
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 9, state: 'DONE', step_type: 'agent_response'}});
+  assert.equal(f.state.activity.phase, 'tool');
+  assert.equal(f.state.activity.phaseSince, unnamedStart);
+  assert.equal(f.state.activity.lastEventAt, f.now);
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 10, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'working'}});
+  assert.equal(f.state.activity.phase, 'tool');
+  assert.equal(f.state.activity.lastEventAt, f.now);
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 8, state: 'DONE'}});
+  assert.equal(f.state.activity.phase, 'active');
+
+  // Once a tool has finished in this turn, a late metadata/name-only update (or stale ACTIVE)
+  // for the same step_index must not re-open pendingTool or revert to tool phase.
+  const afterToolDone = f.state.activity.lastEventAt;
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 7, tool_name: 'read_file'}});
+  geminiWorkActivity(f.activity, {step_update: {step_index: 7, tool_info: {name: 'read_file'}}});
+  geminiWorkActivity(f.activity, {step_update: {step_index: 8, state: 'ACTIVE', tool_name: 'late_tool'}});
+  assert.equal(f.state.activity.pendingTool, undefined);
+  assert.equal(f.state.activity.phase, 'active');
+  assert.equal(f.state.activity.lastEventAt, afterToolDone);
+
+  // A result event alone does not reset ended tool or done-step tracking (preventing late metadata
+  // between result and the next turn from resurrecting pendingTool); only explicit resetSteps() does.
+  geminiWorkActivity(f.activity, {event: 'result', result: {status: 'SUCCESS', response: '{"k_worker_question":"?"}', num_turns: 1}});
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 7, tool_name: 'read_file'}});
+  geminiWorkActivity(f.activity, {step_update: {step_index: 1, state: 'DONE', step_type: 'agent_response'}});
+  assert.equal(f.state.activity.pendingTool, undefined);
+  assert.equal(f.state.activity.lastEventAt, afterToolDone);
+
+  // Explicit resetSteps() (called when the next turn is actually dispatched) allows reused step_index progress.
+  f.activity.resetSteps();
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 1, state: 'DONE', step_type: 'agent_response'}});
+  assert.equal(f.state.activity.lastEventAt, f.now);
+
+  // settleOnly mode clears an already-tracked running tool on DONE, while ignoring new starts, late names and text.
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 20, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command'}});
+  assert.equal(f.state.activity.pendingTool?.name, 'run_command');
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 21, state: 'ACTIVE', step_type: 'tool', tool_name: 'ignored'}}, {settleOnly: true});
+  geminiWorkActivity(f.activity, {step_update: {step_index: 22, state: 'DONE', step_type: 'agent_response'}}, {settleOnly: true});
+  assert.equal(f.state.activity.pendingTool?.name, 'run_command');
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 20, state: 'DONE', step_type: 'tool', tool_name: 'run_command'}}, {settleOnly: true});
+  assert.equal(f.state.activity.pendingTool, undefined);
+  assert.equal(f.state.activity.phase, 'active');
+  const settledAt = f.state.activity.lastEventAt;
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 20, tool_name: 'run_command'}}, {settleOnly: true});
+  assert.equal(f.state.activity.pendingTool, undefined);
+  // Non-object or array tool_info (e.g. malformed string or []) must not enter tool phase.
+  const beforeBadTool = f.state.activity.lastEventAt;
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 25, state: 'ACTIVE', tool_info: 'bad'}});
+  geminiWorkActivity(f.activity, {step_update: {step_index: 26, state: 'ACTIVE', tool_info: []}});
+  assert.equal(f.state.activity.phase, 'active');
+  assert.equal(f.state.activity.lastEventAt, beforeBadTool);
+
+  // Malformed step_index ([1] or {toString: null}) must neither clear real step 1 nor throw.
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'read_file'}}});
+  const realStep1At = f.state.activity.lastEventAt;
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: [1], state: 'DONE', step_type: 'tool'}});
+  geminiWorkActivity(f.activity, {step_update: {step_index: {toString: null}, state: 'DONE', step_type: 'tool'}});
+  assert.equal(f.state.activity.pendingTool?.name, 'read_file');
+  assert.equal(f.state.activity.lastEventAt, realStep1At);
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 1, state: 'DONE'}});
+  assert.equal(f.state.activity.pendingTool, undefined);
+
+  // Reusing an active step_index across turns replaces pendingTool cleanly; late named DONE/ACTIVE
+  // from the superseded Turn 1 tool must not clear or overwrite Turn 2's tool.
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 30, state: 'ACTIVE', tool_info: {name: 'read_file'}}});
+  assert.equal(f.state.activity.pendingTool?.name, 'read_file');
+  f.activity.resetSteps();
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 30, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command'}});
+  const reusedAt = f.state.activity.lastEventAt;
+  assert.equal(f.state.activity.pendingTool?.name, 'run_command');
+  assert.equal(f.state.activity.lastToolName, 'run_command');
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 30, state: 'DONE', step_type: 'tool', tool_name: 'read_file'}});
+  geminiWorkActivity(f.activity, {step_update: {step_index: 30, state: 'ACTIVE', step_type: 'tool', tool_name: 'read_file'}});
+  assert.equal(f.state.activity.pendingTool?.name, 'run_command');
+  assert.equal(f.state.activity.lastEventAt, reusedAt);
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 30, state: 'FAILED'}});
+  assert.equal(f.state.activity.pendingTool, undefined);
+  assert.equal(f.state.activity.phase, 'active');
+
+  // Same-name different-target reuse across turns: Turn 1 run_command(A) DONE must not clear Turn 2 run_command(C).
+  f.tick();
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 31, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  });
+  f.activity.resetSteps();
+  f.tick();
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 31, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo C'}}}
+  });
+  const cmdCStart = f.state.activity.lastEventAt;
+  assert.equal(f.state.activity.pendingTool?.name, 'run_command');
+  f.tick();
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 31, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+  });
+  assert.equal(f.state.activity.pendingTool?.name, 'run_command');
+  assert.equal(f.state.activity.pendingTool?.since, cmdCStart);
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 31, state: 'DONE'}});
+  assert.equal(f.state.activity.pendingTool, undefined);
+
+  // Turn 1 tool DONE arriving AFTER resetSteps() and BEFORE Turn 2 reuses the same step_index
+  // must NOT mark that step_index as ended in Turn 2.
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 32, state: 'ACTIVE', tool_info: {name: 'read_file'}}});
+  f.activity.resetSteps();
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 32, state: 'DONE', tool_info: {name: 'read_file'}}});
+  assert.equal(f.state.activity.pendingTool, undefined);
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 32, state: 'ACTIVE', tool_info: {name: 'run_command'}}});
+  assert.equal(f.state.activity.pendingTool?.name, 'run_command');
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 32, state: 'DONE'}});
+  assert.equal(f.state.activity.pendingTool, undefined);
+
+  // Duplicate DONE for an already-ended tool in the same turn must not refresh lastEventAt.
+  const afterStep32Done = f.state.activity.lastEventAt;
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 32, state: 'DONE', tool_info: {name: 'run_command'}}});
+  assert.equal(f.state.activity.lastEventAt, afterStep32Done);
+  assert.equal(f.state.activity.pendingTool, undefined);
+
+  // Duplicate Turn 1 DONE arriving in Turn 2 before Turn 2 launches a different tool on the same step_index
+  // must not block Turn 2's tool from being tracked.
+  f.tick();
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 33, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'old.txt'}}}
+  });
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 33, state: 'DONE', tool_info: {name: 'read_file', parameters: {FilePath: 'old.txt'}}}
+  });
+  f.activity.resetSteps();
+  f.tick();
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 33, state: 'DONE', tool_info: {name: 'read_file', parameters: {FilePath: 'old.txt'}}}
+  });
+  f.tick();
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 33, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo new'}}}
+  });
+  assert.equal(f.state.activity.pendingTool?.name, 'run_command');
+  f.tick();
+  geminiWorkActivity(f.activity, {step_update: {step_index: 33, state: 'DONE'}});
+  assert.equal(f.state.activity.pendingTool, undefined);
+
+  // Turn 1 ACTIVE tool superseded directly by a Turn 2 single-shot DONE of a different tool clears pendingTool.
+  f.tick();
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 34, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'old.txt'}}}
+  });
+  assert.equal(f.state.activity.pendingTool?.name, 'read_file');
+  f.activity.resetSteps();
+  f.tick();
+  geminiWorkActivity(f.activity, {
+    step_update: {step_index: 34, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo quick'}}}
+  });
+  assert.equal(f.state.activity.pendingTool, undefined);
+  assert.equal(f.state.activity.phase, 'active');
+  assert.equal(f.state.activity.lastToolName, 'run_command');
+
+  // Shared activity.tool() (used by DeepSeek/Grok ACP) keeps original since/lastEventAt when only
+  // a running tool's display title changes, so 5-minute quiet watch is never delayed.
+  f.tick();
+  f.activity.tool('acp-call-1', false, 'tool', 'Initial ACP title');
+  const acpStart = f.state.activity.lastEventAt;
+  f.tick();
+  f.activity.tool('acp-call-1', false, 'tool', 'Updated ACP title');
+  assert.equal(f.state.activity.lastEventAt, acpStart);
+  assert.equal(f.state.activity.pendingTool?.since, acpStart);
+  assert.equal(f.state.activity.pendingTool?.name, 'Initial ACP title');
+});

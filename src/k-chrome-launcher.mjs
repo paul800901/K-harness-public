@@ -22,7 +22,7 @@ const starts = new Map();
 
 // A running Chrome keeps `lockfile` in its user data directory open; a file left
 // behind by a crash or power loss opens normally and does not mean it is running.
-async function chromeRunning(userDataDir) {
+export async function chromeRunning(userDataDir) {
   try {
     await (await open(path.join(userDataDir, 'lockfile'), 'r+')).close();
     return false;
@@ -126,6 +126,8 @@ export async function startKChrome({
   extensionId,
   listProfiles,
   profileId,
+  // Opens the page the new window starts with; asked only by a start about to launch.
+  openStartPage = async () => 'about:blank',
   signal,
   env = process.env,
   execFileImpl = execFile,
@@ -160,6 +162,7 @@ export async function startKChrome({
           if (ready(await listProfiles())) return;
           directory = await findProfileDirectory({userDataDir, extensionId, profileId});
         } else if (await chromeRunning(userDataDir)) return;
+        const startPage = await openStartPage();
         if (abandoned()) return;
         created.state = 'launching';
         const powershell = path.join(
@@ -183,7 +186,9 @@ export async function startKChrome({
               chromeExecutable,
               '-UserDataDir',
               userDataDir,
-              ...(directory ? ['-ProfileDirectory', directory] : [])
+              ...(directory ? ['-ProfileDirectory', directory] : []),
+              '-StartPage',
+              startPage
             ],
             {windowsHide: true, timeout: 30000},
             error => (error ? reject(Error('無法開啟 K 專用 Chrome。', {cause: error})) : resolve())

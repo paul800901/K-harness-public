@@ -660,12 +660,18 @@ test('native goal, plan, steering, token usage and compaction stay on the first-
   try {
     await f.c.open({model: 'gpt-6-astra'});
     await f.c.send({text: 'long task'});
+    let cuts = 0;
+    const beforeSteer = () => cuts++;
     await assert.rejects(
-      f.c.steer({text: 'stopped before native dispatch', automatic: true, canDeliver: () => false}),
+      f.c.steer({text: 'stopped before native dispatch', automatic: true, canDeliver: () => false, beforeSteer}),
       {notSent: true}
     );
+    assert.equal(cuts, 0);
     assert.equal(f.calls.some(call => call.method === 'turn/steer'), false);
-    assert.deepEqual(await f.c.steer({text: 'use the newer constraint'}), {steered: true, turnId: 'turn-1'});
+    const first = f.c.steer({text: 'use the newer constraint', beforeSteer});
+    await assert.rejects(f.c.steer({text: 'already pending', beforeSteer}), {notSent: true});
+    assert.deepEqual(await first, {steered: true, turnId: 'turn-1'});
+    assert.equal(cuts, 1);
     const steer = f.calls.findLast(call => call.method === 'turn/steer');
     assert.equal(steer.p.expectedTurnId, 'turn-1');
     assert.equal(steer.p.input[0].text, 'use the newer constraint');

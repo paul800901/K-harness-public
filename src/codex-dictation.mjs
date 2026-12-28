@@ -103,7 +103,7 @@ export async function runCodexVoice({openHost, secretary, settings = defaultGptV
       );
       operations.add(pending);
       const result = await pending.finally(() => operations.delete(pending));
-      if (!finished && !signal.aborted && ['room_send', 'room_create'].includes(params.tool))
+      if (!finished && !signal.aborted && ['room_send', 'room_create', 'room_control'].includes(params.tool))
         emit({type: 'relay', result});
       return {success: !result.error, contentItems: [{type: 'inputText', text: JSON.stringify(result)}]};
     },

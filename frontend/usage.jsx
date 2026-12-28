@@ -752,10 +752,20 @@ function DeepSeekBalance({quota, online}) {
 // A DeepSeek room's own numbers: context in use, and an estimate of what this room cost. The estimate
 // (official token counts x the official price page) is a separate reference from the account balance.
 const tokenCount = n => (n < 10000 ? `${(n / 1000).toFixed(1)}K` : `${(n / 10000).toFixed(n < 100000 ? 1 : 0)}萬`);
-export function DeepSeekRoomUsage({progress, jobs = []}) {
+export function DeepSeekRoomUsage({progress, jobs = [], grok = false}) {
   const context = progress?.contextUsage,
-    room = progress?.roomUsage;
+    room = grok ? null : progress?.roomUsage;
   if (!context && !room && !jobs.length) return null;
+  if (grok) {
+    const phase = {Plan: '規劃', Research: '搜尋', Verify: '交叉查證', Report: '撰寫報告'};
+    const labels = jobs.map(job => [job.label, phase[job.phase]].filter(Boolean).join(' · '));
+    const usage = context ? `脈絡 ${tokenCount(context.used)}／${tokenCount(context.size)}` : '';
+    return (
+      <span className="status deepseek-room-usage" title={[...labels, usage].filter(Boolean).join('、')}>
+        {[labels[0], labels.length > 1 && `另有 ${labels.length - 1} 項`, usage].filter(Boolean).join(' · ')}
+      </span>
+    );
+  }
   const cost =
     room?.cny == null
       ? '本房花費未知'

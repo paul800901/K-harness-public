@@ -582,8 +582,22 @@ try {
   await settings.waitFor();
   assert.equal(await settings.locator('.attachment-help').getAttribute('open'), null);
   assert.equal(await settings.locator('.attachment-help p').isVisible(), false);
+  // Accounts and quota lead, with the quota row above the long account list; the component picker sits near the end.
+  const sectionOrder = await settings.locator('.settings-section-label').allTextContents();
+  assert.equal(sectionOrder[0], '帳號與額度');
+  assert.deepEqual(sectionOrder.slice(-3), ['已連結的外接助理', '元件', '資料']);
+  assert.deepEqual(
+    await settings
+      .locator('.settings-section')
+      .first()
+      .locator(':scope > *')
+      .evaluateAll(els => els.map(el => el.className)),
+    ['settings-section-label', 'setting-row', 'provider-auth-status', 'modal-description']
+  );
   await screenshot('mobile-settings-compact');
   await noOverflow(page);
+  await settings.getByRole('button', {name: '更改元件', exact: true}).scrollIntoViewIfNeeded();
+  await screenshot('mobile-settings-components');
   await settings.locator('.attachment-help>summary').click();
   assert.equal(await settings.locator('.attachment-help p').isVisible(), true);
   await settings.locator('.attachment-help>summary').click();

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import {imageMarkup} from './image-markup.mjs';
 import {listMainSessions} from './main-sessions.mjs';
 import {sessionAttachment, inheritedAttachment} from './session-workspace.mjs';
 
@@ -10,6 +11,7 @@ export function codexInput(text, attachments = [], {audio = false} = {}) {
   const context = attachments.length
     ? JSON.stringify({
         instruction: ATTACHMENT_INSTRUCTION,
+        imageMarkup: imageMarkup(attachments) || undefined,
         files: attachments.map(a => ({
           id: a.id,
           name: a.name,

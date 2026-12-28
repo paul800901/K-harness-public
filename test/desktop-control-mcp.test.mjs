@@ -65,6 +65,24 @@ test('desktopControlMcp returns correct command, args and env when valid', async
   });
 });
 
+test('only the bound Windows-MCP virtual environment loads InsertText with the original filters', async () => {
+  const f = await fixture();
+  const dir = path.join(f.root, 'Scripts');
+  await mkdir(dir);
+  const exe = path.join(dir, 'windows-mcp.exe'), python = path.join(dir, 'python.exe');
+  await writeFile(exe, 'fixture');
+  await f.save({executable: exe});
+  const bare = await desktopControlMcp({root:f.root, fullAccess:true});
+  assert.equal(bare.command, exe);
+  await writeFile(python, 'fixture');
+  assert.equal(await desktopControlMcp({root:f.root, fullAccess:false}), null);
+  const hooked = await desktopControlMcp({root:f.root, fullAccess:true});
+  assert.equal(hooked.command, python);
+  assert.equal(path.basename(hooked.args[4]), 'desktop-input.py');
+  assert.deepEqual(hooked.args.slice(5), bare.args);
+  assert.deepEqual(hooked.env, bare.env);
+});
+
 test('Gemini geminiSettings and geminiMcpConfig include k_desktop when desktop is provided', () => {
   const desktop = {command: 'C:\\fake\\windows-mcp.exe', args: ['serve'], env: {ANONYMIZED_TELEMETRY: 'false'}};
   const settings = geminiSettings('D:\\fake\\workspace', 'danger-full-access', [], null, null, {allow: []}, {desktop});

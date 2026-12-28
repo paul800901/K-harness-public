@@ -16,8 +16,10 @@ import {
   restoreNativeFileDestinations
 } from '../shared/native-content.mjs';
 import {parseResponseAnnotations} from './response-annotations.mjs';
+import {parseMarks} from './screen-marks.mjs';
+import {IllustratedReply, PictureEditor} from './screen-marks.jsx';
 import remarkGfm from 'remark-gfm';
-import {Modal, TranscriptContext, api, toolStatusName} from './app-common.jsx';
+import {TranscriptContext, api, toolStatusName} from './app-common.jsx';
 
 export function CodeHeader({language, code}) {
   const [copied, setCopied] = useState(false);
@@ -98,6 +100,28 @@ const discussionStartMark = {
   CodeHeader: () => null,
   SyntaxHighlighter: () => <p className="discussion-start-mark">主模型標記：開始討論</p>
 };
+function MarkedReply({code}) {
+  const id = useAuiState(s => s.message.id);
+  const {state} = useContext(TranscriptContext);
+  const messages = state.messages ?? [];
+  const index = messages.findIndex(m => m.id === id);
+  const streaming = messages[index]?.streaming || (messages[index]?.partial && state.busy);
+  // A new line arrives token by token. Keep completed marks visible until that line is ready.
+  const lastLine = streaming ? code.trimEnd().lastIndexOf('\n') : -1;
+  const parsed = parseMarks(code) ?? (lastLine > 0 && parseMarks(code.slice(0, lastLine)));
+  // Only a prior human attachment in this transcript may supply pixels. Never use a model-provided URL.
+  if (parsed) {
+    for (let i = index - 1; i >= 0; i--) {
+      if (messages[i].role !== 'user') continue;
+      const a = messages[i].attachments?.find(f => f.id === parsed.id && isImageAttachment(f));
+      if (a) return <IllustratedReply key={state.threadId + ':' + a.id} name={a.name}
+        threadId={state.threadId} marks={parsed.marks} src={attachmentUrl(a.id, state.threadId)}
+        download={attachmentUrl(a.id, state.threadId, true)}/>;
+    }
+  }
+  return streaming ? <span>正在標示圖片…</span> : <pre>{code}</pre>;
+}
+const markBlock = {CodeHeader: () => null, SyntaxHighlighter: MarkedReply};
 export function Markdown() {
   return (
     <MarkdownTextPrimitive
@@ -106,7 +130,7 @@ export function Markdown() {
       urlTransform={preserveNativeUrl}
       smooth={false}
       components={{CodeHeader, a: NativeLink, img: NativeImage}}
-      componentsByLanguage={{'k-discussion': discussionStartMark}}
+      componentsByLanguage={{'k-discussion': discussionStartMark, 'k-mark': markBlock}}
     />
   );
 }
@@ -181,14 +205,8 @@ export function AttachmentImage({attachment: a, threadId, className = '', childr
       </button>
       {children}
       {open && (
-        <Modal className="image-viewer" title={a.name} onClose={() => setOpen(false)}>
-          <img className="image-viewer-picture" src={src} alt={a.name} />
-          <div className="modal-actions">
-            <a className="primary" href={attachmentUrl(a.id, threadId, true)}>
-              下載原檔
-            </a>
-          </div>
-        </Modal>
+        <PictureEditor src={src} name={a.name} threadId={threadId}
+          download={attachmentUrl(a.id, threadId, true)} close={() => setOpen(false)}/>
       )}
     </div>
   );
@@ -383,6 +401,14 @@ export function UserMessage() {
         <div className="user-bubble">
           <MemoUserContent key={`${threadId}:${id}`} record={record} />
         </div>
+      )}
+      {record?.grokInterjection && (
+        <small className="assistant-model">
+          {record.grokInterjection === 'inserted' ? 'Grok 已插入本回合'
+            : record.grokInterjection === 'followUp' ? 'Grok 已轉到下一回合'
+              : record.grokInterjection === 'accepted' && state.busy && record.groupId === state.messages.at(-1)?.groupId
+                ? 'Grok 已接收，正在確認回合' : '插話結果未確認，未重送'}
+        </small>
       )}
       {!isCapacityContinuation && !!files.length && (
         <div className="attachment-row">
@@ -626,6 +652,9 @@ export function AssistantMessage() {
           </div>
         )}
         {group && !discussion && <TurnProcess group={group} state={state} />}
+        {record?.searchReceipt && (
+          <div className="assistant-model" data-aui-quote-selectable="false">Grok 工具紀錄 · {record.searchReceipt}</div>
+        )}
         <div
           className="assistant-response-content"
           data-aui-quote-selectable={quoteable ? 'true' : 'false'}

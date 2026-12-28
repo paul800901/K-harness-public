@@ -65,7 +65,6 @@ const MODELS = dshModelOptions(CONFIG).map(row => ({
   ...row,
   provider: 'deepseek',
   available: true,
-  inputModalities: ['text'],
   supportedReasoningEfforts: ['off', 'low', 'high', 'max'].map(reasoningEffort => ({reasoningEffort, description: ''})),
   defaultReasoningEffort: 'high',
   isDefault: row.model === 'deepseek-v4-flash'
@@ -418,6 +417,7 @@ test('DSH catalog: model IDs from opaque config values, reasoning levels, and th
     ]
   );
   assert.deepEqual(dshEfforts(CONFIG).levels.map(l => l.value), ['off', 'low', 'high', 'max']);
+  assert.deepEqual(dshModelOptions(CONFIG).map(m => m.inputModalities), [['text'], ['text', 'image'], ['text']]);
   assert.equal(dshEfforts(CONFIG).current, 'high');
   assert.equal(modelProvider('deepseek-v4-pro'), 'deepseek');
   assert.equal(modelProvider('api:ef41195d2390402dbaa13ab747f730b9/deepseek-v4-pro'), 'codex');
@@ -587,6 +587,7 @@ test('a DeepSeek room: rules travel in the prompt once per process, the native m
   ]);
   const prompts = fake.calls.filter(c => c.method === 'session/prompt');
   assert.match(prompts[0].params.prompt[0].text, /^<k_rules>\n[\s\S]*目前權限：要求核准/u);
+  assert.match(prompts[0].params.prompt[0].text, /原生 read、apply_patch/u);
   assert.deepEqual(controller.state.artifacts, ['out.txt']);
   assert.deepEqual(controller.state.progress.contextUsage, {used: 6996, size: 1048576});
   const replies = controller.state.messages.filter(m => m.role === 'assistant');
@@ -611,7 +612,58 @@ test('a DeepSeek room: rules travel in the prompt once per process, the native m
   assert.equal(fake.agents[1].env.DSH_PERMISSION_MODE, 'read-only');
   assert.ok(fake.calls.some(c => c.method === 'session/resume' && c.agent === 1));
   assert.match(fake.calls.filter(c => c.method === 'session/prompt')[2].params.prompt[0].text, /<k_rules>[\s\S]*唯讀/u);
+  assert.doesNotMatch(fake.calls.filter(c => c.method === 'session/prompt')[2].params.prompt[0].text, /原生 read、apply_patch/u);
   await controller.close();
+});
+
+test('DSH V4.1 reads images by path and reports sandbox issues separately from session completion', async () => {
+  const {controller, fake} = await controllerFixture([async ({update}) => {
+    update({sessionUpdate: 'tool_call', toolCallId: '1', title: 'pwsh', status: 'in_progress'});
+    update({sessionUpdate: 'tool_call_update', toolCallId: '1', status: 'completed',
+      content: [{content: {type: 'text', text: '�\n[stderr]\nInvalidOperation: �'}}]});
+    return {stopReason: 'end_turn'};
+  }]);
+  try {
+    const {threadId} = await controller.open({model: 'deepseek-flash', effort: 'high', accessMode: 'read-only'});
+    const file = await controller.upload({threadId, name: 'photo.png', base64: Buffer.from('test').toString('base64')});
+    await controller.send({text: '讀圖', attachmentIds: [file.id]});
+    await settle(controller);
+    const blocks = fake.calls.find(c => c.method === 'session/prompt').params.prompt;
+    assert.ok(blocks.every(b => b.type === 'text'));
+    assert.match(blocks[0].text, /優先用原生 read/);
+    assert.match(blocks.at(-1).text, /read_image/);
+    assert.doesNotMatch(blocks.at(-1).text, /無法讀取圖片/);
+    assert.match(controller.state.tools.at(-1).error, /亂碼/);
+    await controller.selectModel({threadId, model: 'deepseek-v4-pro', effort: 'high'});
+    await controller.send({text: '相同檔案', attachmentIds: [file.id]});
+    await settle(controller);
+    assert.match(fake.calls.filter(c => c.method === 'session/prompt').at(-1).params.prompt.at(-1).text, /無法讀取圖片/);
+  } finally {
+    await controller.close();
+  }
+});
+
+test('DSH worker retains the failed workspace grant when aborted during the prompt', async () => {
+  const root = await scratch('deepseek-abort');
+  const abort = new AbortController();
+  const fake = fakeDsh({scripts: [async ({update}) => {
+    update({sessionUpdate: 'tool_call', toolCallId: '1', title: 'pwsh', status: 'in_progress'});
+    update({sessionUpdate: 'tool_call_update', toolCallId: '1', status: 'failed',
+      content: [{content: {type: 'text', text: 'Error: sandbox-local: windows-acl workspace grant failed: Win32Error: SetNamedSecurityInfoW failed (Win32 5): grantWrite(test)'}}]});
+    abort.abort();
+    throw Error('cancelled');
+  }]});
+  const worker = createDeepSeekWorker({
+    root, workspace: root, env: {K_DSH_HOME: path.join(root, 'home')}, executable: path.join(root, 'test.exe'),
+    openAgent: fake.openAgent, apiKey: async () => 'fixture'
+  });
+  const result = await worker.run({task: 'test', model: 'deepseek-flash', effort: 'high', signal: abort.signal});
+  assert.equal(result.status, 'cancelled');
+  assert.match(result.toolErrors[0].error, /未執行/);
+  assert.match(result.toolErrors[0].error, /取得擁有權/u);
+  assert.match(fake.calls.find(c => c.method === 'session/prompt').params.prompt[0].text, /原生 read、apply_patch/u);
+  assert.equal(fake.agents[0].env.DSH_PERMISSION_MODE, 'workspace-write');
+  assert.equal(fake.calls.filter(c => c.method === 'session/prompt').length, 1);
 });
 
 test('DeepSeek escalations: read-only rejects, approval mode asks the human once, full access allows', async () => {

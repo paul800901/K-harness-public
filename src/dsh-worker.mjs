@@ -9,6 +9,8 @@ import {
   dshEfforts,
   dshToolName,
   dshPatchFiles,
+  DSH_SANDBOX_GUIDANCE,
+  dshSandboxIssue,
   DSH_EDIT_TOOLS,
   DSH_MISSING
 } from './dsh-acp.mjs';
@@ -26,6 +28,8 @@ export const DSH_WORKER_PROFILE = {
   toolName: dshToolName,
   editTools: DSH_EDIT_TOOLS,
   patchFiles: dshPatchFiles,
+  sandboxGuidance: DSH_SANDBOX_GUIDANCE,
+  sandboxIssue: dshSandboxIssue,
   metaRules: false,
   async select({created, model, effort, set}) {
     const option = dshModelOptions(created?.configOptions).find(row => row.model === model);

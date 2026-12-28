@@ -61,13 +61,19 @@ export function ArchiveManager({
   onDelete
 }) {
   const [query, setQuery] = useState(''),
+    [workspaces, setWorkspaces] = useState(false),
     [selection, setSelection] = useState(null);
+  const hasWorkspaces = archivedProjectRows.length > 0;
+  const showWorkspaces = hasWorkspaces && workspaces;
+  useEffect(() => {
+    if (!hasWorkspaces) setWorkspaces(false);
+  }, [hasWorkspaces]);
   const shown = archiveRows.filter(row =>
     `${row.title} ${workspaceDisplayName(row.workspace)}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
   );
   const eligible = archiveRows.filter(row => row.threadId !== state.threadId);
   return (
-    <Modal title="已封存" onClose={onClose}>
+    <Modal title="已封存" className="archive-manager" onClose={onClose}>
       {selection ? (
         <section className="archive-delete-confirm" aria-label="確認刪除封存紀錄">
           <h3>刪除 {selection.length} 筆 K 對話紀錄？</h3>
@@ -106,10 +112,31 @@ export function ArchiveManager({
               {archiveMessage}
             </p>
           )}
-          {!!archivedProjectRows.length && (
-            <section className="archive-section">
-              <h3 className="archive-section-title">工作區</h3>
-              <p className="modal-description">還原工作區不會還原其中已封存的對話；這裡不刪除工作區資料夾。</p>
+          {hasWorkspaces && (
+            <div className="archive-views" role="group" aria-label="封存分類">
+              <button
+                type="button"
+                aria-label={`對話（${archiveRows.length}）`}
+                aria-pressed={!showWorkspaces}
+                onClick={() => setWorkspaces(false)}
+              >
+                對話 <span>{archiveRows.length}</span>
+              </button>
+              <button
+                type="button"
+                aria-label={`工作區（${archivedProjectRows.length}）`}
+                aria-pressed={showWorkspaces}
+                onClick={() => setWorkspaces(true)}
+              >
+                工作區 <span>{archivedProjectRows.length}</span>
+              </button>
+            </div>
+          )}
+          {showWorkspaces ? (
+            <section className="archive-section" aria-label="已封存的工作區">
+              <p className="modal-description">
+                還原工作區後，已封存的對話仍會留在「對話」裡。工作區資料夾不會被刪除。
+              </p>
               <div className="dialog-session-list archive-results">
                 {archivedProjectRows.map(project => (
                   <div className="archive-result" key={project.path}>
@@ -128,53 +155,57 @@ export function ArchiveManager({
                 ))}
               </div>
             </section>
-          )}
-          <section className="archive-section">
-            <h3 className="archive-section-title">對話（{archiveRows.length}）</h3>
-            <p className="modal-description">刪除僅移除 K 的本機紀錄。正在開啟的對話需先切換至其他對話，才能刪除。</p>
-            <div className="archive-toolbar">
-              <input
-                aria-label="搜尋已封存對話"
-                placeholder="搜尋名稱或工作區"
-                value={query}
-                onChange={event => setQuery(event.target.value)}
-              />
-              <button
-                className="archive-delete-button"
-                disabled={disabled || !eligible.length}
-                onClick={() => setSelection(eligible)}
-              >
-                清空可刪除對話（{eligible.length}）
-              </button>
-            </div>
-            <div className="dialog-session-list archive-results">
-              {shown.map(row => (
-                <div className="archive-result" key={row.threadId}>
-                  <button className="archive-open" disabled={disabled} onClick={() => openListed(row)}>
-                    <strong title={row.title || '未命名對話'}>{row.title || '未命名對話'}</strong>
-                    <span>{workspaceDisplayName(row.workspace)}</span>
-                    <time>最近使用：{dateUsed(row)}</time>
-                  </button>
-                  <button className="restore-session" disabled={disabled} onClick={() => restoreArchived(row)}>
-                    移回清單
-                  </button>
-                  <button
-                    className="restore-session archive-delete-button"
-                    disabled={disabled || row.threadId === state.threadId}
-                    title={row.threadId === state.threadId ? '請先切換至其他對話' : '刪除 K 本機對話紀錄'}
-                    onClick={() => setSelection([row])}
-                  >
-                    刪除 K 紀錄
-                  </button>
-                </div>
-              ))}
-              {!shown.length && (
-                <p className="dialog-list-empty">
-                  {archiveRows.length ? '沒有符合搜尋的對話。' : '目前沒有已封存的對話。'}
+          ) : !archiveRows.length ? (
+            <p className="dialog-list-empty">目前沒有已封存的對話。</p>
+          ) : (
+            <section className="archive-section" aria-label="已封存的對話">
+              {!hasWorkspaces && <h3 className="archive-section-title">對話（{archiveRows.length}）</h3>}
+              <p className="modal-description">刪除僅移除 K 的本機紀錄。正在開啟的對話需先切換至其他對話，才能刪除。</p>
+              <div className="archive-toolbar">
+                <input
+                  aria-label="搜尋已封存對話"
+                  placeholder="搜尋名稱或工作區"
+                  value={query}
+                  onChange={event => setQuery(event.target.value)}
+                />
+                <button
+                  className="archive-delete-button"
+                  disabled={disabled || !eligible.length}
+                  onClick={() => setSelection(eligible)}
+                >
+                  清空可刪除對話（{eligible.length}）
+                </button>
+              </div>
+              {query.trim() && shown.filter(row => row.threadId !== state.threadId).length < eligible.length && (
+                <p className="archive-status" role="status">
+                  「清空可刪除對話」也會包含搜尋結果以外的對話。
                 </p>
               )}
-            </div>
-          </section>
+              <div className="dialog-session-list archive-results">
+                {shown.map(row => (
+                  <div className="archive-result" key={row.threadId}>
+                    <button className="archive-open" disabled={disabled} onClick={() => openListed(row)}>
+                      <strong title={row.title || '未命名對話'}>{row.title || '未命名對話'}</strong>
+                      <span>{workspaceDisplayName(row.workspace)}</span>
+                      <time>最近使用：{dateUsed(row)}</time>
+                    </button>
+                    <button className="restore-session" disabled={disabled} onClick={() => restoreArchived(row)}>
+                      移回清單
+                    </button>
+                    <button
+                      className="restore-session archive-delete-button"
+                      disabled={disabled || row.threadId === state.threadId}
+                      title={row.threadId === state.threadId ? '請先切換至其他對話' : '刪除 K 本機對話紀錄'}
+                      onClick={() => setSelection([row])}
+                    >
+                      刪除 K 紀錄
+                    </button>
+                  </div>
+                ))}
+                {!shown.length && <p className="dialog-list-empty">沒有符合搜尋的對話。</p>}
+              </div>
+            </section>
+          )}
           <div className="modal-actions">
             <button onClick={onBack}>返回設定</button>
             <button onClick={onClose}>關閉</button>

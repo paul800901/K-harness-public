@@ -626,6 +626,7 @@ test('conversation-controller delivery: idle direct send, busy queued, backgroun
     await cc.schedules.tick();
     assert.equal(sentMessages.length, 1);
     assert(sentMessages[0].text.includes('背景開啟測試'));
+    assert.equal(sentMessages[0].source, 'schedule');
     // active room did NOT change
     assert.equal(cc.state.threadId, 'room-idle');
 
@@ -642,6 +643,7 @@ test('conversation-controller delivery: idle direct send, busy queued, backgroun
     const list = await cc.schedules.list();
     const queuedItem = list.schedules.find(s => s.title === '排隊排程');
     assert.equal(queuedItem.lastStatus, 'queued');
+    assert.equal(sentMessages[1].source, 'schedule');
 
     // 3. Archived room fails and leaves coordination note if archived session exists
     busyState = false;

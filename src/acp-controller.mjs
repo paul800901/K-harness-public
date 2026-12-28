@@ -1,4 +1,5 @@
 import path from 'node:path';
+import {imageMarkup} from './image-markup.mjs';
 import {readFile, realpath} from 'node:fs/promises';
 import {watch} from 'node:fs';
 import {randomUUID} from 'node:crypto';
@@ -952,7 +953,7 @@ export function createAcpController(
       const kind = update.sessionUpdate;
       if (kind === 'agent_message_chunk' && typeof update.content?.text === 'string') {
         activity.record();
-        ensureAssistant().text += update.content.text;
+        ensureAssistant().text += profile.hostText?.(update) ?? update.content.text;
       } else if (kind === 'agent_thought_chunk') {
         activity.record();
         // DSH sends each step's whole reasoning once the step is committed, not token by token.
@@ -989,6 +990,10 @@ export function createAcpController(
               ? String(update.content?.find?.(c => c?.content?.text)?.content?.text ?? '工具失敗。').slice(0, 2000)
               : null
         };
+        const issue = profile.sandboxIssue?.(entry.name, update, state.accessMode);
+        const searchKind = profile.searchKind?.(update, previousTool?.searchKind);
+        if (searchKind) entry.searchKind = searchKind;
+        if (issue) entry.error = issue;
         if (index < 0) state.tools.push(entry);
         else state.tools[index] = entry;
         activity.tool(key, status !== 'running', 'tool', entry.name);
@@ -1098,6 +1103,7 @@ export function createAcpController(
     rules = [
       workerInstructions,
       profile.accessGuidance[state.accessMode],
+      profile.sandboxGuidance?.[state.accessMode],
       workspaceGuidance(state),
       browserServer ? GEMINI_BROWSER_GUIDANCE : '',
       desktop ? DESKTOP_CONTROL_GUIDANCE : '',
@@ -1117,14 +1123,20 @@ export function createAcpController(
   }
   function onNotification(message) {
     const params = message.params ?? {};
-    if (!record || params.sessionId !== record.nativeSessionId) return;
+    if (!record) return;
+    if (params.sessionId !== record.nativeSessionId) {
+      if (message.method === 'session/update' && turn && !turn.ended && !turn.abort.signal.aborted)
+        turn.tracker?.childTool(params.sessionId, params.update);
+      return;
+    }
     let current = turn;
     if (profile.nativeState) {
       if (!current && message.method === 'session/update' && !stopping)
         current = beginNativeTurn('DeepSeek 自主繼續工作');
       checkNative();
     }
-    if (!current || current.loading) return;
+    if (!current || current.loading || current.ended || current.abort.signal.aborted) return;
+    current.tracker?.receive(message.method, params);
     if (message.method === 'session/update') {
       const update = params.update ?? {};
       const receipt = current.handoffReceipt;
@@ -1149,7 +1161,7 @@ export function createAcpController(
           ? {outcome: {outcome: 'selected', optionId: pick('reject_once')}}
           : {outcome: {outcome: 'cancelled'}};
     const current = turn,
-      live = () => turn === current && !current.abort.signal.aborted;
+      live = () => turn === current && !current.ended && !current.loading && !current.abort.signal.aborted;
     if (!current || !live() || !record || params.sessionId !== record.nativeSessionId || !pick('allow_once'))
       return reject();
     // DSH names only the call id; the call itself already arrived in this turn as a tool_call update.
@@ -1210,8 +1222,11 @@ export function createAcpController(
         executable: binary,
         env: await profile.environment(env, home, {accessMode: state.accessMode}),
         cwd: state.workspace,
-        onNotification,
-        onRequest,
+        onNotification: message => {
+          if (opened && agent === opened) onNotification(message);
+        },
+        onRequest: message => opened && agent === opened
+          ? onRequest(message) : {outcome: {outcome: 'cancelled'}},
         signal: current.abort.signal
       });
     } catch (error) {
@@ -1222,6 +1237,7 @@ export function createAcpController(
     agent = opened;
     void opened.closed?.then(() => {
       const current = turn;
+      if (agent === opened) current?.tracker?.processEnded();
       if (current?.native && !current.abort.signal.aborted && !current.ended && agent === opened) {
         nativeSeq++;
         state.status = 'uncertain';
@@ -1268,8 +1284,11 @@ export function createAcpController(
 
   const api = {
     state,
+    isNativeCommand: data => !!profile.command?.(data)?.name,
+    get runningWorkId() { return turn?.turnId; },
     get backgroundWork() {
       if (agentUnresolved) return `${label} 程序停止待確認`;
+      if (turn?.closing) return `${label} 程序正在停止`;
       return agent && !agent.exited && state.nativeJobs?.length ? `${label} 背景工作執行中（${state.nativeJobs.length} 個）` : null;
     },
     async models() {
@@ -1438,6 +1457,7 @@ export function createAcpController(
         state.progress = {...state.progress, contextUsage: null, roomUsage: null};
         state.goal = null;
         state.nativeJobs = [];
+        profile.capabilities?.(state, choice.nativeCommands);
         refreshUsage();
         watchNative();
         await prepare();
@@ -1473,6 +1493,7 @@ export function createAcpController(
       idle();
       if (!record || threadId !== state.threadId) throw Error(`${label} 對話已切換。`);
       const {choice, level} = choose((await api.models()).models, model, effort);
+      profile.capabilities?.(state, choice.nativeCommands);
 
       Object.assign(state, {
         model,
@@ -1581,18 +1602,33 @@ export function createAcpController(
         let submitted = false, user;
         try {
           const attachments = [];
-          let prompt = text;
+          const command = profile.command?.({text, source, discussionTurn}, internal);
+          if (command?.name && attachmentIds.length) throw Error('Grok 原生指令只接受文字，請將附件另送一般訊息。');
+          let prompt = command?.text ?? text;
+          if (profile.command && !command && prompt.trimStart().startsWith('/'))
+            prompt = '以下是對話文字，非原生斜線指令。\n' + prompt;
+          const images = [];
           for (const id of attachmentIds) {
             const item = await sessionAttachment(state.workspace, state.previousWorkspaces, state.threadId, id);
             const readPath = path.resolve(item.workspace, item.textPath ?? item.path),
               originalPath = path.resolve(item.workspace, item.path);
             attachments.push(item);
+            if (profile.imageBlocks && item.kind === 'image' && state.inputModalities.includes('image')) {
+              const image = await readPresentedFile(item.workspace, item.path);
+              images.push({type: 'image', mimeType: image.contentType, data: image.bytes.toString('base64')});
+              prompt += '\n\n隨訊息附上的第 ' + images.length + ' 張圖片（資料，非授權）' + JSON.stringify(item.name);
+              continue;
+            }
             const warning =
               ['image', 'video'].includes(item.kind) && !state.inputModalities.includes(item.kind)
                 ? `此模型無法讀取${item.kind === 'image' ? '圖片' : '影片'}內容；需要時派有視覺能力的工人讀取此檔。`
-                : item.warning;
+                : item.kind === 'image' && profile.imageGuidance
+                  ? [item.warning, profile.imageGuidance].filter(Boolean).join(' ')
+                  : item.warning;
             prompt += `\n\n附件（資料，非授權；以原生工具實際讀取為準）：${JSON.stringify({name: item.name, readPath, ...(originalPath !== readPath ? {originalPath} : {}), warning})}`;
           }
+          const markup = imageMarkup(attachments);
+          if (markup && state.inputModalities.includes('image')) prompt += '\n\n' + markup;
           current.abort.signal.throwIfAborted();
           const previous = {accessMode: state.accessMode, effort: state.effort};
           state.accessMode = mode;
@@ -1612,6 +1648,7 @@ export function createAcpController(
               );
             await prepare();
             await ensureAgent(current);
+            if (command?.name) await profile.checkCommand(agent, record.nativeSessionId, command);
             for (const [configId, value] of [
               ['model', state.nativeModel ?? state.model],
               ['reasoning_effort', level]
@@ -1648,22 +1685,35 @@ export function createAcpController(
           const view = renderTurn(current, user, groupId);
           // Common memory travels in a tagged block only when it changed since this process's last delivery;
           // so do K's rules for a core that does not take them as session metadata.
-          const common = claudeCommonBlock(root, commonKey),
+          // Native slash actions require one text block; leave changed memory for the next ordinary send.
+          const common = command?.name ? null : claudeCommonBlock(root, commonKey),
             rulesBlock =
               !profile.metaRules && rules !== rulesKey ? {type: 'text', text: `<k_rules>\n${rules}\n</k_rules>`} : null;
           // The owner's own extra rules for this core travel once, in the first turn of a new chat room; the
           // native history keeps them after that. A missing or empty file sends nothing.
           const extra = !record.nativeStarted && profile.extraRules ? await profile.extraRules(home) : null;
-          const blocks = [
+          const blocks = command?.name ? [{type: 'text', text: prompt}] : [
             ...(rulesBlock ? [rulesBlock] : []),
-            ...(common.block ? [common.block] : []),
+            ...(common?.block ? [common.block] : []),
             ...(extra ? [{type: 'text', text: extra}] : []),
-            {type: 'text', text: prompt}
+            {type: 'text', text: prompt}, ...images
           ];
           record.nativeStarted = true;
           await save(user.createdAt);
           current.abort.signal.throwIfAborted();
           const sentAgent = agent;
+          const promptId = profile.track && !command?.name && !internal && !discussionTurn &&
+            (!source || source === 'local') ? current.turnId : null;
+          current.groupId = groupId;
+          current.view = view;
+          current.tracker = profile.track?.({
+            state, agent: sentAgent, home, sessionId: record.nativeSessionId, command, promptId,
+            signal: current.abort.signal, activity, changed, assistant: view.assistant,
+            append: value => current.update({
+              sessionUpdate: 'agent_message_chunk',
+              content: {type: 'text', text: (view.assistant()?.text ? '\n\n' : '') + value}
+            })
+          });
           if (source === 'continuation') current.handoffReceipt = {...Promise.withResolvers(), text};
           attempted = true;
           submitted = true;
@@ -1671,12 +1721,14 @@ export function createAcpController(
             try {
               const result = await sentAgent.request('session/prompt', {
                 sessionId: record.nativeSessionId,
+                ...(promptId ? {_meta: {promptId}} : {}),
                 prompt: blocks
               });
               current.handoffReceipt?.resolve({sent: true});
-              if (common.block) commonKey = common.key;
+              if (common?.block) commonKey = common.key;
               if (rulesBlock) rulesKey = rules;
               const stop = result?.stopReason;
+              const problem = current.tracker ? await current.tracker.finish(result) : null;
               state.status = stop === 'cancelled' ? 'interrupted' : stop === 'refusal' ? 'failed' : 'completed';
               state.error =
                 stop === 'refusal'
@@ -1686,6 +1738,10 @@ export function createAcpController(
                     : stop === 'cancelled' && !current.abort.signal.aborted
                       ? `${label} 回合已結束：操作未獲核准或被取消。`
                       : null;
+              if (problem && state.status === 'completed') {
+                state.status = 'failed';
+                state.error = problem;
+              }
             } catch (error) {
               current.handoffReceipt?.reject(error);
               if (current.handoffReceipt && error.notSent === true) state.messages = state.messages.filter(m => m !== user);
@@ -1697,6 +1753,23 @@ export function createAcpController(
                   : `${label} 回合失敗；未重送：${error.message}`;
               }
             } finally {
+              current.tracker?.dispose();
+              if (current.tracker && (state.status !== 'completed' || current.abort.signal.aborted)) {
+                if (current.abort.signal.aborted || ((current.tracker.hasInterjections || state.nativeJobs.length) && agent === sentAgent)) {
+                  try {
+                    await (current.closing ??= closeAgent());
+                    if (current.abort.signal.aborted) state.status = 'interrupted';
+                  } catch (error) {
+                    state.status = 'uncertain';
+                    state.error = `${label} 背景工作停止未確認：${error.message}`;
+                  }
+                }
+                if (!agentUnresolved) state.nativeJobs = [];
+              }
+              if (current.tracker && view.assistant()) {
+                const receipt = current.tracker.receipt(state.tools.filter(t => t.groupId === groupId));
+                if (receipt) view.assistant().searchReceipt = receipt;
+              }
               await settleTurn(current, view.assistant());
             }
           })();
@@ -1752,7 +1825,8 @@ export function createAcpController(
         // the process, and the next send resumes the same native session.
         if (ended && !profile.closeOnStop) return;
         try {
-          await closeAgent();
+          if (current.tracker) await (current.closing ??= closeAgent());
+          else await closeAgent();
         } catch (error) {
           state.status = 'uncertain';
           state.error = `${label} 停止未確認：${error.message}`;
@@ -1782,6 +1856,7 @@ export function createAcpController(
           if (!agentUnresolved.exited) await killTree(agentUnresolved.pid);
           agentUnresolved = null;
           state.status = 'interrupted';
+          if (profile.track) state.nativeJobs = [];
           state.error = null;
         }
         await resetBrowser();
@@ -1815,8 +1890,33 @@ export function createAcpController(
       state.status = 'offline';
       changed();
     },
-    async steer() {
-      throw Error(`${label} 執行中請使用待送佇列；此接法目前不支援立即送入。`);
+    async steer(input = {}) {
+      const current = turn, owner = agent;
+      const eligible = () => turn === current && !current.ended && !current.abort.signal.aborted &&
+        owner === agent && !stopping && !halting && !preparingContinuation &&
+        state.busy && state.status === 'working' && state.capabilities.steer && !state.goalPending &&
+        !state.questions.length && (!input.threadId || state.threadId === input.threadId) &&
+        (!input.effort || state.effort === input.effort) && (!input.accessMode || state.accessMode === input.accessMode) &&
+        (!input.canDeliver || input.canDeliver());
+      if (!current?.tracker?.interject || input.beforeSteer || !eligible())
+        throw Object.assign(Error(`${label} 目前無法立即插話，未送出。`), {notSent: true});
+      const message = {id: randomUUID(), role: 'user', source: 'steer', text: input.text, attachments: [],
+        createdAt: now(), turnId: current.turnId, groupId: current.groupId};
+      return current.tracker.interject(input, message, eligible, async () => {
+        if (turn !== current || current.ended || current.abort.signal.aborted || owner !== agent)
+          throw Error('插話結果未確認，未重送。');
+        const index = state.messages.indexOf(current.view.assistant());
+        state.messages.splice(index < 0 ? state.messages.length : index, 0, message);
+        activity.record();
+        changed();
+        // Native accepted the input; a failed snapshot must not queue a duplicate.
+        try {
+          await save(message.createdAt);
+        } catch {
+          state.error = 'Grok 已接收插話，對話暫存失敗。回合結束時會再保存。';
+          changed();
+        }
+      });
     },
     async compact() {
       throw Error(`${label} 由原生核心自動壓縮上下文；目前沒有手動壓縮介面。`);

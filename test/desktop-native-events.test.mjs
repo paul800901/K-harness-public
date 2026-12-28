@@ -84,7 +84,7 @@ test('context hook reads only its own main room and hook metadata cannot mutate 
   const original = f.host.request;
   const accepted = {type: 'userMessage', id: 'original', content: [{type: 'text', text: 'latest accepted correction'}]};
   f.host.request = async (method, p, ...rest) =>
-    method === 'thread/items/list'
+    method === 'thread/items/list' || method === 'thread/items/read'
       ? {data: [{turnId: 'accepted', item: accepted}], nextCursor: null}
       : method === 'thread/turns/list'
         ? {data: [{id: 'accepted', items: [accepted]}], nextCursor: null}

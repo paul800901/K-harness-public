@@ -11,7 +11,7 @@ const MODES = new Set(['regular', 'incognito']);
 const browserSessionTool = {
   name: 'browser_session',
   description:
-    'Select external Chrome mode and profileId before browser tools. Use browser_profiles to discover profile identities. A Chrome profile is NOT a Google account; verify the website account before account-specific work. Tabs are only the assistant-managed group, not all profile tabs. Multiple profiles require an explicit target; existing sessions stay pinned, without fallback. If the target profileId is listed but not connected, K opens exactly that profile minimized (also while Chrome runs other profiles) and waits for its own verified connection; an unknown profileId fails without opening another profile. With no profileId and nothing connected, K starts Chrome minimized. After a stop or a closed Chrome, call this again for a fresh connection; interrupted operations are not replayed.',
+    'Select external Chrome mode and profileId before browser tools. Use browser_profiles to discover profile identities. A Chrome profile is NOT a Google account; verify the website account before account-specific work. Tabs are only the assistant-managed group, not all profile tabs. Multiple profiles require an explicit target; existing sessions stay pinned, without fallback. If the target profileId is listed but not connected, K opens exactly that profile minimized (also while Chrome runs other profiles) and waits for its own verified connection; an unknown profileId fails without opening another profile. With no profileId and nothing connected, K starts Chrome minimized. After a stop or a closed Chrome, call this again for a fresh connection; interrupted operations are not replayed. K closes the tabs it opened for you when your turn ends, and at once on browser_close; do not close them only to tidy up. If the owner has to go on in the page (sign-in, verification, final confirmation, or they asked to keep it open) or the page must keep running (an upload or a download), pass keepOpen: true before your turn ends.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -20,6 +20,11 @@ const browserSessionTool = {
         type: 'string',
         pattern: '^[a-f0-9]{32}$',
         description: 'Stable local Chrome profile identity from browser_profiles.'
+      },
+      keepOpen: {
+        type: 'boolean',
+        description:
+          'Leave the tabs in this mode and profile for the owner when this turn ends. They stay until you use this mode and profile again in a later turn. With the mode already selected this changes nothing else.'
       }
     },
     required: ['mode'],
@@ -92,23 +97,38 @@ export async function createExternalBrowserGateway({
     inFlight = 0,
     dispatch = Promise.resolve();
   const token = randomBytes(32).toString('hex');
+  // The profile stays chosen for this conversation after its browser was closed.
   let selectedProfileId = null;
+  // Each mode and profile can be left for the owner independently. 'turn' was
+  // requested this turn. 'owner' lasts until the AI uses that connection again.
+  const keeps = new Map();
+  // A stop can still protect pages while a previous close waits for Chrome.
+  let stop = new AbortController(),
+    // The turn ended while a browser call still ran; what K opened closes after that call.
+    ending = false;
   const childKey = (mode, profileId) => (profileId ? `${mode}-${profileId}` : mode);
+  const currentKey = () => childKey(selected, selectedProfileId);
   const queue = fn => {
     const next = dispatch.then(fn, fn);
     dispatch = next.catch(() => {});
     return next;
   };
-  async function child(mode, profileId = null) {
+  async function child(mode, profileId = null, signal) {
     const key = childKey(mode, profileId);
-    if (children.has(key)) {
-      const existing = await children.get(key);
+    let leftTabs;
+    const previous = children.get(key);
+    if (previous) {
+      const existing = await previous;
       // A stopped or closed browser is replaced by a fresh connection when it is
-      // selected again; nothing that was interrupted is replayed.
-      if (!(await existing.getState()).recoveryRequired) return existing;
-      children.delete(key);
-      await existing.close().catch(() => {});
+      // selected again; nothing that was interrupted is replayed. What a cut-off
+      // call left open is closed together with the new tabs.
+      const state = await existing.getState();
+      signal?.throwIfAborted();
+      if (!state.recoveryRequired) return existing;
+      leftTabs = await existing.close({stopSignal: stop.signal}).catch(() => {});
     }
+    signal?.throwIfAborted();
+    if (closing || children.get(key) !== previous) throw Error('Browser session ended.');
     const opening = (async () => {
       const childDirectory = await makeDir(outputRoot, `external-${key}`),
         childProfile = await makeDir(profileRoot, `external-${key}`);
@@ -117,28 +137,102 @@ export async function createExternalBrowserGateway({
         profile: childProfile,
         ...(launchExternalContext
           ? {
-              launchContext: (...args) =>
-                launchExternalContext({mode, profileId, profile: childProfile, ...(args[1] ?? {})})
+              launchContext: async (...args) => {
+                const options = {mode, profileId, profile: childProfile, leftTabs, ...(args[1] ?? {})},
+                  context = await launchExternalContext(options);
+                // From now on this connection closes them, or reports them with its own.
+                leftTabs = undefined;
+                return context;
+              }
             }
           : {})
       });
+      const {close} = gateway;
+      gateway.close = async options => (await close(options)) ?? leftTabs;
       return gateway;
     })();
     children.set(key, opening);
     try {
       const value = await opening;
+      if (children.get(key) !== opening) throw Error('Browser session ended.');
       children.set(key, value);
       return value;
     } catch (error) {
-      if (children.get(key) === opening) children.delete(key);
+      if (children.get(key) === opening) {
+        if (previous) children.set(key, previous);
+        else children.delete(key);
+      }
       throw error;
     }
   }
+  // Closes one session and, unless they are left to the owner, the tabs K opened
+  // in it. Resolves to whether none of those may still be open.
+  async function endSession(key, leaveTabs = false, discardBlank = false) {
+    const item = children.get(key),
+      stopSignal = stop.signal;
+    children.delete(key);
+    const gateway = item.then ? await item : item;
+    const leftTabs = await gateway.close({leaveTabs, stopSignal, discardBlank});
+    if (leaveTabs || !leftTabs?.length) return true;
+    if (stopSignal.aborted || leftTabs.every(tab => tab.targetId === null)) return false;
+    // A cut-off call or a lost connection left them open, and the work went on.
+    const [mode, profileId = null] = key.split('-');
+    let context;
+    try {
+      context = await launchExternalContext({mode, profileId, leftTabs, timeoutMs: 8000});
+    } catch {
+      // No removal was sent. Keep the closed child and its tab references for the next connection.
+      if (!closing && !stopSignal.aborted && !children.has(key)) children.set(key, item);
+      return false;
+    }
+    return !(await context.close(stopSignal.aborted ? {leaveTabs: true, discardBlank: true} : {stopSignal}))?.length;
+  }
+  async function endSessions(keys, stopped = false) {
+    if (stopped || keys.includes(currentKey())) selected = null;
+    const ended = await Promise.allSettled(keys.map(key => endSession(key, stopped, stopped && !keeps.has(key))));
+    return ended.every(item => item.value === true);
+  }
+  /**
+   * The main AI's turn ended. Finished: K closes what it opened, unless the AI left it for the owner.
+   * Stopped by the owner: what is open is theirs for good.
+   */
+  function endTurn({finished}) {
+    if (!finished) {
+      // Not queued: it comes before the calls the stop cuts off, and before the room closes its browser.
+      ending = false;
+      stop.abort();
+      stop = new AbortController();
+      const stopped = endSessions([...children.keys()], true);
+      keeps.clear();
+      for (const controller of activeCalls.values()) controller.abort();
+      return stopped;
+    }
+    return queue(async () => {
+      if (inFlight) {
+        ending = true;
+        return;
+      }
+      ending = false;
+      for (const key of keeps.keys()) keeps.set(key, 'owner');
+      await endSessions([...children.keys()].filter(key => !keeps.has(key)));
+    });
+  }
+  // The AI really uses the browser (again), so what an earlier turn left to the owner is its work once more.
+  function use(keepOpen) {
+    const key = currentKey();
+    ending = false;
+    if (keepOpen === true) keeps.set(key, 'turn');
+    else if (keepOpen === false || keeps.get(key) === 'owner') keeps.delete(key);
+  }
+  const keepNote = () =>
+    keeps.has(currentKey())
+      ? '\nThe open tabs stay open for the owner when this turn ends.'
+      : '\nK closes the tabs opened here when this turn ends. If the owner has to go on in one, call browser_session again with keepOpen: true first.';
   // Where child() keeps this mode's screenshots, filename outputs and allowed uploads.
   const filesNote = (mode, profileId) =>
     `\nBrowser files directory for this mode: ${path.join(outputRoot, `external-${childKey(mode, profileId)}`)}\nScreenshots and filename outputs are saved there; relative ./ links in browser results point into it. Copy files there before browser_file_upload.`;
   function current() {
-    return selected ? children.get(childKey(selected, selectedProfileId)) : null;
+    return selected ? children.get(currentKey()) : null;
   }
   async function childInitialize(gateway, signal) {
     if (!outerInitialized || initializedChildren.has(gateway)) return;
@@ -221,7 +315,7 @@ export async function createExternalBrowserGateway({
           // A dormant regular child supplies the actual SDK schemas without
           // selecting a mode or opening Chrome. The model can then discover
           // the full tool surface before invoking browser_session.
-          const gateway = current() ?? (await child('regular'));
+          const gateway = current() ?? (await child('regular', null, controller.signal));
           await childInitialize(gateway, controller.signal);
           const proxied = await forward(gateway, reqMessage, controller.signal);
           const message = unpack(await proxied.text());
@@ -251,8 +345,7 @@ export async function createExternalBrowserGateway({
           }
         }
         if (reqMessage.method === 'tools/call' && reqMessage.params?.name === 'browser_session') {
-          const mode = reqMessage.params?.arguments?.mode;
-          const requestedProfileId = reqMessage.params?.arguments?.profileId;
+          const {mode, profileId: requestedProfileId, keepOpen} = reqMessage.params.arguments ?? {};
           if (!MODES.has(mode))
             return jsonResponse(rpcError(reqMessage.id, -32602, 'Choose mode regular or incognito.'));
           if (
@@ -262,27 +355,29 @@ export async function createExternalBrowserGateway({
               !/^[a-f0-9]{32}$/.test(requestedProfileId))
           )
             return jsonResponse(rpcError(reqMessage.id, -32602, 'Choose a valid profileId from browser_profiles.'));
+          if (![undefined, true, false].includes(keepOpen))
+            return jsonResponse(rpcError(reqMessage.id, -32602, 'keepOpen must be true or false.'));
           let targetProfileId = requestedProfileId ?? selectedProfileId;
-          const gateway = current();
-          if (gateway) {
-            const state = await gateway.getState();
-            if (inFlight || state.busy)
-              return jsonResponse(
-                toolError(reqMessage.id, 'Cannot switch browser mode while a browser operation is active.')
-              );
-            if (!state.recoveryRequired && mode === selected && targetProfileId === selectedProfileId)
-              return jsonResponse({
-                jsonrpc: '2.0',
-                id: reqMessage.id,
-                result: {
-                  content: [
-                    {
-                      type: 'text',
-                      text: `External Chrome ${mode} mode is already selected.${selectedProfileId ? ` profileId=${selectedProfileId}` : ''}${filesNote(mode, selectedProfileId)}`
-                    }
-                  ]
-                }
-              });
+          const state = await current()?.getState();
+          if (controller.signal.aborted) return jsonResponse(toolError(reqMessage.id, 'Browser selection cancelled.'));
+          if (state && (inFlight || state.busy))
+            return jsonResponse(
+              toolError(reqMessage.id, 'Cannot switch browser mode while a browser operation is active.')
+            );
+          if (state && !state.recoveryRequired && mode === selected && targetProfileId === selectedProfileId) {
+            use(keepOpen);
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: reqMessage.id,
+              result: {
+                content: [
+                  {
+                    type: 'text',
+                    text: `External Chrome ${mode} mode is already selected.${selectedProfileId ? ` profileId=${selectedProfileId}` : ''}${keepNote()}${filesNote(mode, selectedProfileId)}`
+                  }
+                ]
+              }
+            });
           }
           // A failed explicit selection must not leave the previous mode as
           // an implicit fallback target.
@@ -292,13 +387,32 @@ export async function createExternalBrowserGateway({
           try {
             if (listExternalProfiles) {
               let profiles = await listExternalProfiles();
-              if (startExternalBrowser && targetProfileId) {
+              controller.signal.throwIfAborted();
+              if (!targetProfileId && profiles.some(p => p.closing)) {
+                if (!startExternalBrowser || profiles.some(p => p.connected && !p.closing))
+                  throw Error('Use browser_profiles and specify profileId; no unique connected profile while a profile is closing.');
+                // A lone closing profile keeps the existing wait-and-recheck behavior.
+                await startExternalBrowser({signal: controller.signal});
+                controller.signal.throwIfAborted();
+                profiles = await listExternalProfiles();
+                controller.signal.throwIfAborted();
+                if (profiles.some(p => p.closing))
+                  throw Error('Use browser_profiles and specify profileId; no unique connected profile while a profile is closing.');
+              } else if (startExternalBrowser && targetProfileId) {
                 // A requested or pinned profile is opened itself, even while other
                 // profiles are connected; never another profile in its place.
                 const known = profiles.find(p => p.profileId === targetProfileId);
                 if (!known) throw Error('Unknown profileId; use browser_profiles. No other profile was opened.');
-                if (!known.connected)
+                if (!known.connected || known.closing) {
                   profiles = await startExternalBrowser({signal: controller.signal, profileId: targetProfileId});
+                  controller.signal.throwIfAborted();
+                  if (known.closing) {
+                    profiles = await listExternalProfiles();
+                    controller.signal.throwIfAborted();
+                    if (profiles.some(p => p.profileId === targetProfileId && p.closing))
+                      throw Error('The requested Chrome profile is still closing; no other profile was selected.');
+                  }
+                }
               } else if (startExternalBrowser && !profiles.some(p => p.connected))
                 // Nothing connected means K Chrome is not running: start it minimized
                 // rather than asking the owner to open it (owner decision 2026-10-18).
@@ -313,7 +427,8 @@ export async function createExternalBrowserGateway({
               if (!chosen || !chosen.modes.includes(mode))
                 throw Error('The requested Chrome profile or mode is unavailable.');
             }
-            target = await child(mode, targetProfileId);
+            target = await child(mode, targetProfileId, controller.signal);
+            controller.signal.throwIfAborted();
             await childInitialize(target, controller.signal);
             // Make browser_session mean an actually connected session, rather
             // than merely remembering a preference. This uses the SDK's
@@ -337,14 +452,17 @@ export async function createExternalBrowserGateway({
               (warm.result?.isError ? warm.result.content?.find(item => item.type === 'text')?.text : null);
             if (warm.error || warm.result?.isError)
               throw Error(detail || 'External browser session did not become ready.');
+            controller.signal.throwIfAborted();
           } catch (error) {
             selected = null;
             selectedProfileId = null;
-            if (target) {
-              await target.close().catch(() => {});
-              const key = childKey(mode, targetProfileId);
-              if (children.get(key) === target) children.delete(key);
-            }
+            // It stays among the children: pages still open are for the next connection or the end of the turn.
+            await target
+              ?.close({
+                leaveTabs: keeps.has(childKey(mode, targetProfileId)) || (controller.signal.aborted && !closing),
+                stopSignal: stop.signal
+              })
+              .catch(() => {});
             return jsonResponse(
               toolError(
                 reqMessage.id,
@@ -354,6 +472,7 @@ export async function createExternalBrowserGateway({
           }
           selected = mode;
           selectedProfileId = targetProfileId;
+          use(keepOpen);
           return jsonResponse({
             jsonrpc: '2.0',
             id: reqMessage.id,
@@ -361,7 +480,7 @@ export async function createExternalBrowserGateway({
               content: [
                 {
                   type: 'text',
-                  text: `Selected external Chrome ${mode} mode.${selectedProfileId ? ` profileId=${selectedProfileId}` : ''}${filesNote(mode, selectedProfileId)}`
+                  text: `Selected external Chrome ${mode} mode.${selectedProfileId ? ` profileId=${selectedProfileId}` : ''}${keepNote()}${filesNote(mode, selectedProfileId)}`
                 }
               ]
             }
@@ -376,7 +495,38 @@ export async function createExternalBrowserGateway({
             )
           );
         if (!gateway) return jsonResponse(rpcError(reqMessage.id, -32002, 'Select a browser mode first.'));
-        if (reqMessage.method === 'tools/call') inFlight++;
+        if (reqMessage.method === 'tools/call' && reqMessage.params?.name === 'browser_close') {
+          use(false);
+          const closed = await endSessions([currentKey()]);
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: reqMessage.id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: `This browser session ${closed ? 'and the tabs K opened in it are now closed' : 'is now closed, but K could not confirm that every tab it opened closed; one may still be open'}. Call browser_session again before using browser tools.`
+                }
+              ]
+            }
+          });
+        }
+        if (reqMessage.method === 'tools/call' && keeps.get(currentKey()) === 'owner') {
+          // Only a successful first tool call returns these tabs to the AI. A refusal, a
+          // cancellation or an unreadable reply leaves them with the owner.
+          const reply = await forward(gateway, reqMessage, controller.signal);
+          if (reply.ok) {
+            try {
+              const message = unpack(await reply.clone().text());
+              if (message.result && !message.result.isError && !controller.signal.aborted) use();
+            } catch {}
+          }
+          return reply;
+        }
+        if (reqMessage.method === 'tools/call') {
+          use();
+          inFlight++;
+        }
         return forward(
           gateway,
           reqMessage,
@@ -384,6 +534,7 @@ export async function createExternalBrowserGateway({
           reqMessage.method === 'tools/call'
             ? () => {
                 inFlight = Math.max(0, inFlight - 1);
+                if (ending) void endTurn({finished: true});
               }
             : undefined
         );
@@ -464,9 +615,13 @@ export async function createExternalBrowserGateway({
     if (closePromise) return closePromise;
     closing = true;
     closePromise = (async () => {
+      // Decide how to close each live session before cancelling the HTTP calls.
+      // Otherwise a cancellation leaves pages behind and forces a second connection.
+      const ended = Promise.allSettled([...children.keys()].map(key => endSession(key, keeps.has(key))));
+      for (const controller of activeCalls.values()) controller.abort();
       http.closeAllConnections();
       await new Promise(resolve => http.close(() => resolve()));
-      const values = await Promise.allSettled([...children.values()].map(async item => (await item).close()));
+      const values = await ended;
       const errors = values.filter(item => item.status === 'rejected').map(item => item.reason);
       if (errors.length) throw new AggregateError(errors, 'External browser shutdown was not confirmed.');
     })();
@@ -493,6 +648,7 @@ export async function createExternalBrowserGateway({
         ...(selectedProfileId ? {profileId: selectedProfileId} : {})
       };
     },
+    endTurn,
     close
   };
 }

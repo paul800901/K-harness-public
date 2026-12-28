@@ -19,7 +19,8 @@ export function createOwnerBrowserRegistry({vault, outputRoot, gatewayFactory, t
       throw Error('Browser directory cannot redirect through a link.');
     return target;
   }
-  function session() {
+  // A worker's browser belongs to the conversation it works for: `room` is that one's state.
+  function session(room) {
     let active = null,
       changing = false,
       closing = false,
@@ -43,7 +44,7 @@ export function createOwnerBrowserRegistry({vault, outputRoot, gatewayFactory, t
             throw Error('Invalid browser conversation identifier.');
           if (entries.has(conversationId))
             throw Error('Browser profile is already owned by another conversation connection.');
-          const entry = {key: conversationId, gateway: null};
+          const entry = {key: conversationId, room, gateway: null};
           active = entry;
           entries.set(entry.key, entry);
           sessions.add(controller);
@@ -98,6 +99,13 @@ export function createOwnerBrowserRegistry({vault, outputRoot, gatewayFactory, t
     };
     return controller;
   }
+  // The main AI's turn in this conversation ended; its gateway decides what stays open.
+  // The owner's stop ends the workers as well, and the pages those have open are theirs too.
+  async function endTurn(state, {finished}) {
+    const own = entries.get(state.browserAccess?.sessionKey),
+      ended = [...entries.values()].filter(entry => entry === own || (!finished && entry.room === state));
+    await Promise.all(ended.map(entry => entry.gateway?.endTurn({finished})));
+  }
   // Only the browser state is readable from K's UI; the AI drives the browser through MCP.
   async function request(_root, state, threadId, route) {
     if (route !== '/state') throw Error('Unsupported browser route.');
@@ -122,6 +130,7 @@ export function createOwnerBrowserRegistry({vault, outputRoot, gatewayFactory, t
   return {
     session,
     request,
+    endTurn,
     async close() {
       const results = await Promise.allSettled([...sessions].map(item => item.close()));
       const errors = results.filter(x => x.status === 'rejected').map(x => x.reason);

@@ -13,13 +13,18 @@
 # watched instead. Windows that already existed, already-minimized windows
 # (the assistant creates its own minimized) and other Chrome installations are
 # never touched, and the running Chrome is never closed or restarted.
+#
+# -StartPage is K's own page on this computer, which closes itself when K lets
+# go of it (k-chrome-page.mjs).
 param(
   [Parameter(Mandatory = $true)][string]$Chrome,
   [Parameter(Mandatory = $true)][string]$UserDataDir,
-  [string]$ProfileDirectory = ''
+  [string]$ProfileDirectory = '',
+  [string]$StartPage = 'about:blank'
 )
 $ErrorActionPreference = 'Stop'
 if ($ProfileDirectory -and $ProfileDirectory -cnotmatch '^(Default|Profile [1-9][0-9]{0,3})$') { exit 2 }
+if ($StartPage -cnotmatch '^(about:blank|http://127\.0\.0\.1:[0-9]{1,5}/[a-f0-9]{32})$') { exit 2 }
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -89,7 +94,7 @@ $before = @{}
 if ($running.Count) { foreach ($h in [KChrome.Win]::BrowserWindows([uint32[]]$running, $false)) { $before[$h.ToInt64()] = $true } }
 $arguments = @(('"--user-data-dir=' + $UserDataDir + '"'))
 if ($ProfileDirectory) { $arguments += ('"--profile-directory=' + $ProfileDirectory + '"') }
-$arguments += @('--enable-features=CDPScreenshotNewSurface', '--new-window', 'about:blank')
+$arguments += @('--enable-features=CDPScreenshotNewSurface', '--new-window', $StartPage)
 # The window the owner is using right before Chrome appears (never K Chrome's own).
 $previous = [KChrome.Win]::GetForegroundWindow()
 $browser = Start-Process -FilePath $Chrome -ArgumentList $arguments -PassThru

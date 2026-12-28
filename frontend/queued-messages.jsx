@@ -1,4 +1,5 @@
 import React, {useEffect, useState} from 'react';
+import {canInterjectGrok} from '../shared/grok-interjection.mjs';
 
 function QueuedMessage({item, threadId, busy, canSteer, action, request}) {
   const editing = item.status === 'editing',
@@ -76,7 +77,7 @@ function QueuedMessage({item, threadId, busy, canSteer, action, request}) {
             <button
               type="button"
               disabled={pending || item.status !== 'queued' || (busy && !canSteer)}
-              title={busy && !canSteer ? '此核心目前不支援執行中立即送入；訊息與附件保留排隊' : undefined}
+              title={busy && !canSteer ? '這則訊息目前無法插話，會保留在待送佇列' : undefined}
               onClick={() => perform('send-now')}
             >
               立即送入
@@ -111,7 +112,9 @@ export function QueuedMessages({state, action, request}) {
           item={item}
           threadId={state.threadId}
           busy={state.busy}
-          canSteer={!state.handingOff && state.capabilities?.steer !== false}
+          canSteer={!state.handingOff && state.capabilities?.steer !== false &&
+            (state.provider !== 'grok' || (canInterjectGrok(item) && !state.questions?.length &&
+              !state.goalPending && (!item.effort || item.effort === state.effort)))}
           action={action}
           request={request}
         />

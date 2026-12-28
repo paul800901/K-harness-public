@@ -1,7 +1,8 @@
-import test from 'node:test';
+import test, {afterEach} from 'node:test';
 import assert from 'node:assert/strict';
 import {WebSocket} from 'ws';
 import {once} from 'node:events';
+import {syncBuiltinESMExports} from 'node:module';
 import {createChromeExtensionContext} from '../src/chrome-extension-context.mjs';
 
 test('extension bridge requires exact extension origin and never silently changes mode', async () => {
@@ -260,35 +261,42 @@ test('timeout without status reports indicates no progress reported', async () =
   );
 });
 
-test('status connection requires matching origin and only allows a single connection', async () => {
+test('status connection requires matching origin and only allows a single connection', {timeout: 10000}, async t => {
+  // Finish all three real handshakes before expiring the bridge, even on a busy test host.
+  t.mock.timers.enable({apis: ['setTimeout']});
   const extensionId = 'g'.repeat(32);
-  let statusWs;
-  await assert.rejects(
-    createChromeExtensionContext({
-      mode: 'regular',
-      extensionId,
-      timeoutMs: 80,
-      protocolFactory: () => ({ready: async () => {}}),
-      openConnectPage: async url => {
-        const connectUrl = new URL(url);
-        const relayUrl = new URL(connectUrl.searchParams.get('mcpRelayUrl'));
-        const statusUrl = new URL(relayUrl);
-        statusUrl.pathname = statusUrl.pathname.replace('/extension/', '/status/');
+  let badOriginWs, statusWs, secondWs;
+  try {
+    await assert.rejects(
+      createChromeExtensionContext({
+        mode: 'regular',
+        extensionId,
+        timeoutMs: 80,
+        protocolFactory: () => ({ready: async () => {}}),
+        openConnectPage: async url => {
+          const connectUrl = new URL(url);
+          const relayUrl = new URL(connectUrl.searchParams.get('mcpRelayUrl'));
+          const statusUrl = new URL(relayUrl);
+          statusUrl.pathname = statusUrl.pathname.replace('/extension/', '/status/');
 
-        const badOriginWs = new WebSocket(statusUrl.href, {origin: 'https://untrusted.example'});
-        const [badErr] = await once(badOriginWs, 'error');
-        assert.match(badErr.message, /403/);
+          badOriginWs = new WebSocket(statusUrl.href, {origin: 'https://untrusted.example'});
+          await assert.rejects(once(badOriginWs, 'open'), /403/);
 
-        statusWs = new WebSocket(statusUrl.href, {origin: `chrome-extension://${extensionId}`});
-        await once(statusWs, 'open');
+          statusWs = new WebSocket(statusUrl.href, {origin: `chrome-extension://${extensionId}`});
+          await once(statusWs, 'open');
 
-        const secondWs = new WebSocket(statusUrl.href, {origin: `chrome-extension://${extensionId}`});
-        const [secondErr] = await once(secondWs, 'error');
-        assert.match(secondErr.message, /403/);
-      }
-    }),
-    /逾時/
-  );
+          secondWs = new WebSocket(statusUrl.href, {origin: `chrome-extension://${extensionId}`});
+          await assert.rejects(once(secondWs, 'open'), /403/);
+          t.mock.timers.tick(80);
+        }
+      }),
+      /逾時/
+    );
+  } finally {
+    for (const ws of [badOriginWs, statusWs, secondWs]) {
+      if (ws?.readyState === WebSocket.OPEN) ws.terminate();
+    }
+  }
 });
 
 test('a failing or closed status channel neither crashes K nor disconnects the bridge', async () => {
@@ -385,4 +393,440 @@ test('extension closing with reason includes reason in pending command errors', 
     return true;
   });
   await context.close();
+});
+
+// A connection a failed test leaves behind would keep the whole file running.
+const assistants = [];
+afterEach(() => assistants.splice(0).forEach(socket => socket.terminate()));
+
+// Chrome behind the assistant, as far as K can tell: tab 1 is the one K asked for, the tests add the rest.
+// `taken` names tabs another connection works in, `dialogs` the questions each page asks before it goes.
+async function chromeWithK({
+  onClosed,
+  onKPage,
+  onKPageRequest,
+  onRemove,
+  leftTabs,
+  openers = {},
+  taken = [],
+  dialogs = {},
+  answersRemove = true,
+  rejectKPage = false,
+  holdKPageReply = false,
+  deferHangUp = false,
+  detachFails = false
+} = {}) {
+  const extensionId = 'k'.repeat(32),
+    done = [],
+    told = [],
+    pages = [],
+    controlled = new Set(),
+    replies = new Map(),
+    asked = new Map();
+  let assistant,
+    ai,
+    lastTab = 100,
+    lastId = 0;
+  const event = (method, ...params) => assistant.send(JSON.stringify({method, params}));
+  const commands = {
+    async 'chrome.tabs.create'([{url}]) {
+      const id = ++lastTab;
+      if (/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]{32}$/.test(url)) {
+        onKPageRequest?.(url);
+        if (rejectKPage) {
+          done.push('K page refused');
+          throw Error('K page refused');
+        }
+        if (holdKPageReply) return new Promise(() => {});
+        const held = await fetch(`${url}/open`);
+        done.push('K page');
+        onKPage?.();
+        void held
+          .text()
+          .catch(() => {})
+          .then(() => done.push('K page gone'));
+      }
+      return {id, url};
+    },
+    async 'chrome.tabs.remove'([id]) {
+      onRemove?.(id);
+      if (!answersRemove) return new Promise(() => {});
+      for (const type of dialogs[id] ?? []) await ask(id, type);
+      done.push(id);
+      if (!controlled.delete(id)) return;
+      event('chrome.debugger.onDetach', {tabId: id}, 'target_closed');
+      if (!controlled.size) {
+        if (deferHangUp) setTimeout(() => assistant.close(1000, 'All controlled tabs detached'), 50).unref();
+        else assistant.close(1000, 'All controlled tabs detached');
+      }
+    },
+    async 'chrome.debugger.attach'([{tabId}]) {
+      if (taken.includes(tabId)) throw Error('Tab is already controlled');
+      await new Promise(resolve => setTimeout(resolve, 10));
+      controlled.add(tabId);
+    },
+    async 'chrome.debugger.sendCommand'([{tabId}, method, params]) {
+      if (method === 'Target.getTargetInfo') {
+        const openerId = openers[tabId] && `target-${openers[tabId]}`;
+        return {targetInfo: {targetId: `target-${tabId}`, openerId}};
+      }
+      // A page that hangs answers nothing.
+      if (method === 'Page.enable') return new Promise(() => {});
+      if (method === 'Page.handleJavaScriptDialog') asked.get(tabId)(params);
+    }
+  };
+  // The page of a tab opens a dialog; resolves to the answer.
+  const ask = (tabId, type) =>
+    new Promise(resolve => {
+      asked.set(tabId, ({accept}) => {
+        done.push(`${type} ${accept ? 'accepted' : 'dismissed'}`);
+        resolve();
+      });
+      event('chrome.debugger.onEvent', {tabId}, 'Page.javascriptDialogOpening', {type});
+    });
+  const context = await createChromeExtensionContext({
+    mode: 'regular',
+    extensionId,
+    onClosed,
+    leftTabs,
+    openConnectPage: async url => {
+      assistant = new WebSocket(new URL(url).searchParams.get('mcpRelayUrl'), {
+        origin: `chrome-extension://${extensionId}`
+      });
+      assistants.push(assistant);
+      assistant.on('message', async data => {
+        const {id, method, params} = JSON.parse(data);
+        const reply = await Promise.resolve(commands[method]?.(params)).then(
+          (result = {}) => ({id, result}),
+          error => ({id, error: error.message})
+        );
+        if (assistant.readyState === WebSocket.OPEN) assistant.send(JSON.stringify(reply));
+      });
+      await once(assistant, 'open');
+      event('chrome.tabs.onCreated', {id: 1, groupId: -1, url: 'about:blank'});
+      event('extension.initialized');
+    },
+    connectBrowser: async (endpoint, {headers}) => {
+      ai = new WebSocket(endpoint, {headers});
+      ai.on('message', data => {
+        const {id, result, method, params} = JSON.parse(data);
+        if (method) told.push({method, params});
+        replies.get(id)?.(result);
+      });
+      await once(ai, 'open');
+      const close = async () => {
+        ai.close();
+        if (detachFails) throw Error('the browser is gone');
+      };
+      return {on() {}, contexts: () => [{pages: () => pages}], close};
+    }
+  });
+  // What Playwright sends for the AI, for example to open or close a tab.
+  const command = (method, params) =>
+    new Promise(resolve => {
+      replies.set(++lastId, resolve);
+      ai.send(JSON.stringify({id: lastId, method, params}));
+    });
+  await command('Target.setAutoAttach', {});
+  return {
+    context,
+    done,
+    told,
+    pages,
+    event,
+    ask,
+    command,
+    page: (url, empty = true) => pages.push({url: () => url, evaluate: async () => empty}),
+    hangUp: () => assistant.close(1000, 'All controlled tabs detached'),
+    die: () => assistant.terminate()
+  };
+}
+
+const tabRef = id => ({id, targetId: `target-${id}`});
+
+test('a popup belongs to the page that opened it, not the foreground tab named by Chrome', async () => {
+  const chrome = await chromeWithK({openers: {2: 1, 3: 5}});
+  chrome.event('chrome.tabs.onCreated', {id: 5, groupId: 7, url: 'https://owner.invalid/'});
+  chrome.event('chrome.tabs.onCreated', {id: 2, openerTabId: 5, groupId: 7, url: ''});
+  chrome.event('chrome.tabs.onCreated', {id: 3, openerTabId: 1, groupId: 7, url: ''});
+  await waitFor(() => chrome.told.some(({params}) => params.targetInfo?.targetId === 'target-3'), 'popup unknown');
+  await chrome.context.close();
+  await waitFor(() => chrome.done.includes('K page gone'), 'K left its own page open');
+  assert.deepEqual(chrome.done, ['K page', 1, 2, 'K page gone']);
+});
+
+test('popups in their own window with a pending URL still need a matching CDP opener', async () => {
+  const chrome = await chromeWithK({openers: {2: 1, 3: 5, 4: 1}});
+  for (const id of [2, 3, 4]) {
+    chrome.event('chrome.tabs.onCreated', {
+      id,
+      groupId: -1,
+      openerTabId: 1,
+      url: '',
+      pendingUrl: id === 4 ? 'chrome://newtab/' : 'https://example.invalid/popup'
+    });
+  }
+  await waitFor(() => chrome.told.some(({params}) => params.targetInfo?.targetId === 'target-4'), 'missing target');
+  await chrome.context.close();
+  await waitFor(() => chrome.done.includes('K page gone'), 'K left its own page open');
+  assert.deepEqual(chrome.done, ['K page', 1, 2, 'K page gone']);
+});
+
+test('a stop while K holds the window prevents both taking over and removing pages', async () => {
+  const stop = new AbortController();
+  const chrome = await chromeWithK({leftTabs: [tabRef(41)], onKPage: () => stop.abort()});
+  const left = await chrome.context.close({stopSignal: stop.signal});
+  await waitFor(() => chrome.done.includes('K page gone'), 'K left its own page open');
+  assert.deepEqual(chrome.done, ['K page', 'K page gone']);
+  assert.deepEqual(left, [tabRef(41), tabRef(1)]);
+});
+
+test('a stopped cleanup or a rejected auxiliary page does not wait for an unopened page', async () => {
+  for (const scenario of ['already stopped', 'page rejected']) {
+    const chrome = await chromeWithK({rejectKPage: scenario === 'page rejected'});
+    const options = scenario === 'already stopped' ? {stopSignal: AbortSignal.abort()} : {};
+    const closing = chrome.context.close(options);
+    let timer;
+    try {
+      const quick = await Promise.race([
+        closing.then(() => true),
+        new Promise(resolve => (timer = setTimeout(() => resolve(false), 2000)).unref())
+      ]);
+      assert.equal(quick, true, scenario);
+    } finally { clearTimeout(timer); }
+    if (scenario === 'page rejected') assert.ok(chrome.done.includes('K page refused'));
+    else assert.ok(!chrome.done.includes('K page'));
+  }
+});
+
+test('a sent auxiliary-page request with no reply remains available for a late open', {timeout: 10000}, async () => {
+  const pageRequested = Promise.withResolvers(), disconnected = Promise.withResolvers();
+  const chrome = await chromeWithK({
+    holdKPageReply: true,
+    onKPageRequest: pageRequested.resolve,
+    onClosed: disconnected.resolve
+  });
+  const closing = chrome.context.close();
+  const url = await pageRequested.promise;
+  chrome.die();
+  await disconnected.promise;
+  const held = await fetch(`${url}/open`);
+  await closing;
+  await held.text().catch(() => {});
+});
+
+test('only a close that may remove tabs marks the profile as closing', async () => {
+  for (const options of [{leaveTabs: true}, {leaveTabs: true, discardBlank: true}, {}]) {
+    let outcome;
+    const chrome = await chromeWithK({onClosed: result => (outcome = result)});
+    chrome.page('https://example.invalid/');
+    await chrome.context.close(options);
+    assert.deepEqual(outcome, {mayCloseWindow: !options.leaveTabs});
+  }
+});
+
+test('a previous tab removal does not turn a later keep into a window close', async () => {
+  let outcome;
+  const chrome = await chromeWithK({onClosed: result => (outcome = result)});
+  const {targetId} = await chrome.command('Target.createTarget', {url: 'https://example.invalid/'});
+  assert.deepEqual(await chrome.command('Target.closeTarget', {targetId}), {success: true});
+  await chrome.context.close({leaveTabs: true});
+  assert.deepEqual(outcome, {mayCloseWindow: false});
+});
+
+test('a sent removal whose connection drops can still close the window', {timeout: 10000}, async () => {
+  const removed = Promise.withResolvers(), disconnected = Promise.withResolvers();
+  const chrome = await chromeWithK({
+    answersRemove: false,
+    onRemove: removed.resolve,
+    onClosed: disconnected.resolve
+  });
+  const closing = chrome.context.close();
+  await removed.promise;
+  chrome.die();
+  assert.deepEqual(await disconnected.promise, {mayCloseWindow: true});
+  await closing;
+});
+
+test('closing the last own tab still marks a later connection hang-up as a possible window close', {timeout: 10000}, async () => {
+  const disconnected = Promise.withResolvers();
+  const chrome = await chromeWithK({deferHangUp: true, onClosed: disconnected.resolve});
+  assert.deepEqual(await chrome.command('Target.closeTarget', {targetId: 'target-1'}), {success: true});
+  assert.deepEqual(await disconnected.promise, {mayCloseWindow: true});
+  await chrome.context.close();
+});
+
+test('closing K closes the tabs it opened and their popups, never a tab of the owner', async () => {
+  const chrome = await chromeWithK({openers: {2: 1, 3: 2, 6: 1}});
+  chrome.page('https://example.invalid/');
+  const {targetId} = await chrome.command('Target.createTarget', {url: 'https://example.invalid/'});
+  assert.equal(targetId, 'target-101');
+  // A link or script of K's page opened these: in K's group, or in a window of its own.
+  chrome.event('chrome.tabs.onCreated', {id: 2, openerTabId: 1, groupId: 7, url: '', pendingUrl: 'https://a.invalid/'});
+  chrome.event('chrome.tabs.onCreated', {id: 3, openerTabId: 2, groupId: -1, url: ''});
+  // The owner opened this one (Ctrl+T) while K's tab was the visible one, and later gave it to K to work in.
+  chrome.event('chrome.tabs.onCreated', {id: 4, openerTabId: 1, groupId: -1, url: '', pendingUrl: 'chrome://newtab/'});
+  chrome.event('chrome.tabs.onCreated', {id: 4, openerTabId: 1, groupId: 7, url: 'https://owner.invalid/'});
+  // So did they with this one, and they took over that one.
+  chrome.event('chrome.tabs.onCreated', {id: 5, groupId: 7, url: 'https://owner.invalid/'});
+  chrome.event('chrome.tabs.onCreated', {id: 6, openerTabId: 1, groupId: 7, url: ''});
+  chrome.event('chrome.debugger.onDetach', {tabId: 6}, 'target_closed');
+  // K's own tab was only let go for a moment, as Chrome does when a page moves to another process.
+  chrome.event('chrome.debugger.onDetach', {tabId: 101}, 'target_closed');
+  chrome.event('chrome.tabs.onCreated', {id: 101, groupId: 7, url: 'https://example.invalid/next'}, 'reattached');
+  // Some events carry no details.
+  chrome.event('chrome.debugger.onEvent', {tabId: 1}, 'Runtime.executionContextsCleared', null);
+  await waitFor(() => chrome.told.some(({params}) => params?.targetInfo?.targetId === 'target-3'), 'popup unknown');
+  await chrome.context.close();
+  await waitFor(() => chrome.done.includes('K page gone'), 'K left its own page open');
+  assert.equal(chrome.done[0], 'K page', 'the window is held before its last tab closes');
+  assert.deepEqual(chrome.done.slice(1, -1).sort(), [1, 101, 2, 3].sort());
+});
+
+test('a tab the owner took over stays theirs even if they put it back immediately', async () => {
+  const chrome = await chromeWithK({openers: {2: 1, 3: 1, 4: 2}});
+  for (const id of [2, 3]) {
+    chrome.event('chrome.tabs.onCreated', {id, openerTabId: 1, groupId: 7, url: ''});
+    await waitFor(
+      () => chrome.told.some(({params}) => params.targetInfo?.targetId === `target-${id}`),
+      'popup unknown'
+    );
+    chrome.event('chrome.debugger.onDetach', {tabId: id}, 'target_closed');
+  }
+  for (const id of [2, 3])
+    chrome.event('chrome.tabs.onCreated', {id, openerTabId: 1, groupId: 7, url: 'https://example.invalid/'});
+  // What the page they gave back opens is theirs as well.
+  chrome.event('chrome.tabs.onCreated', {id: 4, openerTabId: 2, groupId: 7, url: ''});
+  // Told to close one of them, the AI still can.
+  while (!(await chrome.command('Target.closeTarget', {targetId: 'target-3'})).success);
+  await chrome.context.close();
+  await waitFor(() => chrome.done.includes('K page gone'), 'K left its own page open');
+  assert.deepEqual(chrome.done, [3, 'K page', 1, 'K page gone']);
+});
+
+test('a tab the owner takes over while K closes its tabs stays open', async () => {
+  const chrome = await chromeWithK({
+    openers: {2: 1},
+    onKPage: () => chrome.event('chrome.debugger.onDetach', {tabId: 2}, 'target_closed')
+  });
+  chrome.event('chrome.tabs.onCreated', {id: 2, openerTabId: 1, groupId: 7, url: ''});
+  await waitFor(() => chrome.told.some(({params}) => params.targetInfo?.targetId === 'target-2'), 'popup unknown');
+  await chrome.context.close();
+  await waitFor(() => chrome.done.includes('K page gone'), 'K left its own page open');
+  assert.deepEqual(chrome.done, ['K page', 1, 'K page gone']);
+});
+
+test('an explicit keep leaves every page open and a stop discards only an unused startup tab', async () => {
+  for (const [url, empty, discardBlank] of [
+    ['https://accounts.example.invalid/signin', true, true],
+    ['about:blank', true, false],
+    ['about:blank', false, true]
+  ]) {
+    const chrome = await chromeWithK({detachFails: true});
+    chrome.page(url, empty);
+    assert.deepEqual(await chrome.context.close({leaveTabs: true, discardBlank}), [tabRef(1)], url);
+    assert.deepEqual(chrome.done, [], url);
+  }
+  // Stopped before the AI opened anything in the later connection: only its blank tab is of no use.
+  const stopped = await chromeWithK({leftTabs: [tabRef(41)]});
+  stopped.page('about:blank');
+  assert.deepEqual(await stopped.context.close({leaveTabs: true, discardBlank: true}), [tabRef(41)]);
+  await waitFor(() => stopped.done.includes('K page gone'), 'K left its own page open');
+  assert.deepEqual(stopped.done, ['K page', 1, 'K page gone']);
+});
+
+test('a failed attach stays unconfirmed, a reused ID is not closed and only the matching tab is removed', async () => {
+  // Another conversation works in tab 42 by now.
+  const later = await chromeWithK({
+    leftTabs: [tabRef(41), tabRef(42), {id: 43, targetId: 'prior-session'}],
+    taken: [42]
+  });
+  later.page('https://example.invalid/');
+  assert.deepEqual(await later.context.close(), [{id: 42, targetId: null}]);
+  await waitFor(() => later.done.includes('K page gone'), 'K left its own page open');
+  assert.deepEqual(later.done.slice(1, -1).sort(), [1, 41]);
+});
+
+test('K holds the window only while its last tab closes, also when the AI closes that tab itself', async () => {
+  const chrome = await chromeWithK();
+  chrome.page('https://example.invalid/');
+  const {targetId} = await chrome.command('Target.createTarget', {url: 'https://example.invalid/'});
+  // The owner gave K this tab, and the AI is told to close it.
+  chrome.event('chrome.tabs.onCreated', {id: 5, groupId: 7, url: 'https://owner.invalid/'});
+  while (!(await chrome.command('Target.closeTarget', {targetId: 'target-5'})).success);
+  assert.deepEqual(await chrome.command('Target.closeTarget', {targetId}), {success: true});
+  assert.deepEqual(chrome.done, [5, 101], 'another tab of K still holds the window');
+  void chrome.command('Target.closeTarget', {targetId: 'target-1'});
+  await waitFor(() => chrome.done.includes('K page gone'), 'K left its own page open');
+  assert.deepEqual(chrome.done.splice(0), [5, 101, 'K page', 1, 'K page gone']);
+  await chrome.context.close();
+  assert.deepEqual(chrome.done, [], 'nothing is left to close');
+});
+
+test('a page of K asking "Leave this page?" is left, and its other questions are declined', async () => {
+  const chrome = await chromeWithK({
+    leftTabs: [tabRef(41)],
+    dialogs: {1: ['confirm', 'beforeunload'], 41: ['beforeunload']},
+    // The owner gave K tab 5 to work in: only they answer what it asks.
+    onKPage: () => void chrome.ask(5, 'beforeunload')
+  });
+  chrome.page('https://example.invalid/form');
+  chrome.event('chrome.tabs.onCreated', {id: 5, groupId: 7, url: 'https://owner.invalid/'});
+  // The AI itself answers what a page asks while it works there.
+  void chrome.ask(1, 'prompt');
+  await waitFor(() => chrome.told.some(({params}) => params.targetInfo?.targetId === 'target-5'), 'tab 5 is unknown');
+  await chrome.context.close();
+  await waitFor(() => chrome.done.includes('K page gone'), 'K left its own page open');
+  // Playwright would answer a question K has answered once more, and nobody would handle that error.
+  assert.deepEqual(
+    chrome.told.filter(({method}) => method === 'Page.javascriptDialogOpening').map(({params}) => params.type),
+    ['prompt', 'beforeunload'],
+    'only what the AI or the owner answers'
+  );
+  assert.deepEqual(
+    chrome.done.slice(1, -1).sort(),
+    [1, 41, 'beforeunload accepted', 'beforeunload accepted', 'confirm dismissed'].sort()
+  );
+});
+
+test('a tab that never closes does not keep K waiting', async t => {
+  const chrome = await chromeWithK({answersRemove: false});
+  chrome.page('https://example.invalid/');
+  t.mock.timers.enable({apis: ['setTimeout']});
+  syncBuiltinESMExports();
+  try {
+    let closed = false;
+    const closing = chrome.context.close().then(left => {
+      closed = true;
+      return left;
+    });
+    while (!chrome.done.includes('K page')) await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(2999);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(closed, false);
+    t.mock.timers.tick(1);
+    assert.deepEqual(await closing, [{id: 1, targetId: null}]);
+  } finally {
+    t.mock.timers.reset();
+    syncBuiltinESMExports();
+  }
+});
+
+test('the end of the connection is reported once, whoever ended it', async () => {
+  for (const [end, left] of [
+    ['close', []],
+    ['hangUp', [tabRef(1)]],
+    // A dropped connection alone cannot tell us whether Chrome itself died.
+    ['die', [tabRef(1)]]
+  ]) {
+    let reported = 0;
+    const chrome = await chromeWithK({onClosed: () => reported++});
+    chrome.page('https://example.invalid/');
+    await (chrome[end] ?? chrome.context[end])();
+    await waitFor(() => reported, 'the end was not reported');
+    const began = Date.now();
+    assert.deepEqual(await chrome.context.close(), left, end);
+    assert.equal(reported, 1, end);
+    assert.ok(Date.now() - began < 2000, 'a Chrome that is gone is not waited for');
+  }
 });

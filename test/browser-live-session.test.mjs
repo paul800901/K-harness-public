@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp, readFile, readdir, writeFile} from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 import {createBrowserLiveSession} from '../src/browser-live-session.mjs';
+import {scratchBase} from './scratch.mjs';
 
 function fakeContext() {
   const listeners = {};
@@ -58,7 +58,7 @@ async function until(read, predicate) {
 }
 
 test('externally owned contexts do not probe browser processes or prepare local download history', async () => {
-  const profile = await mkdtemp(path.join(os.tmpdir(), 'k-external-no-probe-'));
+  const profile = await mkdtemp(path.join(scratchBase, 'k-external-no-probe-'));
   const original = childProcess.execFile;
   let calls = 0;
   childProcess.execFile = (...args) => {
@@ -84,7 +84,7 @@ test('externally owned contexts do not probe browser processes or prepare local 
 });
 
 test('the MCP reload capability uses Playwright reload on the indexed existing page', async () => {
-  const profile = await mkdtemp(path.join(os.tmpdir(), 'k-live-browser-reload-'));
+  const profile = await mkdtemp(path.join(scratchBase, 'k-live-browser-reload-'));
   const context = fakeContext();
   context._pages.push(fakePage(), fakePage());
   const session = await createBrowserLiveSession(profile, {launchContext: async () => context});
@@ -103,7 +103,7 @@ test('the MCP reload capability uses Playwright reload on the indexed existing p
 });
 
 test('native download events are saved under UUID directories inside the session output only', async () => {
-  const profile = await mkdtemp(path.join(os.tmpdir(), 'k-live-browser-download-'));
+  const profile = await mkdtemp(path.join(scratchBase, 'k-live-browser-download-'));
   const downloadDirectory = path.join(profile, 'output', 'downloads');
   const upstreamTarget = path.join(path.dirname(downloadDirectory), 'probe.txt');
   const context = fakeContext();
@@ -154,7 +154,7 @@ test('native download events are saved under UUID directories inside the session
 });
 
 test('a failed download does not close the browser or block later AI work', async () => {
-  const profile = await mkdtemp(path.join(os.tmpdir(), 'k-live-download-failure-'));
+  const profile = await mkdtemp(path.join(scratchBase, 'k-live-download-failure-'));
   const context = fakeContext();
   context._pages.push(fakePage());
   let closed = false;
@@ -190,7 +190,7 @@ test('a failed download does not close the browser or block later AI work', asyn
 });
 
 test('unexpected browser close fails closed for AI work and reports recovery', async () => {
-  const profile = await mkdtemp(path.join(os.tmpdir(), 'k-live-browser-close-'));
+  const profile = await mkdtemp(path.join(scratchBase, 'k-live-browser-close-'));
   const context = fakeContext();
   const session = await createBrowserLiveSession(profile, {launchContext: async () => context});
   try {
@@ -206,7 +206,7 @@ test('unexpected browser close fails closed for AI work and reports recovery', a
 });
 
 test('fail-closed makes the session unavailable at once and releases busy only after browser close', async () => {
-  const profile = await mkdtemp(path.join(os.tmpdir(), 'k-live-browser-cancel-'));
+  const profile = await mkdtemp(path.join(scratchBase, 'k-live-browser-cancel-'));
   let finishClose;
   const closeGate = new Promise(resolve => (finishClose = resolve));
   const context = fakeContext();
@@ -234,4 +234,63 @@ test('fail-closed makes the session unavailable at once and releases busy only a
     finishClose();
     await session.close();
   }
+});
+
+test('closing passes on whether the open tabs are left, tells which ones were, and closes the browser once', async () => {
+  for (const [options, expected] of [
+    [undefined, {leaveTabs: false}],
+    [{leaveTabs: true}, {leaveTabs: true}]
+  ]) {
+    const profile = await mkdtemp(path.join(scratchBase, 'k-live-browser-leave-')),
+      context = fakeContext(),
+      closes = [];
+    context.close = async options => {
+      closes.push(options);
+      return options.leaveTabs ? [41] : [];
+    };
+    const session = await createBrowserLiveSession(profile, {launchContext: async () => context});
+    await session.contextGetter();
+    await session.failClosed(options);
+    assert.deepEqual(await session.close(), expected.leaveTabs ? [41] : []);
+    assert.deepEqual(closes, [expected]);
+  }
+});
+
+test('a session closed while its browser still opens closes it the same way once it is there', async () => {
+  const profile = await mkdtemp(path.join(scratchBase, 'k-live-browser-late-')),
+    context = fakeContext(),
+    closes = [],
+    opening = Promise.withResolvers(),
+    asked = Promise.withResolvers();
+  context.close = async options => {
+    closes.push(options);
+    return [41];
+  };
+  const session = await createBrowserLiveSession(profile, {
+    launchContext: () => {
+      asked.resolve();
+      return opening.promise;
+    }
+  });
+  const using = assert.rejects(session.contextGetter(), /unavailable/);
+  await asked.promise;
+  const closing = session.failClosed({leaveTabs: true});
+  opening.resolve(context);
+  await using;
+  assert.deepEqual(await closing, [41]);
+  assert.deepEqual(closes, [{leaveTabs: true}]);
+});
+
+test('a failed close remains unconfirmed without repeating it', async () => {
+  const context = fakeContext();
+  let attempts = 0;
+  context.close = async () => {
+    attempts++;
+    throw Error('not closed');
+  };
+  const session = await createBrowserLiveSession(scratchBase, {launchContext: async () => context});
+  await session.contextGetter();
+  await assert.rejects(session.close(), /not closed/);
+  await assert.rejects(session.close(), /not closed/);
+  assert.equal(attempts, 1);
 });

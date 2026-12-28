@@ -68,6 +68,7 @@ export function createAcpWorker(
         output = '',
         turnOutput = '';
       const denied = [];
+      const toolErrors = [];
       const decide = async params => {
         const toolCall = params.toolCall ?? {},
           options = params.options ?? [];
@@ -97,6 +98,8 @@ export function createAcpWorker(
           // DSH names its edit tools instead of marking them as edits.
           const known = edits.get(value.toolCallId) ?? {edit: false, names: new Set()};
           known.title ??= value.title;
+          const issue = profile.sandboxIssue?.(known.title, value, accessMode);
+          if (issue && toolErrors.length < 20) toolErrors.push({tool: known.title, error: issue});
           if (value.kind === 'edit' || profile.editTools?.includes(value.title)) known.edit = true;
           for (const name of targets(value)) known.names.add(name);
           edits.set(value.toolCallId, known);
@@ -141,6 +144,7 @@ export function createAcpWorker(
         output,
         outputFiles: [...files],
         outputFilesNote: ACP_OUTPUT_FILES_NOTE,
+        ...(toolErrors.length ? {toolErrors} : {}),
         ...(denied.length ? {deniedTools: denied} : {}),
         ...(sessionId ? {nativeSessionId: sessionId} : {})
       });
@@ -182,7 +186,12 @@ export function createAcpWorker(
               : '只能編輯指定工作區內檔案；命令與工作區外寫入會被 K 拒絕。',
           'danger-full-access': '完整存取：可在任務範圍內讀寫與執行命令。'
         }[accessMode];
-        const rules = `你是 K HARNESS 的 ${label} 子代理。不再派工、不改變登入或計費。${restriction}\n${WORKER_SERVICE_RULE}\n${commonMemoryReference(root)}`;
+        const rules = [
+          `你是 K HARNESS 的 ${label} 子代理。不再派工、不改變登入或計費。${restriction}`,
+          profile.sandboxGuidance?.[accessMode],
+          WORKER_SERVICE_RULE,
+          commonMemoryReference(root)
+        ].filter(Boolean).join('\n');
         const created = await guarded(
           agent.request('session/new', {
             cwd: workspace,
@@ -251,6 +260,7 @@ export function createAcpWorker(
           outputFiles: [...files],
           outputFilesNote: ACP_OUTPUT_FILES_NOTE,
           acceptance: 'not-reviewed',
+          ...(toolErrors.length ? {toolErrors} : {}),
           ...(denied.length ? {deniedTools: denied} : {}),
           ...(!cancelled && !['end_turn', 'max_turn_requests'].includes(result?.stopReason)
             ? {
@@ -275,9 +285,7 @@ export function createAcpWorker(
           return {
             status: 'cancelled',
             settled: true,
-            output,
-            outputFiles: [...files],
-            outputFilesNote: ACP_OUTPUT_FILES_NOTE,
+            ...evidence(),
             acceptance: 'not-reviewed'
           };
         throw Object.assign(error, {workerResult: evidence()});

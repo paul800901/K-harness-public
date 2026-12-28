@@ -152,12 +152,53 @@ try {
   const result = await page.evaluate(() => window.pickerResult);
   assert.equal(result.model, 'grok-4.7');
   assert.equal(result.accessMode, 'workspace-write');
+  await page.evaluate(async () => {
+    const [react, {QueuedMessages}] = await Promise.all([
+      import('/@id/react'), import('/queued-messages.jsx')
+    ]);
+    const {createElement: h} = react.default ?? react;
+    const rows = [
+      {id: 'plain', text: '一般文字', status: 'queued'},
+      {id: 'attachment', text: '附件', attachmentIds: ['image'], status: 'queued'},
+      {id: 'command', text: '/web 查詢', status: 'queued'},
+      {id: 'large', text: '中'.repeat(8334), status: 'queued'},
+      {id: 'schedule', text: '排程', source: 'schedule', status: 'queued'},
+      {id: 'effort', text: '不同推理', effort: 'high', status: 'queued'},
+      {id: 'uncertain', text: '結果未明', status: 'uncertain'}
+    ];
+    window.queueRequests = [];
+    window.renderGrokQueue = (changes = {}) => window.pickerRoot.render(h(QueuedMessages, {
+      state: {provider: 'grok', threadId: 'grok-test', busy: true, effort: 'low', questions: [],
+        capabilities: {steer: true}, queuedMessages: rows, ...changes},
+      action: operation => operation(),
+      request: async (route, data) => { window.queueRequests.push({route, data}); }
+    }));
+    window.renderGrokQueue();
+  });
+  const queued = page.locator('.queued-message');
+  await queued.first().waitFor();
+  for (let index = 0; index < 7; index++) {
+    const button = queued.nth(index).getByRole('button', {name: '立即送入'});
+    assert.equal(await button.isDisabled(), index !== 0);
+  }
+  await queued.first().getByRole('button', {name: '立即送入'}).click();
+  await page.waitForFunction(() => window.queueRequests.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.queueRequests), [
+    {route: 'queue', data: {id: 'plain', action: 'send-now'}}
+  ]);
+  await page.evaluate(() => window.renderGrokQueue({questions: [{id: 'approval'}]}));
+  await page.waitForFunction(() => document.querySelector('.queued-message button:nth-of-type(2)')?.disabled);
+  assert.equal(await queued.first().getByRole('button', {name: '立即送入'}).isDisabled(), true);
+  await page.evaluate(() => window.renderGrokQueue({busy: false}));
+  await page.waitForFunction(() => !document.querySelector('.queued-message button:nth-of-type(2)')?.disabled);
+  assert.equal(await queued.nth(1).getByRole('button', {name: '立即送入'}).isDisabled(), false);
   console.log(
     JSON.stringify({
       passed: true,
       checks: [
         'Grok provider tab between Gemini and self-hosted',
         'Grok models from the native catalog',
+        'Grok queue allows ordinary live text and retains unsupported or uncertain input',
         'Grok permission menu without auto-review; default full access as for other cores',
         'Grok main offers GPT / Gemini / Grok K workers',
         'account row shows plan and core version; signed-in login button disabled'

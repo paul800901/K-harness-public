@@ -1,3 +1,4 @@
+import {canInterjectGrok} from '../shared/grok-interjection.mjs';
 import {ComponentPicker, componentNames} from './component-picker.jsx';
 import {ComponentContext, useComponentEnabled} from './component-context.jsx';
 import {roomComponentOf, selectionAllows, visibleProviders} from '../shared/components.mjs';
@@ -340,6 +341,7 @@ const ChatView = React.memo(function ChatView({
     state.followUpMode === 'steer' &&
     state.status === 'working' &&
     capabilities.steer !== false &&
+    (provider !== 'grok' || canInterjectGrok({text: formatResponseAnnotations(draftText, responseQuotes), attachmentIds: uploads})) &&
     !(state.queuePaused && state.queuedMessages?.length) &&
     !state.goalPending &&
     !state.questions?.length
@@ -1076,6 +1078,16 @@ const ChatView = React.memo(function ChatView({
                 </div>
               </ComposerPrimitive.Root>
             </>
+            {(voice.stopWaiting || voice.received) && (
+              <div className="composer-note">
+                <span role="status">{voice.received ? '電腦已收到錄音，等候轉錄結果。' : '尚未確認電腦收到錄音，可繼續等候。'}</span>
+                {voice.stopWaiting && (
+                  <button type="button" className="voice-retry-btn" onClick={voice.stopWaiting}>
+                    停止等待並保留錄音
+                  </button>
+                )}
+              </div>
+            )}
             {(voice.notice || state.workerConnection === 'failed' || voice.canRetry) && (
               <div className="composer-note">
                 <span role="status">
@@ -1651,10 +1663,11 @@ function App() {
   }, [theme]);
 
   // `replacing` is a failed card being retried: it is swapped for the new upload only once the upload starts.
-  const upload = async (files, replacing) => {
+  const upload = useCallback(async (files, replacing, sourceThread) => {
     if (!files.length) return;
+    if (sourceThread && (sourceThread !== state.threadId || sourceThread !== stateRef.current.threadId)) return false;
     // The phone picker may return before SSE resumes; HTTP validates the upload.
-    if (!state.threadId || busy || ['connecting', 'offline', 'error', 'uncertain', 'stopping'].includes(state.status)) {
+    if (!state.threadId || busy || ['connecting', 'offline', 'error', 'uncertain', 'stopping'].includes(stateRef.current.status)) {
       setError('請先連線並開啟對話後加入附件。');
       return;
     }
@@ -1691,7 +1704,8 @@ function App() {
         if (!abortController.signal.aborted && stateRef.current.threadId === threadId) setError(message);
       }
     }
-  };
+    return true;
+  }, [state.threadId, busy]);
   // Any switch of the shown chat leaves the schedule page; open() also covers re-picking the same chat.
   useEffect(() => setPage('chat'), [state.threadId]);
   const open = async s => {
@@ -2037,6 +2051,7 @@ function App() {
   const transcript = useMemo(
     () => ({
       state: transcriptState,
+      upload,
       preview,
       revealFile,
       modelName,
@@ -2051,6 +2066,7 @@ function App() {
     }),
     [
       transcriptState,
+      upload,
       preview,
       revealFile,
       modelName,
@@ -2371,7 +2387,9 @@ function App() {
                           {compactionLabel(state.progress)}
                         </span>
                       )}
-                      {state.threadId && state.provider === 'deepseek' && <DeepSeekRoomUsage progress={state.progress} jobs={state.nativeJobs} />}
+                      {state.threadId && ['deepseek', 'grok'].includes(state.provider) && (
+                        <DeepSeekRoomUsage progress={state.progress} jobs={state.nativeJobs} grok={state.provider === 'grok'} />
+                      )}
                       <WorkerActivityPopover
                         state={state}
                         models={models}
@@ -3100,6 +3118,7 @@ function App() {
               mobile={mobile}
               archiveCount={archiveCount}
               components={receivedState.components}
+              componentsError={receivedState.componentsError}
               onComponents={chooseComponents}
               onUsage={() => setModal({type: 'usage'})}
               onArchive={() => {

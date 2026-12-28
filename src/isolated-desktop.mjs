@@ -114,15 +114,16 @@ export async function startIsolatedDesktop({
     return (await discussionApi.credentials(row.id)).key;
   };
   const deepseekLogin = createDeepSeekLogin({cwd: stateRoot, env, apiKey: deepseekKey});
-  const workerComponents = options => ({
+  const workerComponents = (options, room) => ({
     componentEnabled: options.componentEnabled,
-    browserSession: () => options.componentEnabled?.('browser') === false ? null : browsers.session()
+    browserSession: () => options.componentEnabled?.('browser') === false ? null : browsers.session(room())
   });
   const controllerFactory = options =>
     (conversationController = restrictMove(
       createConversationController({
         ...options,
         browserRequest: browsers.request,
+        browserEndTurn: browsers.endTurn,
         discussionApi,
         discussionSessionFactory: opts =>
           opts.selection.route === 'api'
@@ -157,7 +158,7 @@ export async function startIsolatedDesktop({
                       hostFactory: lunaHostFactory,
                       claudeOptions: {env, commandSpec},
                       apiOptions: {connections: discussionApi},
-                      geminiOptions: {env, officialGeminiAccount: options.officialGeminiAccount, ...workerComponents(options)},
+                      geminiOptions: {env, officialGeminiAccount: options.officialGeminiAccount, ...workerComponents(options, () => current.state)},
                       grokOptions: {env},
                       deepseekOptions: {env, apiKey: deepseekKey}
                     })
@@ -188,7 +189,7 @@ export async function startIsolatedDesktop({
                       hostFactory: lunaHostFactory,
                       claudeOptions: {env, commandSpec},
                       apiOptions: {connections: discussionApi},
-                      geminiOptions: {env, officialGeminiAccount: options.officialGeminiAccount, ...workerComponents(options)},
+                      geminiOptions: {env, officialGeminiAccount: options.officialGeminiAccount, ...workerComponents(options, () => current.state)},
                       grokOptions: {env},
                       deepseekOptions: {env, apiKey: deepseekKey}
                     })
@@ -220,7 +221,7 @@ export async function startIsolatedDesktop({
                       hostFactory: lunaHostFactory,
                       claudeOptions: {env, commandSpec},
                       apiOptions: {connections: discussionApi},
-                      geminiOptions: {env, officialGeminiAccount: options.officialGeminiAccount, ...workerComponents(options)},
+                      geminiOptions: {env, officialGeminiAccount: options.officialGeminiAccount, ...workerComponents(options, () => current.state)},
                       grokOptions: {env},
                       deepseekOptions: {env, apiKey: deepseekKey}
                     })
@@ -262,7 +263,7 @@ export async function startIsolatedDesktop({
                         : {}),
                       claudeOptions: {env, commandSpec},
                       apiOptions: {connections: discussionApi},
-                      geminiOptions: {env, officialGeminiAccount: options.officialGeminiAccount, ...workerComponents(options)},
+                      geminiOptions: {env, officialGeminiAccount: options.officialGeminiAccount, ...workerComponents(options, () => current.state)},
                       grokOptions: {env},
                       deepseekOptions: {env, apiKey: deepseekKey}
                     }),
@@ -295,7 +296,7 @@ export async function startIsolatedDesktop({
                       hostFactory: lunaHostFactory,
                       claudeOptions: {env, commandSpec},
                       apiOptions: {connections: discussionApi},
-                      geminiOptions: {env, officialGeminiAccount: options.officialGeminiAccount, ...workerComponents(options)},
+                      geminiOptions: {env, officialGeminiAccount: options.officialGeminiAccount, ...workerComponents(options, () => current.state)},
                       grokOptions: {env},
                       deepseekOptions: {env, apiKey: deepseekKey}
                     })

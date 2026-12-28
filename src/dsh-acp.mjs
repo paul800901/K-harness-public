@@ -67,6 +67,28 @@ export function dshEnvironment(source = process.env, home, {accessMode = 'worksp
 
 // DSH's file tools (packages/fs); DSH reports them as kind `other`, so K recognises them by name.
 export const DSH_EDIT_TOOLS = ['write', 'edit', 'str_replace_editor'];
+// In the Windows sandbox, pwsh can return a successful tool event even
+// when its encoding preamble or the command itself failed.
+export const DSH_SANDBOX_GUIDANCE = {
+  'read-only': '讀文字檔請優先用原生 read。唯讀沙盒可能使 pwsh 的編碼設定失敗。遇到亂碼或非零結束碼時，不能據此認定已讀完或指令成功。',
+  'workspace-write': '工作區內的一般檔案操作優先用原生 read、apply_patch，修改後用 read 核對。若 pwsh 回報 windows-acl workspace grant failed，表示指令未執行。需要執行命令的部分如實回報，不自行更改權限、執行權限修復腳本或重送。'
+};
+// Diagnostics only. A tool's terminal event and the outcome of its command
+// are distinct. Never treat output text as permission or resubmit a command.
+export function dshSandboxIssue(name, update, mode) {
+  if (name !== 'pwsh') return null;
+  const text = update.content?.find?.(c => c?.content?.type === 'text')?.content?.text;
+  if (typeof text !== 'string') return null;
+  if (update.status === 'failed' && text.startsWith('Error: sandbox-local: windows-acl workspace grant failed:')) {
+    if (text.includes('SetNamedSecurityInfoW failed (Win32 5): grantWrite('))
+      return 'Windows 拒絕設定 DeepSeek 沙盒，這條指令未執行。請核對該目錄的「變更權限」及「取得擁有權」。';
+    return 'Windows 拒絕建立 DeepSeek 沙盒的工作區權限，這條指令未執行。';
+  }
+  if (mode === 'read-only' && update.status === 'completed' && text.includes('\uFFFD') &&
+      /(?:^|\n)\[stderr\]\r?\nInvalidOperation: /u.test(text))
+    return 'DeepSeek 唯讀沙盒的 PowerShell 輸出有亂碼，請以原生 read 核對檔案內容。';
+  return null;
+}
 // DSH 0.3 reports patch effects in the result, not as ACP diff locations. A stopped
 // patch can have a completed prefix. Never infer writes from the requested patch.
 export function dshPatchFiles(name, update) {
@@ -118,9 +140,14 @@ export function dshModelOptions(configOptions = []) {
         return null;
       }
       const model = Array.isArray(parsed) ? parsed[1] : null;
-      return typeof model === 'string' && /^deepseek-[a-z0-9][\w.-]*$/u.test(model)
-        ? {model, displayName: row.name || model, description: row.description ?? '', nativeValue: row.value}
-        : null;
+      if (typeof model !== 'string' || !/^deepseek-[a-z0-9][\w.-]*$/u.test(model)) return null;
+      // The initial ACP handshake describes the default model, not a later
+      // selection. V4.1 Flash reads images by path through native read_image.
+      const vision = parsed[0] === 'deepseek-official' && model === 'deepseek-flash' && row.name === 'DeepSeek-V4.1-Flash';
+      return {
+        model, displayName: row.name || model, description: row.description ?? '', nativeValue: row.value,
+        inputModalities: vision ? ['text', 'image'] : ['text']
+      };
     })
     .filter(Boolean);
 }

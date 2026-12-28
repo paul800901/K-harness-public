@@ -3,7 +3,18 @@ import assert from 'node:assert/strict';
 import {antigravityModelNames} from '../shared/antigravity-models.mjs';
 import {modelProvider} from '../shared/model-provider.mjs';
 import {geminiModelsFrom} from '../src/gemini-controller.mjs';
+import {GEMINI_MEDIA_GUIDANCE} from '../src/gemini-worker.mjs';
 import {availableWorkerModels, workerPolicyConfig} from '../src/worker-policy.mjs';
+
+test('agy 1.6 media guidance follows the verified model, including the current PDF reader', () => {
+  const names = ['gemini-4-carbon', 'gemini-4-neon', 'gemini-helium', 'gemini-4-hydrogen'];
+  const rows = geminiModelsFrom([...names, 'gemini-new', 'claude-opus-5-5'].map(m => m + '-high'));
+  assert.equal(rows.length, 6);
+  for (const row of rows)
+    assert.deepEqual(row.inputModalities, names.includes(row.model) ? ['text', 'image', 'pdf', 'audio', 'video'] : ['text']);
+  assert.match(GEMINI_MEDIA_GUIDANCE, /read_file/);
+  assert.doesNotMatch(GEMINI_MEDIA_GUIDANCE, /view_file/);
+});
 
 test('agy catalogs preserve every core model without colliding with other subscriptions', () => {
   const names = antigravityModelNames(

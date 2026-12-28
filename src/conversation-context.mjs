@@ -66,43 +66,52 @@ function compactionFacts(compactions) {
   };
 }
 
+// A turn summary only carries its first input. Tool volume must not determine
+// which steers survive. Follow the native cursor under the host's read deadline.
+const deferred = {deferImages: true, deferOutput: {commandExecution: true, mcpToolCall: true}};
+async function* turnInputs(request, threadId, turnId) {
+  const seen = new Set();
+  let cursor;
+  for (;;) {
+    const result = await request('thread/items/list', {
+      threadId, turnId, limit: 256, sortDirection: 'desc', ...deferred,
+      ...(cursor ? {cursor} : {})
+    });
+    if (!Array.isArray(result?.data) || result.data.length > 256) throw Error('Invalid ThreadItemsListResponse');
+    for (const row of result.data)
+      if (row.turnId === turnId && row.item?.type === 'userMessage') yield row;
+    cursor = result.nextCursor;
+    if (cursor === null) return;
+    if (typeof cursor !== 'string' || !cursor || seen.has(cursor)) throw Error('Invalid or repeated native item cursor');
+    seen.add(cursor);
+  }
+}
+
 async function readOriginal({request, threadId, original, time}) {
   try {
-    let cursor;
-    for (let page = 0; page < 5; page++) {
-      const result = await request('thread/items/list', {
-        threadId,
-        turnId: original.turnId,
-        limit: 40,
-        sortDirection: 'asc',
-        ...(cursor ? {cursor} : {})
-      });
-      if (!Array.isArray(result?.data)) throw Error('Invalid ThreadItemsListResponse');
-      const entry = result.data
-        .slice(0, 40)
-        .find(e => e.turnId === original.turnId && e.item?.id === original.messageId && e.item.type === 'userMessage');
-      if (entry) {
-        const text = textFromUserMessage(entry.item),
-          chars = Array.from(text),
-          offset = original.offset;
-        if (offset > chars.length) throw Error('original offset exceeds native charCount');
-        const end = Math.min(chars.length, offset + MAX_ITEM_TEXT);
-        return {
-          time,
-          threadId,
-          original: {
-            ...original,
-            charCount: chars.length,
-            text: chars.slice(offset, end).join(''),
-            nextOffset: end < chars.length ? end : null
-          },
-          errors: {original: null}
-        };
-      }
-      cursor = result.nextCursor;
-      if (!cursor) break;
-    }
-    throw Error('Native user message not found in selected turn within five pages');
+    // A steer near the end of a very long turn may lie outside any
+    // bounded forward scan. Address the native item directly.
+    const result = await request('thread/items/read', {
+      threadId, turnId: original.turnId, itemIds: [original.messageId], ...deferred
+    });
+    const row = result?.data?.find(e => e.turnId === original.turnId &&
+      e.item?.id === original.messageId && e.item.type === 'userMessage');
+    const text = textFromUserMessage(row?.item);
+    if (text === null) throw Error('Native user message not found in selected turn');
+    const chars = Array.from(text), offset = original.offset;
+    if (offset > chars.length) throw Error('original offset exceeds native charCount');
+    const end = Math.min(chars.length, offset + MAX_ITEM_TEXT);
+    return {
+      time,
+      threadId,
+      original: {
+        ...original,
+        charCount: chars.length,
+        text: chars.slice(offset, end).join(''),
+        nextOffset: end < chars.length ? end : null
+      },
+      errors: {original: null}
+    };
   } catch (error) {
     return {time, threadId, original: UNKNOWN, errors: {original: errorText(error)}};
   }
@@ -144,6 +153,7 @@ export async function readConversationContext({
   const snapshotTime = now === undefined ? new Date().toISOString() : now instanceof Date ? now.toISOString() : now;
   if (original !== undefined) return readOriginal({request, threadId, original, time: snapshotTime});
   const historySource = source ?? (scan ? 'turns' : 'items');
+  const maxItems = scan ? 200 : 40;
   const calls = await Promise.allSettled([
     Promise.resolve().then(() => request('thread/goal/get', {threadId})),
     Promise.resolve().then(async () => {
@@ -152,13 +162,20 @@ export async function readConversationContext({
       let page,
         scanError = null,
         oversized = false;
+      const turns = historySource === 'turns';
+      const seenCursors = new Set(cursor ? [cursor] : []);
+      const seenTurns = new Set();
+      // Usually three recent turns suffice. Widen only after a page of
+      // autonomous work. Never consume part of a native turn page and
+      // then return a cursor that skips the rest of that page.
+      let limit = turns ? 3 : 40;
       for (let n = 0; n < (scan ? 5 : 1); n++) {
         try {
           page = await request(historySource === 'turns' ? 'thread/turns/list' : 'thread/items/list', {
             threadId,
-            limit: 40,
+            limit,
             sortDirection: 'desc',
-            ...(historySource === 'turns' ? {itemsView: 'summary'} : {}),
+            ...(turns ? {itemsView: 'summary', deferImages: true} : {deferImages: true}),
             ...(next ? {cursor: next} : {})
           });
         } catch (error) {
@@ -170,20 +187,62 @@ export async function readConversationContext({
           throw Error(
             historySource === 'turns' ? 'Invalid ThreadTurnsListResponse' : 'Invalid ThreadItemsListResponse'
           );
-        oversized ||= page.data.length > 40;
-        if (historySource === 'turns')
-          for (const turn of page.data.slice(0, 40)) {
+        oversized ||= page.data.length > limit;
+        if (turns)
+          for (const turn of page.data.slice(0, limit)) {
+            if (seenTurns.has(turn.id)) {
+              scanError ??= 'Repeated native turn';
+              continue;
+            }
+            seenTurns.add(turn.id);
             if (!Array.isArray(turn.items)) throw Error('Invalid native turn summary');
-            data.push(
-              ...turn.items
-                .filter(i => i.type === 'userMessage')
-                .reverse()
-                .map(item => ({turnId: turn.id, item}))
-            );
+            const inputs = turn.items.filter(i => i.type === 'userMessage').reverse();
+            if (!inputs.length) continue;
+            // Keep newest inputs as we go. A single turn can exceed the entire
+            // snapshot budget; tool-only pages never consume this allowance.
+            const found = new Set();
+            const retain = row => {
+              const {id, content} = row.item;
+              if (typeof id !== 'string' || !id || !Array.isArray(content) ||
+                  content.some(p => !p || (p.type === 'text' && typeof p.text !== 'string'))) {
+                scanError ??= 'Invalid native user message';
+                return true;
+              }
+              if (found.has(id)) return true;
+              if (data.length >= maxItems) {
+                oversized = true;
+                return false;
+              }
+              found.add(id);
+              data.push(row);
+              return true;
+            };
+            if (turn.itemsView === 'summary') {
+              try {
+                for await (const row of turnInputs(request, threadId, turn.id))
+                  if (!retain(row)) break;
+                if (!oversized && inputs.some(item => !found.has(item.id))) throw Error('Native turn inputs incomplete');
+              } catch (error) {
+                scanError ??= errorText(error);
+              }
+            }
+            for (const item of inputs) if (!retain({turnId: turn.id, item})) break;
+            // A native cursor points past the whole page, never to the next turn on it.
+            if (data.length >= maxItems && turn !== page.data.at(-1))
+              return {data, scanError, oversized: true};
           }
         else data.push(...page.data.slice(0, 40));
         next = page.nextCursor;
+        if (turns && next !== null) {
+          if (typeof next !== 'string' || !next || seenCursors.has(next)) {
+            scanError ??= 'Invalid or repeated native turn cursor';
+            page = {};
+            break;
+          }
+          seenCursors.add(next);
+        }
         if (!scan || !next || data.filter(e => e.item?.type === 'userMessage').length >= 3) break;
+        if (turns) limit = data.length ? 3 : 40;
       }
       return {...page, data, scanError, oversized};
     })
@@ -208,8 +267,7 @@ export async function readConversationContext({
         : 'Invalid ThreadItemsListResponse'
   };
   const pageItems = itemsOk ? itemsResult.value.data : [];
-  const nativeItems = pageItems.slice(0, scan ? 200 : 40);
-  const hasNextCursor = itemsOk && Object.hasOwn(itemsResult.value, 'nextCursor');
+  const nativeItems = pageItems.slice(0, maxItems);
 
   // Native list is newest-first. Budget newest content first, then restore chronological display order.
   const newestFirst = [];
@@ -251,6 +309,8 @@ export async function readConversationContext({
     truncated ||= wasTruncated;
   }
   const userMessages = newestFirst.reverse();
+  const hasNextCursor = itemsOk && Object.hasOwn(itemsResult.value, 'nextCursor') &&
+    (historySource !== 'turns' || userMessages.length === nativeItems.length);
 
   return {
     time: snapshotTime,
@@ -377,7 +437,14 @@ export function renderCompactionContext(snapshot) {
   }
   compact.userMessages.reverse();
 
-  let json = JSON.stringify(compact);
+  function render() {
+    if (compact.source === 'turns' && compact.userMessages.length < sourceMessages.length) {
+      compact.nextCursor = UNKNOWN;
+      compact.partial = UNKNOWN;
+    }
+    return JSON.stringify(compact);
+  }
+  let json = render();
   // Keep the reference valid JSON even with unusually large native metadata.
   if (json.length > MAX_RENDER_CHARS) {
     compact.goal = jsonBounded(compact.goal, 300);
@@ -400,7 +467,7 @@ export function renderCompactionContext(snapshot) {
       };
     });
     compact.truncated = true;
-    json = JSON.stringify(compact);
+    json = render();
   }
   if (json.length > MAX_RENDER_CHARS) {
     json = JSON.stringify({

@@ -16,6 +16,7 @@ const codexModel = 'gpt-6-astra',
 async function fixture({
   beforeOpen = async () => {},
   browserRequest = async () => ({available: true, busy: false}),
+  browserEndTurn,
   closeFailure = () => false,
   onStateChange = () => {}
 } = {}) {
@@ -179,6 +180,7 @@ async function fixture({
     geminiFactory: factory('gemini'),
     inspect: async () => ({available: true}),
     browserRequest,
+    browserEndTurn,
     onChange: () => {
       notifications++;
       onStateChange();
@@ -1615,4 +1617,35 @@ test('native file preview uses exact source room including saved discussion repl
   } finally {
     await c.close();
   }
+});
+
+test('the browser of a room hears when its turn finished, and of a stop before the room itself stops', async () => {
+  const ended = [];
+  const f = await fixture({
+      browserEndTurn: async (state, {finished}) => {
+        // Some rooms close their browser while they stop, so they hear of it first.
+        const late = f.room(state.threadId).calls.some(([name]) => name === 'stop');
+        ended.push([state.threadId, finished ? 'finished' : late ? 'stopped before' : 'stopped']);
+        throw Error('browser already gone');
+      }
+    }),
+    c = f.controller;
+  try {
+    const a = await c.open({model: codexModel});
+    await c.send({threadId: a.threadId, text: 'look something up'});
+    const b = await c.open({model: claudeModel});
+    await f.room(a.threadId).finish();
+    assert.deepEqual(ended, [[a.threadId, 'finished']], 'whichever room is on screen');
+    await c.send({threadId: b.threadId, text: 'look something up'});
+    await c.stop({threadId: b.threadId});
+    assert.deepEqual(ended.slice(1), [[b.threadId, 'stopped']]);
+    // The main turn is over; only what it left running is stopped.
+    f.room(a.threadId).state.backgroundWork = {count: 1};
+    f.room(a.threadId).notify();
+    await c.stop({threadId: a.threadId, backgroundOnly: true});
+    assert.deepEqual(ended.slice(2), [[a.threadId, 'stopped']]);
+  } finally {
+    await c.close();
+  }
+  assert.equal(ended.length, 3, 'closing a room neither finishes nor stops a turn');
 });

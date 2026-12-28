@@ -76,6 +76,43 @@ test('encoded destinations, image links and reference definitions are attributed
     assert.ok(referencesNativeDestination([{role: 'assistant', text}], 'D:/a.md'));
 });
 
+test('links mixing escaped spaces with raw Chinese still match the destination the renderer encodes', () => {
+  // The Markdown renderer escapes the raw Chinese and keeps the written %20.
+  const rendered = 'file:///D:/Neural%20Network/%E7%A0%94%E7%A9%B6/%E7%B5%B1%E6%95%B4.md';
+  for (const text of [
+    '[結論](file:///D:/Neural%20Network/研究/統整.md)',
+    '[結論](<file:///D:/Neural%20Network/研究/統整.md> "標題")',
+    '[結論][r]\n\n[r]: file:///D:/Neural%20Network/研究/統整.md'
+  ])
+    assert.ok(referencesNativeDestination([{role: 'assistant', text}], rendered), text);
+  const text = '[結論](file:///D:/Neural%20Network/研究/統整.md)';
+  assert.equal(referencesNativeDestination([{role: 'user', text}], rendered), false);
+  assert.equal(referencesNativeDestination([{role: 'assistant', text}], rendered.replace('.md', '.pdf')), false);
+  // The path is decoded once later: a doubly escaped or undecodable name would reach another file.
+  for (const [text, href] of [
+    ['[x](D:/A%20B/研究.md)', 'D:/A%2520B/%25E7%25A0%2594%25E7%25A9%25B6.md'],
+    ['[x](D:/研究.md) 100%', 'D:/%25E7%25A0%2594%25E7%25A9%25B6.md'],
+    ['[x](D:/研究/100%zz.md)', 'D:/%E7%A0%94%E7%A9%B6/100%zz.md'],
+    ['[x](D:/A%20B/\ud800.md)', 'D:/A%20B/%EF%BF%BD.md'],
+    ['[x](D:/A%20B/\udc00.md)', 'D:/A%20B/%EF%BF%BD.md']
+  ])
+    assert.equal(referencesNativeDestination([{role: 'assistant', text}], href), false, href);
+  // An escaped parenthesis stays part of the name; its prefix was never emitted.
+  assert.equal(referencesNativeDestination([{role: 'assistant', text: '[x](D:/研究%29b.md)'}], 'D:/研究'), false);
+});
+
+test('a link mixing escaped spaces with raw Chinese opens the file it names', async () => {
+  const root = await mkdtemp(path.join(scratchBase, 'native-mixed-'));
+  const folder = path.join(root, 'Neural Network');
+  await mkdir(folder);
+  await writeFile(path.join(folder, '統整.md'), 'mixed link file');
+  const rendered = pathToFileURL(path.join(folder, '統整.md')).href;
+  const written = rendered.replace(encodeURIComponent('統整'), '統整');
+  assert.match(written, /%20.*統整/u);
+  const state = {workspace: root, messages: [{role: 'assistant', text: `[結論](${written})`}]};
+  assert.equal((await readNativeMessageFile(state, rendered)).bytes.toString(), 'mixed link file');
+});
+
 test(
   'Windows slash-prefixed drive links read the original file, including encoded names and line suffixes',
   {skip: process.platform !== 'win32'},

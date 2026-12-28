@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {mkdir, symlink, writeFile} from 'node:fs/promises';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {scratchBase} from './scratch.mjs';
 import {findKChromeProfileDirectory, startKChrome} from '../src/k-chrome-launcher.mjs';
 import {batch, freshManifest, logFile, writeLevelDb} from './leveldb-fixture.mjs';
@@ -115,7 +116,7 @@ test('K Chrome starts through the minimizing script, then waits for the assistan
   assert.match(runs[0].args[runs[0].args.indexOf('-File') + 1], /start-k-chrome-minimized\.ps1$/);
   assert.equal(runs[0].args[runs[0].args.indexOf('-Chrome') + 1], 'C:\\fake\\chrome.exe');
   assert.equal(runs[0].args[runs[0].args.indexOf('-UserDataDir') + 1], userDataDir);
-  assert.equal(runs[0].args.at(-1), userDataDir, 'Chrome always starts with a regular window');
+  assert.deepEqual(runs[0].args.slice(-2), ['-StartPage', 'about:blank'], 'Chrome always starts with a regular window');
   assert.equal(runs[0].options.windowsHide, true);
 });
 
@@ -129,13 +130,53 @@ test('starting a bound Chrome profile selects its configured profile directory',
     findProfileDirectory: async () => 'Profile 3',
     listProfiles: async () => (launched ? connected : waiting),
     execFileImpl: (_file, args, options, done) => {
-      assert.deepEqual(args.slice(-2), ['-ProfileDirectory', 'Profile 3']);
+      assert.deepEqual(args.slice(-4), ['-ProfileDirectory', 'Profile 3', '-StartPage', 'about:blank']);
       assert.equal(options.windowsHide, true);
       launched = true;
       done(null);
     }
   });
   assert.equal(launched, true);
+});
+
+test('only a start that opens Chrome asks for a start page, and the new window shows it', async () => {
+  const userDataDir = await profileDir(),
+    page = `http://127.0.0.1:1234/${'c'.repeat(32)}`;
+  let asked = 0,
+    launched = false;
+  const options = {
+    chromeExecutable: 'C:\\fake\\chrome.exe',
+    userDataDir,
+    profileId: connected[0].profileId,
+    openStartPage: async () => (asked++, page),
+    findProfileDirectory: async () => 'Profile 3',
+    listProfiles: async () => (launched ? connected : waiting),
+    execFileImpl: (_file, args, options, done) => {
+      assert.deepEqual(args.slice(-4), ['-ProfileDirectory', 'Profile 3', '-StartPage', page]);
+      assert.equal(options.windowsHide, true);
+      launched = true;
+      done(null);
+    }
+  };
+  await Promise.all([startKChrome(options), startKChrome(options)]);
+  await startKChrome(options);
+  assert.equal(asked, 1, 'sharing a start or finding the profile connected needs no page');
+});
+
+test('the start script rejects other pages before touching the desktop', {skip: process.platform !== 'win32'}, async () => {
+  const userDataDir = await profileDir();
+  const run = startPage => new Promise(resolve => spawn('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+    fileURLToPath(new URL('../scripts/start-k-chrome-minimized.ps1', import.meta.url)),
+    '-Chrome', path.join(userDataDir, 'none.exe'), '-UserDataDir', userDataDir, '-StartPage', startPage
+  ], {windowsHide: true, stdio: 'ignore'}).on('exit', resolve));
+  const nonce = 'c'.repeat(32);
+  const refused = [
+    'https://example.invalid/',
+    `http://127.0.0.1:1234/${nonce}?next=x`,
+    `http://127.0.0.1.example.invalid:1/${nonce}`
+  ];
+  assert.deepEqual(await Promise.all(refused.map(run)), [2, 2, 2]);
 });
 
 test('a failed start or an assistant that never connects is reported, not retried', async () => {
@@ -203,6 +244,25 @@ test('a request stopped while K checks whether Chrome runs does not start it', a
   abort.abort();
   await assert.rejects(pending, {name: 'AbortError'});
   await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(runs, 0);
+});
+
+test('a request stopped while its start page is prepared does not start Chrome', async () => {
+  const userDataDir = await profileDir(),
+    abort = new AbortController();
+  let runs = 0;
+  await assert.rejects(
+    startKChrome({
+      chromeExecutable: 'C:\\fake\\chrome.exe',
+      userDataDir,
+      signal: abort.signal,
+      openStartPage: async () => (abort.abort(), 'about:blank'),
+      listProfiles: async () => connected,
+      execFileImpl: (_file, _args, _options, done) => (runs++, done(null))
+    }),
+    {name: 'AbortError'}
+  );
+  await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(runs, 0);
 });
 

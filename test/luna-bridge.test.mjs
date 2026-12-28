@@ -1701,3 +1701,470 @@ test('a refused Gemini start without a scheduling wait still records dispatch no
     await bridge.close();
   }
 });
+
+test('Gemini stream-to-watch bridge wakes at 5m for textless tool failures and unnamed tools, 10m for pure reasoning, and settles without replay', async t => {
+  t.mock.timers.enable({apis: ['setTimeout', 'Date'], now: 1_700_000_000_000});
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await flush();
+  };
+  const children = new Map();
+  const running = new Set();
+  let allRunning;
+  const ready = new Promise(resolve => (allRunning = resolve));
+  const jobs = ['fail-no-text', 'error-minimal', 'unnamed-tool', 'pure-reasoning'];
+  const checkReady = () => {
+    if (jobs.every(id => running.has(id) && children.has(id))) allRunning();
+  };
+  let printLaunches = 0;
+  const spawnImpl = (_exe, args, options) => {
+    const child = new EventEmitter();
+    Object.assign(child, {pid: 55000 + printLaunches, stdout: new PassThrough(), stderr: new PassThrough()});
+    if (options.stdio[0] === 'pipe') child.stdin = new PassThrough();
+    if (args[0] === 'models') {
+      queueMicrotask(() => {
+        child.stdout.write('gemini-4-carbon-high\tGemini 4 Carbon\n');
+        child.emit('close', 0);
+      });
+    } else {
+      printLaunches++;
+      const bindTag = text => {
+        const tag = String(text ?? '').match(/JOB:([a-z0-9-]+)/u)?.[1];
+        if (tag && !children.has(tag)) {
+          children.set(tag, child);
+          checkReady();
+        }
+      };
+      bindTag(args[1]);
+      child.stdin?.on('data', chunk => bindTag(chunk.toString()));
+    }
+    return child;
+  };
+  const emit = (tag, obj) => children.get(tag).stdout.write(JSON.stringify(obj) + '\n');
+  const notices = [];
+  const workerRoot = await mkdtemp(path.join(root, 'gemini-stream-watch-'));
+  const bridge = await createLunaBridge({
+    root: workerRoot,
+    workspace,
+    parentId: randomUUID(),
+    geminiOnly: true,
+    watchOptions: {quietMs: 300000},
+    onChange: rec => {
+      if (rec.status === 'running' && rec.activity) {
+        running.add(rec.requestId);
+        checkReady();
+      }
+      if (rec.inspection) notices.push({requestId: rec.requestId, checkedAt: rec.inspection.checkedAt, record: rec});
+    },
+    geminiFactory: opts =>
+      createGeminiWorker({
+        ...opts,
+        root: workerRoot,
+        workspace,
+        accessMode: 'read-only',
+        env: {LOCALAPPDATA: path.join(workerRoot, 'local'), Path: 'fake', SystemRoot: 'C:/Windows'},
+        spawnImpl,
+        killTree: async pid => {
+          for (const child of children.values()) if (child.pid === pid) child.emit('close', 1);
+        },
+        gitStatus: async () => null
+      })
+  });
+
+  try {
+    for (const id of jobs)
+      await bridge.start({requestId: id, task: `JOB:${id}`, model: 'gemini-4-carbon', effort: 'high'});
+    await ready;
+    assert.equal(printLaunches, 4);
+
+    // 1. Tool FAILED with no error text -> wakes at 5m.
+    emit('fail-no-text', {event: 'step_update', step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command'}}});
+    emit('fail-no-text', {event: 'step_update', step_update: {step_index: 1, state: 'FAILED', tool_info: {name: 'run_command'}}});
+
+    // 2. Tracked tool ends with minimal {step_index, state: 'ERROR'} -> clears pendingTool, records error, wakes at 5m.
+    emit('error-minimal', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'a.txt'}}}
+    });
+    emit('error-minimal', {event: 'step_update', step_update: {step_index: 1, state: 'ERROR'}});
+
+    // 3. Unnamed tool stays unfinished while agent_response DONE arrives -> stays phase: 'tool', wakes at 5m.
+    emit('unnamed-tool', {event: 'step_update', step_update: {step_index: 1, state: 'ACTIVE', step_type: 'tool'}});
+    emit('unnamed-tool', {event: 'step_update', step_update: {step_index: 2, state: 'DONE', step_type: 'agent_response'}});
+
+    // 4. Pure reasoning: user_input with text_delta is ignored; completed tool + late tool_name patch does not
+    // resurrect pendingTool; first agent_response DONE sets activity; duplicate DONE later does not shift timer.
+    emit('pure-reasoning', {
+      event: 'step_update',
+      step_update: {step_index: 0, state: 'DONE', step_type: 'user_input', text_delta: 'echoed prompt'}
+    });
+    assert.equal((await bridge.inspect({requestId: 'pure-reasoning'})).activity.lastEventAt, null);
+    emit('pure-reasoning', {
+      event: 'step_update',
+      step_update: {step_index: 10, state: 'ACTIVE', step_type: 'tool', tool_name: 'read_file'}
+    });
+    emit('pure-reasoning', {
+      event: 'step_update',
+      step_update: {step_index: 10, state: 'DONE', step_type: 'tool', tool_name: 'read_file'}
+    });
+    emit('pure-reasoning', {
+      event: 'step_update',
+      step_update: {step_index: 10, tool_name: 'read_file'}
+    });
+    assert.equal((await bridge.inspect({requestId: 'pure-reasoning'})).activity.pendingTool, undefined);
+    emit('pure-reasoning', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'DONE', step_type: 'agent_response', usage: {thinking_tokens: 5000}}
+    });
+    const pureFirstAt = (await bridge.inspect({requestId: 'pure-reasoning'})).activity.lastEventAt;
+    assert.equal(pureFirstAt, 1_700_000_000_000);
+
+    // Advance 60s and inject a duplicate DONE for the same step_index -> must not extend pure-reasoning's 10m timer.
+    await tick(60000);
+    emit('pure-reasoning', {event: 'step_update', step_update: {step_index: 1, state: 'DONE', step_type: 'agent_response'}});
+    assert.equal((await bridge.inspect({requestId: 'pure-reasoning'})).activity.lastEventAt, pureFirstAt);
+
+    // Advance to 5m (total 300000ms): all 3 abnormal/tool jobs wake; pure reasoning stays quiet.
+    await tick(239999);
+    assert.equal(notices.length, 0);
+    await tick(1);
+    const at5m = [...new Set(notices.map(n => n.requestId))].sort();
+    assert.deepEqual(at5m, ['error-minimal', 'fail-no-text', 'unnamed-tool']);
+    assert.deepEqual((await bridge.inspect({requestId: 'fail-no-text'})).toolErrors, [
+      {tool: 'run_command', target: '', error: 'FAILED'}
+    ]);
+    assert.deepEqual((await bridge.inspect({requestId: 'error-minimal'})).toolErrors, [
+      {tool: 'read_file', target: 'a.txt', error: 'ERROR'}
+    ]);
+    assert.equal((await bridge.inspect({requestId: 'error-minimal'})).activity.pendingTool, undefined);
+    assert.equal((await bridge.inspect({requestId: 'unnamed-tool'})).activity.phase, 'tool');
+
+    // Advance to 10m (total 600000ms): pure reasoning wakes exactly at 10m from pureFirstAt.
+    await tick(299999);
+    assert.equal(notices.some(n => n.requestId === 'pure-reasoning'), false);
+    await tick(1);
+    const pureNotice = notices.find(n => n.requestId === 'pure-reasoning');
+    assert.ok(pureNotice);
+    assert.equal(pureNotice.checkedAt - pureFirstAt, 600000);
+
+    // Same worker later finishes normally without replay.
+    t.mock.timers.reset();
+    for (const id of jobs) {
+      emit(id, {event: 'result', result: {status: 'SUCCESS', response: `ok:${id}`}});
+      children.get(id).emit('close', 0);
+    }
+    const pureDone = await bridge.wait({requestId: 'pure-reasoning', timeoutMs: 2000});
+    assert.equal(pureDone.status, 'completed');
+    assert.equal(pureDone.settled, true);
+    assert.equal(pureDone.output, 'ok:pure-reasoning');
+    assert.equal(printLaunches, 4, 'quiet notices never replay the worker');
+  } finally {
+    t.mock.timers.reset();
+    for (const child of children.values()) child.emit('close', 0);
+    await bridge.close();
+  }
+});
+
+test('stale Turn 1 result during Turn 2 askParent never clears Turn 2 tool tracking or quiet watch deadlines', async t => {
+  t.mock.timers.enable({apis: ['setTimeout', 'Date'], now: 1_700_000_000_000});
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await flush();
+  };
+  const children = new Map();
+  const running = new Set();
+  const questions = new Map();
+  const turn2Sent = new Map();
+  let allRunning, allAsked;
+  const ready = new Promise(resolve => (allRunning = resolve));
+  const askedReady = new Promise(resolve => (allAsked = resolve));
+  const jobs = [
+    'turn2-err',
+    'turn2-late-name',
+    'turn1-late-done',
+    'turn1-wait-error',
+    'turn1-wait-failed',
+    'turn1-post-start-error',
+    'reused-step-late-done',
+    'reused-same-name-target',
+    'turn1-done-before-reuse'
+  ];
+  const checkReady = () => {
+    if (jobs.every(id => running.has(id) && children.has(id))) allRunning();
+  };
+  let launches = 0;
+  const spawnImpl = (_exe, args, options) => {
+    const child = new EventEmitter();
+    Object.assign(child, {pid: 56000 + launches, stdout: new PassThrough(), stderr: new PassThrough()});
+    if (options.stdio[0] === 'pipe') child.stdin = new PassThrough();
+    if (args[0] === 'models') {
+      queueMicrotask(() => {
+        child.stdout.write('gemini-4-carbon-high\tGemini 4 Carbon\n');
+        child.emit('close', 0);
+      });
+    } else {
+      launches++;
+      let tag = null;
+      let writes = 0;
+      child.stdin?.on('data', chunk => {
+        const text = chunk.toString();
+        writes++;
+        if (!tag) {
+          tag = text.match(/JOB:([a-z0-9-]+)/u)?.[1] ?? null;
+          if (tag) {
+            children.set(tag, child);
+            checkReady();
+          }
+        } else if (writes === 2 && turn2Sent.has(tag)) {
+          turn2Sent.get(tag).resolve();
+        }
+      });
+    }
+    return child;
+  };
+  const emit = (tag, obj) => children.get(tag).stdout.write(JSON.stringify(obj) + '\n');
+  const notices = [];
+  const workerRoot = await mkdtemp(path.join(root, 'gemini-stale-result-'));
+  const bridge = await createLunaBridge({
+    root: workerRoot,
+    workspace,
+    parentId: randomUUID(),
+    geminiOnly: true,
+    watchOptions: {quietMs: 300000},
+    onChange: rec => {
+      if (rec.status === 'running' && rec.activity) {
+        running.add(rec.requestId);
+        checkReady();
+      }
+      if (rec.pendingQuestion?.id && !questions.has(rec.requestId)) {
+        questions.set(rec.requestId, rec.pendingQuestion.id);
+        if (jobs.every(id => questions.has(id))) allAsked();
+      }
+      if (rec.inspection) notices.push({requestId: rec.requestId, checkedAt: rec.inspection.checkedAt});
+    },
+    geminiFactory: opts =>
+      createGeminiWorker({
+        ...opts,
+        root: workerRoot,
+        workspace,
+        accessMode: 'read-only',
+        env: {LOCALAPPDATA: path.join(workerRoot, 'local'), Path: 'fake', SystemRoot: 'C:/Windows'},
+        spawnImpl,
+        killTree: async pid => {
+          for (const child of children.values()) if (child.pid === pid) child.emit('close', 1);
+        },
+        gitStatus: async () => null
+      })
+  });
+
+  try {
+    for (const id of jobs) {
+      turn2Sent.set(id, Promise.withResolvers());
+      await bridge.start({requestId: id, task: `JOB:${id}`, model: 'gemini-4-carbon', effort: 'high'});
+    }
+    await ready;
+
+    // Both jobs finish Turn 1 by asking the parent.
+    // For turn2-late-name, also run & finish a tool in Turn 1, then emit a late tool_name AFTER
+    // the Turn 1 question result (while waiting for parent answer) to ensure no zombie pendingTool leaks into Turn 2.
+    emit('turn2-late-name', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command'}
+    });
+    emit('turn2-late-name', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'run_command'}
+    });
+    // For turn1-late-done, turn1-wait-error, and turn1-wait-failed: start a tool in Turn 1, receive question
+    // result BEFORE tool terminal event, then receive DONE / minimal ERROR / minimal FAILED while waiting.
+    emit('turn1-late-done', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command'}
+    });
+    emit('turn1-wait-error', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'err.txt'}}}
+    });
+    emit('turn1-wait-failed', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'check-fail'}}}
+    });
+    // For turn1-post-start-error: Turn 1 tool ACTIVE, question result, parent answers & Turn 2 starts,
+    // THEN minimal ERROR for Turn 1's tool arrives -> must still record tool name/target and wake at 5m.
+    emit('turn1-post-start-error', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'late-err.txt'}}}
+    });
+    // For reused-step-late-done: Turn 1 starts read_file on step 1, Turn 2 reuses step 1 for run_command,
+    // Turn 1's late read_file DONE arrives, then Turn 2's minimal FAILED arrives -> must keep run_command
+    // tracked, record its diagnostic and wake at 5m.
+    emit('reused-step-late-done', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'old.txt'}}}
+    });
+    // For reused-same-name-target: Turn 1 run_command(A) on step 1, Turn 2 run_command(C) on step 1,
+    // Turn 1 A's DONE arrives -> must NOT clear C, waking at 5m with pendingTool: run_command.
+    emit('reused-same-name-target', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+    });
+    // For turn1-done-before-reuse: Turn 1 read_file on step 1 finishes AFTER Turn 2 starts and BEFORE
+    // Turn 2 launches run_command on step 1 -> must NOT block Turn 2's run_command, waking at 5m.
+    emit('turn1-done-before-reuse', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'old.txt'}}}
+    });
+    const stale = {};
+    for (const id of jobs) {
+      stale[id] = {
+        event: 'result',
+        result: {status: 'SUCCESS', response: '{"k_worker_question":"continue?"}', conversation_id: `conv-${id}`, num_turns: 1}
+      };
+      emit(id, stale[id]);
+    }
+    await askedReady;
+    // Late metadata arriving between Turn 1 question result and parent's answer must be ignored.
+    emit('turn2-late-name', {event: 'step_update', step_update: {step_index: 1, tool_name: 'run_command'}});
+    const waitingState = await bridge.inspect({requestId: 'turn2-late-name'});
+    assert.equal(waitingState.activity.pendingTool, undefined);
+    assert.equal(waitingState.activity.phase, 'active');
+
+    // Late DONE / minimal ERROR / minimal FAILED for Turn 1's still-pending tools arriving while waiting
+    // MUST clear pendingTool AND preserve tool name/target diagnostics on ERROR/FAILED.
+    emit('turn1-late-done', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'run_command'}
+    });
+    emit('turn1-wait-error', {event: 'step_update', step_update: {step_index: 1, state: 'ERROR'}});
+    emit('turn1-wait-failed', {event: 'step_update', step_update: {step_index: 1, state: 'FAILED'}});
+    const clearedWhileWaiting = await bridge.inspect({requestId: 'turn1-late-done'});
+    assert.equal(clearedWhileWaiting.activity.pendingTool, undefined);
+    assert.equal(clearedWhileWaiting.activity.phase, 'active');
+    const waitErrState = await bridge.inspect({requestId: 'turn1-wait-error'});
+    assert.equal(waitErrState.activity.pendingTool, undefined);
+    assert.deepEqual(waitErrState.toolErrors, [{tool: 'read_file', target: 'err.txt', error: 'ERROR'}]);
+    const waitFailState = await bridge.inspect({requestId: 'turn1-wait-failed'});
+    assert.equal(waitFailState.activity.pendingTool, undefined);
+    assert.deepEqual(waitFailState.toolErrors, [{tool: 'run_command', target: 'check-fail', error: 'FAILED'}]);
+
+    // Parent answers all -> Turn 2 begins on the same print process.
+    for (const id of jobs) {
+      await bridge.answer({requestId: id, questionId: questions.get(id), answer: 'yes'});
+      await turn2Sent.get(id).promise;
+    }
+    const turn2StartState = await bridge.inspect({requestId: 'turn2-late-name'});
+    assert.equal(turn2StartState.activity.pendingTool, undefined);
+    assert.equal(turn2StartState.activity.phase, 'active');
+    const turn2CleanStart = await bridge.inspect({requestId: 'turn1-late-done'});
+    assert.equal(turn2CleanStart.activity.pendingTool, undefined);
+    assert.equal(turn2CleanStart.activity.phase, 'active');
+
+    // Job 1 (turn2-err): starts a tool in Turn 2, receives a stale duplicate Turn 1 result, then minimal ERROR.
+    emit('turn2-err', {
+      event: 'step_update',
+      step_update: {step_index: 2, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {FilePath: 'b.txt'}}}
+    });
+    emit('turn2-err', stale['turn2-err']);
+    emit('turn2-err', {event: 'step_update', step_update: {step_index: 2, state: 'ERROR'}});
+
+    // Job 2 (turn2-late-name): finishes a tool in Turn 2, receives a stale duplicate Turn 1 result, then late tool_name.
+    emit('turn2-late-name', {
+      event: 'step_update',
+      step_update: {step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command'}
+    });
+    emit('turn2-late-name', {
+      event: 'step_update',
+      step_update: {step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'run_command'}
+    });
+    emit('turn2-late-name', stale['turn2-late-name']);
+    emit('turn2-late-name', {event: 'step_update', step_update: {step_index: 2, tool_name: 'run_command'}});
+    emit('turn2-late-name', {event: 'step_update', step_update: {step_index: 3, state: 'DONE', step_type: 'agent_response'}});
+
+    // Job 6 (turn1-post-start-error): Turn 1's tool minimal ERROR arrives AFTER Turn 2 has already started.
+    emit('turn1-post-start-error', {event: 'step_update', step_update: {step_index: 1, state: 'ERROR'}});
+
+    // Job 7 (reused-step-late-done): Turn 2 reuses step_index 1 for run_command; late Turn 1 read_file DONE
+    // must not clear run_command, so Turn 2's minimal FAILED still records run_command and wakes at 5m.
+    emit('reused-step-late-done', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'turn2-cmd'}}}
+    });
+    emit('reused-step-late-done', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'read_file'}
+    });
+    assert.equal((await bridge.inspect({requestId: 'reused-step-late-done'})).activity.pendingTool?.name, 'run_command');
+    emit('reused-step-late-done', {event: 'step_update', step_update: {step_index: 1, state: 'FAILED'}});
+
+    // Job 8 (reused-same-name-target): Turn 2 reuses step 1 for run_command(C); Turn 1 run_command(A) DONE
+    // must NOT clear C -> stays pendingTool: run_command and wakes at 5m.
+    emit('reused-same-name-target', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo C'}}}
+    });
+    emit('reused-same-name-target', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'DONE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo A'}}}
+    });
+    assert.equal((await bridge.inspect({requestId: 'reused-same-name-target'})).activity.pendingTool?.name, 'run_command');
+
+    // Job 9 (turn1-done-before-reuse): Turn 1 read_file DONE arrives after Turn 2 starts, then Turn 2
+    // starts run_command on step 1 -> must NOT be ignored, stays pendingTool: run_command and wakes at 5m.
+    emit('turn1-done-before-reuse', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'DONE', tool_info: {name: 'read_file', parameters: {FilePath: 'old.txt'}}}
+    });
+    emit('turn1-done-before-reuse', {
+      event: 'step_update',
+      step_update: {step_index: 1, state: 'ACTIVE', tool_info: {name: 'run_command', parameters: {CommandLine: 'echo new'}}}
+    });
+    assert.equal((await bridge.inspect({requestId: 'turn1-done-before-reuse'})).activity.pendingTool?.name, 'run_command');
+
+    // At 5m: all 7 error / pending-tool jobs MUST wake; turn2-late-name and turn1-late-done MUST wait for 10m.
+    await tick(299999);
+    assert.equal(notices.length, 0);
+    await tick(1);
+    assert.deepEqual(
+      notices.map(n => n.requestId).sort(),
+      [
+        'reused-same-name-target',
+        'reused-step-late-done',
+        'turn1-done-before-reuse',
+        'turn1-post-start-error',
+        'turn1-wait-error',
+        'turn1-wait-failed',
+        'turn2-err'
+      ]
+    );
+    assert.deepEqual((await bridge.inspect({requestId: 'reused-step-late-done'})).toolErrors, [
+      {tool: 'run_command', target: 'turn2-cmd', error: 'FAILED'}
+    ]);
+    assert.equal((await bridge.inspect({requestId: 'reused-step-late-done'})).activity.pendingTool, undefined);
+    assert.deepEqual((await bridge.inspect({requestId: 'turn1-post-start-error'})).toolErrors, [
+      {tool: 'read_file', target: 'late-err.txt', error: 'ERROR'}
+    ]);
+    assert.equal((await bridge.inspect({requestId: 'turn1-post-start-error'})).activity.pendingTool, undefined);
+    assert.deepEqual((await bridge.inspect({requestId: 'turn2-err'})).toolErrors, [
+      {tool: 'read_file', target: 'b.txt', error: 'ERROR'}
+    ]);
+    assert.equal((await bridge.inspect({requestId: 'turn2-late-name'})).activity.pendingTool, undefined);
+
+    // At 10m: both turn2-late-name and turn1-late-done wake normally as pure reasoning (neither wakes at 5m).
+    await tick(299999);
+    assert.equal(notices.some(n => n.requestId === 'turn2-late-name'), false);
+    assert.equal(notices.some(n => n.requestId === 'turn1-late-done'), false);
+    await tick(1);
+    assert.equal(notices.some(n => n.requestId === 'turn2-late-name'), true);
+    assert.equal(notices.some(n => n.requestId === 'turn1-late-done'), true);
+  } finally {
+    t.mock.timers.reset();
+    for (const child of children.values()) child.emit('close', 0);
+    await bridge.close();
+  }
+});

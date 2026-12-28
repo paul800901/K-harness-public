@@ -20,8 +20,7 @@ export async function createBrowserLiveSession(profile, {launchContext, download
   let aiCalls = 0,
     disconnected = false,
     closed = false,
-    failClosedPromise = null,
-    closePromise = null;
+    failClosedPromise = null;
   const downloadPages = new WeakSet();
   const saveTargets = new Set();
   const installSafeSaveAs = download => {
@@ -91,11 +90,9 @@ export async function createBrowserLiveSession(profile, {launchContext, download
           return launchContext(profile, VIEWPORT);
         })
         .then(async value => {
-          if (closed) {
-            await value.close().catch(() => {});
-            throw new Error('Browser session is unavailable.');
-          }
           context = value;
+          // Closed while it was still opening: failClosed is waiting to close it.
+          if (closed) throw new Error('Browser session is unavailable.');
           value.on?.('close', () => {
             disconnected = true;
           });
@@ -202,12 +199,13 @@ export async function createBrowserLiveSession(profile, {launchContext, download
   const endAiCall = () => {
     aiCalls = Math.max(0, aiCalls - 1);
   };
-  const failClosed = () => {
+  // Closes the tabs K opened as well, unless `leaveTabs` leaves them; resolves to those still open.
+  const failClosed = ({leaveTabs = false, ...options} = {}) => {
     if (!failClosedPromise)
       failClosedPromise = (async () => {
         closed = true;
         if (contextPromise) await contextPromise.catch(() => {});
-        if (context) await context.close();
+        return context?.close({leaveTabs, ...options});
       })();
     return failClosedPromise;
   };
@@ -224,12 +222,6 @@ export async function createBrowserLiveSession(profile, {launchContext, download
     reloadPageAtIndex,
     getState: state,
     failClosed,
-    close() {
-      if (!closePromise)
-        closePromise = (async () => {
-          await failClosed().catch(() => {});
-        })();
-      return closePromise;
-    }
+    close: failClosed
   };
 }

@@ -2,7 +2,8 @@ import {workerEnded} from './worker-status.mjs';
 
 // Session-local presentation state: never infer completion from saved history
 // or a child's result. A fresh main turn must have actually run in this process.
-export function createCompletionAttention() {
+// onFinished hears once about each such turn that really finished.
+export function createCompletionAttention({onFinished = () => {}} = {}) {
   const runs = new Map(),
     unread = new Map();
   let sequence = 0;
@@ -49,6 +50,7 @@ export function createCompletionAttention() {
         return;
       run.armed = false;
       unread.set(id, {sequence: ++sequence});
+      onFinished(state);
     },
     get state() {
       return {sequence, unread: [...unread].map(([threadId, item]) => ({threadId, ...item}))};

@@ -102,14 +102,15 @@ function setup(t) {
       notices.push(structuredClone(records.get(id)));
     }
   });
-  const add = (id = 'job') => {
+  const add = (id = 'job', extra = {}) => {
     const record = {
       requestId: id,
       parentId: 'parent',
-      provider: 'gemini',
+      provider: 'codex',
       status: 'running',
       settled: false,
-      startedAt: 0
+      startedAt: 0,
+      ...extra
     };
     records.set(id, record);
     watch.observe(record);
@@ -271,4 +272,196 @@ test('quiet notice names an unfinished tool as evidence without changing notice 
   await f.tick(300000);
   assert.equal(f.notices.filter(n => n.requestId === 'plain').at(-1).inspection.noticeId, firstId, 'tool evidence alone does not re-wake the parent');
   assert.match(workerNoticeText([waiting]), /pendingTool/);
+});
+
+test('Gemini pure reasoning waits 10 minutes before waking parent while other cores stay at 5 minutes', async t => {
+  const f = setup(t);
+  const gemini = f.add('gemini-think', {provider: 'gemini', activity: {startedAt: 0, lastEventAt: 0, phase: 'active', phaseSince: 0}});
+  for (const provider of ['codex', 'claude', 'grok', 'deepseek', 'api']) f.add(`${provider}-think`, {provider});
+
+  await f.tick(299999);
+  assert.equal(f.notices.length, 0);
+  await f.tick(1);
+  assert.deepEqual(
+    f.notices.map(n => n.requestId).sort(),
+    ['api-think', 'claude-think', 'codex-think', 'deepseek-think', 'grok-think'],
+    'all non-Gemini cores still wake at 5 minutes'
+  );
+  // Direct observation remains honest about elapsed silence (no fake recent state).
+  assert.equal(workerObservation(gemini, {owned: true, now: 300000}).activity, 'quiet');
+
+  await f.tick(299999);
+  assert.equal(
+    f.notices.some(n => n.requestId === 'gemini-think'),
+    false,
+    'Gemini pure reasoning stays quiet through 9m59.999s'
+  );
+  await f.tick(1);
+  const geminiNotices = f.notices.filter(n => n.requestId === 'gemini-think');
+  assert.equal(geminiNotices.length, 1);
+  assert.equal(geminiNotices[0].inspection.checkedAt, 600000);
+  assert.equal(geminiNotices[0].inspection.source, 'K-owned agy run');
+
+  // Post-publish rechecks continue every 5 minutes without changing noticeId.
+  await f.tick(300000);
+  const rechecked = f.notices.filter(n => n.requestId === 'gemini-think');
+  assert.equal(rechecked.length, 2);
+  assert.equal(rechecked[1].inspection.noticeId, geminiNotices[0].inspection.noticeId);
+});
+
+test('Gemini still wakes at 5 minutes for unfinished tools, tool phase, diagnostics, starting or unresolved status', async t => {
+  const f = setup(t);
+  f.add('gemini-pending-tool', {
+    provider: 'gemini',
+    activity: {startedAt: 0, lastEventAt: 0, phase: 'active', phaseSince: 0, pendingTool: {name: 'run_command', since: 0}}
+  });
+  f.add('gemini-unnamed-tool', {
+    provider: 'gemini',
+    activity: {startedAt: 0, lastEventAt: 0, phase: 'tool', phaseSince: 0}
+  });
+  f.add('gemini-tool-error', {provider: 'gemini', toolErrors: [{tool: 'run_command', error: 'exit 1'}]});
+  f.add('gemini-denied', {provider: 'gemini', deniedTools: [{tool: 'write_file', target: '../out'}]});
+  f.add('gemini-starting', {provider: 'gemini', status: 'starting'});
+  f.add('gemini-unresolved', {provider: 'gemini', status: 'unresolved'});
+  f.add('gemini-clean', {provider: 'gemini', activity: {startedAt: 0, lastEventAt: 0, phase: 'starting', phaseSince: 0}});
+
+  await f.tick(300000);
+  assert.deepEqual(
+    f.notices.map(n => n.requestId).sort(),
+    [
+      'gemini-denied',
+      'gemini-pending-tool',
+      'gemini-starting',
+      'gemini-tool-error',
+      'gemini-unnamed-tool',
+      'gemini-unresolved'
+    ]
+  );
+  await f.tick(300000);
+  assert.equal(
+    f.notices.some(n => n.requestId === 'gemini-clean'),
+    true
+  );
+});
+
+test('Gemini quiet deadline tightens immediately on diagnostics, relaxes on start, and never loops on inspect throw', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  let now = 0,
+    reads = 0,
+    failInspect = false;
+  const notices = [],
+    records = new Map();
+  const watch = createWorkerWatch({
+    now: () => now,
+    quietMs: 300000,
+    inspect: async ({requestId}) => {
+      reads++;
+      if (failInspect) throw Error('read failed');
+      return records.get(requestId);
+    },
+    publish: (id, inspection) => {
+      const rec = records.get(id);
+      rec.inspection = inspection;
+      notices.push(structuredClone(rec));
+      // Mirror luna-bridge: publish triggers changed() -> watch.observe(record) synchronously.
+      watch.observe(rec);
+    }
+  });
+  t.after(() => watch.clear());
+  const tick = async ms => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    await flush();
+  };
+
+  // 1. starting -> running at the same timestamp relaxes cleanly from 5m to 10m.
+  const relax = {requestId: 'relax', parentId: 'p', provider: 'gemini', status: 'starting', settled: false, startedAt: 0};
+  records.set(relax.requestId, relax);
+  watch.observe(relax);
+  relax.status = 'running';
+  watch.observe(relax);
+
+  // 2. Pure reasoning getting a toolError before 5m tightens to 5m.
+  const earlyErr = {requestId: 'early-err', parentId: 'p', provider: 'gemini', status: 'running', settled: false, startedAt: 0};
+  records.set(earlyErr.requestId, earlyErr);
+  watch.observe(earlyErr);
+
+  // 3. Pure reasoning getting deniedTools between 5m and 10m wakes immediately.
+  const midDeny = {requestId: 'mid-deny', parentId: 'p', provider: 'gemini', status: 'running', settled: false, startedAt: 0};
+  records.set(midDeny.requestId, midDeny);
+  watch.observe(midDeny);
+
+  await tick(100000);
+  earlyErr.toolErrors = [{tool: 'read_file', error: 'ENOENT'}];
+  watch.observe(earlyErr);
+
+  await tick(200000); // t = 300000
+  assert.deepEqual(notices.map(n => n.requestId), ['early-err']);
+
+  await tick(50000); // t = 350000
+  midDeny.deniedTools = [{tool: 'write_file', target: '../x'}];
+  watch.observe(midDeny);
+  await tick(1); // t = 350001
+  assert.equal(notices.at(-1).requestId, 'mid-deny');
+
+  // 4. If inspect() throws on a Gemini record at 10m, synchronous observe() in publish must not loop at 1ms.
+  failInspect = true;
+  await tick(249999); // t = 600000 -> relax (10m) and early-err recheck (5m+5m) both fire and throw
+  const relaxNotices = notices.filter(n => n.requestId === 'relax');
+  assert.equal(relaxNotices.length, 1);
+  assert.equal(relaxNotices[0].inspection.statusObserved, 'unresolved');
+  const readsAt600 = reads;
+  await tick(1000); // t = 601000 -> no spin loop!
+  assert.equal(reads, readsAt600, 'failed inspect must not trigger a 1ms observe loop');
+});
+
+test('ACP title updates on running DeepSeek/Grok tools never delay their 5-minute quiet watch', async t => {
+  const {createWorkActivity} = await import('../src/work-activity.mjs');
+  t.mock.timers.enable({apis: ['setTimeout']});
+  let now = 0;
+  const notices = [],
+    records = new Map();
+  const watch = createWorkerWatch({
+    now: () => now,
+    quietMs: 300000,
+    inspect: async ({requestId}) => records.get(requestId),
+    publish: (id, inspection) => {
+      const rec = records.get(id);
+      rec.inspection = inspection;
+      notices.push({requestId: id, checkedAt: inspection.checkedAt});
+      watch.observe(rec);
+    }
+  });
+  t.after(() => watch.clear());
+  const tick = async ms => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    await flush();
+  };
+
+  for (const provider of ['deepseek', 'grok']) {
+    const rec = {requestId: `${provider}-acp-title`, parentId: 'p', provider, status: 'running', settled: false, startedAt: 0};
+    const act = createWorkActivity(rec, () => now);
+    act.begin();
+    act.tool('call-1', false, 'tool', 'Running command');
+    rec.lastActivityAt = rec.activity.lastEventAt;
+    records.set(rec.requestId, rec);
+    watch.observe(rec);
+
+    await tick(299999);
+    assert.equal(notices.filter(n => n.requestId === rec.requestId).length, 0);
+    // Title changes while the same tool is still in_progress (as DeepSeek/Grok ACP emit).
+    act.tool('call-1', false, 'tool', 'Still running command (title changed)');
+    rec.lastActivityAt = rec.activity.lastEventAt;
+    watch.observe(rec);
+
+    await tick(1);
+    assert.equal(
+      notices.filter(n => n.requestId === rec.requestId).length,
+      1,
+      `${provider} must still wake at 300,000ms after in-progress title change`
+    );
+    now = 0;
+    watch.clear();
+  }
 });

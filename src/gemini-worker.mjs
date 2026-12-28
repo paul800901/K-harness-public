@@ -1,4 +1,4 @@
-import {createWorkActivity, geminiWorkActivity} from './work-activity.mjs';
+import {createWorkActivity, geminiWorkActivity, createGeminiToolTracker} from './work-activity.mjs';
 import {spawn, execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash, randomUUID} from 'node:crypto';
@@ -491,8 +491,16 @@ export function geminiToolGuidance(accessMode, googleOpsServer = null, {acp = fa
 }
 export const GEMINI_BROWSER_GUIDANCE =
   '使用 k_browser 前先讀取該 MCP 工具目前的定義，不憑記憶猜參數。頁面快照的 [ref=e13] 在 browser_click 的參數是 {"target":"e13"}，不是 {"ref":"e13"} 或 {"target":"ref=e13"}；其他工具依各自定義。';
+// Classify this exact native reply only; it is not evidence for account switching.
+export function geminiQuotaNotice(text) {
+  if (typeof text !== 'string') return null;
+  const match = /^⚠\uFE0F? Individual quota reached\. Please upgrade your subscription to increase your limits\.(?: Resets in ((?:\d+[dhms])+)\.)?$/u.exec(text.trim());
+  if (!match) return null;
+  const reset = match[1]?.replace(/d/g, ' 天 ').replace(/h/g, ' 小時 ').replace(/m/g, ' 分 ').replace(/s/g, ' 秒').trim();
+  return 'Gemini 回報個人額度已達上限，這次要求未完成。' + (reset ? '原生回報約 ' + reset + '後重設。' : '');
+}
 export const GEMINI_MEDIA_GUIDANCE =
-  '圖片、PDF、WAV／MP3／M4A 音訊及 MP4 影片可用原生 view_file 讀取已授權的檔案路徑；PDF 保留圖像與版面，不只抽文字。遇到不支援、超限或讀取失敗就說明，不以檔名、逐字稿或自行抽幀冒充看過／聽過原檔；不自行上傳其他服務或改用 API 計費。';
+  '圖片、PDF、WAV／MP3／M4A 音訊及 MP4 影片可用原生 read_file 讀取已授權的檔案路徑；PDF 保留圖像與版面，不只抽文字。遇到不支援、超限或讀取失敗就說明，不以檔名、逐字稿或自行抽幀冒充看過／聽過原檔；不自行上傳其他服務或改用 API 計費。';
 export function geminiInstruction(
   task,
   accessMode,
@@ -532,38 +540,74 @@ const denied = message =>
   /\bpermission(?:s)?\s+(?:was\s+|were\s+|is\s+)?denied\b|\bdenied\s+(?:the\s+)?permission\b|configured deny rule|auto-denied/iu.test(
     message
   );
-function targetFrom(info) {
-  const p = info.parameters ?? {};
-  if (p.ServerName && p.ToolName) return `${p.ServerName}/${p.ToolName}`.slice(0, 1000);
-  const value =
-    p.TargetFile ??
-    p.AbsolutePath ??
-    p.FilePath ??
-    p.Url ??
-    p.CommandLine ??
-    p.command ??
-    p.target ??
-    p.ToolName ??
-    p.tool;
-  if (typeof value === 'string') return value.slice(0, 1000);
-  return (
-    errorText(info.error)
-      .match(/(?:write_file|read_file|read_url|command|mcp)\(([^\n]+)\)/u)?.[1]
-      ?.slice(0, 1000) ?? ''
-  );
-}
 
 /** Feed arbitrary UTF-8 chunks; retain only the last result and bounded errors. */
-export function geminiStream(onEvent = () => {}, onDiagnostic = () => {}) {
+export function geminiStream(onEvent = () => {}, onDiagnostic = () => {}, {acceptResult} = {}) {
   const decoder = new StringDecoder('utf8');
   let pending = '',
     result,
-    init;
+    init,
+    turnFinished = false,
+    lastResultTurns = 0,
+    lastDeniedJson = '[]';
   const toolErrors = [],
-    deniedTools = [],
+    explicitDenied = [],
     seen = new Set(),
+    seenStepErrors = new Set(),
     lastTools = new Map(),
+    tracker = createGeminiToolTracker(),
+    currentTurnExplicit = new Set(),
+    turnInferred = new Map(),
     writeTargets = new Set();
+  const inferredFor = turn => {
+    let map = turnInferred.get(turn);
+    if (!map) {
+      map = new Map();
+      turnInferred.set(turn, map);
+    }
+    return map;
+  };
+  const computeDeniedTools = () => {
+    const out = [];
+    const add = item => {
+      if (out.length < 20 && !out.some(t => t.tool === item.tool && t.target === item.target)) out.push(item);
+    };
+    for (const item of explicitDenied) add(item);
+    for (const map of turnInferred.values()) for (const item of map.values()) add(item);
+    return out;
+  };
+  const syncDenied = () => {
+    const next = computeDeniedTools();
+    const json = JSON.stringify(next);
+    if (json === lastDeniedJson) return null;
+    lastDeniedJson = json;
+    return next;
+  };
+  const addExplicitDenied = (tool, target) => {
+    if (explicitDenied.length >= 20 || explicitDenied.some(t => t.tool === tool && t.target === target)) return;
+    explicitDenied.push({tool, target});
+  };
+  const resetTurn = () => {
+    turnFinished = false;
+    tracker.nextTurn();
+    lastTools.clear();
+    currentTurnExplicit.clear();
+  };
+  const settleDeniedActions = candidate => {
+    if (!Array.isArray(candidate?.denied_actions)) return;
+    for (const action of candidate.denied_actions) {
+      if (!action || typeof action !== 'object' || Array.isArray(action)) continue;
+      const key = typeof action.action === 'string' && action.action.trim() ? action.action.trim() : null;
+      const display =
+        typeof action.display_name === 'string' && action.display_name.trim() ? action.display_name.trim() : null;
+      if (!key && !display) continue;
+      if (key && currentTurnExplicit.has(key)) continue;
+      const entry = (key && lastTools.get(key)) || {tool: display ?? key, target: ''};
+      inferredFor(tracker.turn).set(key ?? `display:${display}`, {tool: entry.tool, target: entry.target});
+    }
+    const nextDenied = syncDenied();
+    if (nextDenied) onDiagnostic({toolErrors: structuredClone(toolErrors), deniedTools: structuredClone(nextDenied)});
+  };
   const actions = {
     write_to_file: 'write_file',
     replace_file_content: 'write_file',
@@ -580,29 +624,83 @@ export function geminiStream(onEvent = () => {}, onDiagnostic = () => {}) {
     } catch {
       return;
     }
+    if (!event || typeof event !== 'object' || Array.isArray(event)) return;
     const target = geminiWriteTarget(event.step_update);
     if (target) writeTargets.add(target);
+    const isResult = event.event === 'result' || event.type === 'result';
+    let acceptedResult = false;
+    if (isResult) {
+      const candidate = event.result ?? event;
+      acceptedResult = acceptResult
+        ? Boolean(acceptResult(event))
+        : !(Number.isInteger(candidate?.num_turns) && candidate.num_turns <= lastResultTurns);
+      if (acceptedResult) {
+        if (!acceptResult && turnFinished) resetTurn();
+        result = candidate;
+        if (Number.isInteger(candidate?.num_turns)) lastResultTurns = candidate.num_turns;
+        settleDeniedActions(candidate);
+        if (!acceptResult && Number.isInteger(candidate?.num_turns)) turnFinished = true;
+      }
+    }
     try {
-      onEvent(event);
+      onEvent(event, {acceptedResult});
     } catch (error) {
       onDiagnostic({callbackError: String(error.message)});
     }
-    if (event.event === 'result' || event.type === 'result') result = event.result ?? event;
     if (event.event === 'init') init = event.init;
     const step = event.step_update;
-    if (!step) return;
-    const info = step.tool_info ?? {};
-    const name = info.name ?? step.tool_name ?? 'unknown';
-    lastTools.set(actions[name] ?? name, {tool: name, target: targetFrom(info)});
-    const message = errorText(info.error ?? step.error);
+    if (!step || typeof step !== 'object' || Array.isArray(step)) return;
+    const info =
+      step.tool_info && typeof step.tool_info === 'object' && !Array.isArray(step.tool_info) ? step.tool_info : null;
+    if (turnFinished && !tracker.isTrailing(step)) resetTurn();
+    const observed = tracker.observe(step);
+    if (!observed || observed.ignored) return;
+    const isTool = observed.isTool;
+    const name = isTool ? observed.tool : 'unknown';
+    const toolTarget = isTool ? observed.toolTarget : '';
+    const actionKey = actions[name] ?? name;
+    if (
+      isTool &&
+      !observed.alreadyEnded &&
+      observed.ownerTurn === tracker.turn &&
+      !observed.unmatchedConflict &&
+      (observed.ownTarget || (observed.explicitTool && (!observed.done || !lastTools.has(actionKey))))
+    )
+      lastTools.set(actionKey, {tool: name, target: toolTarget});
+    const message =
+      errorText(info?.error ?? step.error) || (isTool && ['ERROR', 'FAILED'].includes(step.state) ? step.state : '');
     if (!message) return;
-    const entry = {tool: name, target: targetFrom(info), error: message.slice(0, 1000)};
+    const entry = {tool: name, target: toolTarget, error: message.slice(0, 1000)};
     const key = JSON.stringify(entry);
-    if (seen.has(key)) return;
+    if (!isTool) {
+      const nonToolKey = `${observed.stepId ?? ''}:${step.step_type ?? ''}:${key}`;
+      if (seenStepErrors.has(nonToolKey)) return;
+      seenStepErrors.add(nonToolKey);
+    }
+    const isDenied = denied(message);
+    let deniedChanged = false;
+    if (isDenied) {
+      const deniedKey = actions[entry.tool] ?? entry.tool;
+      if (!isTool || !observed.unmatchedConflict) {
+        if (!isTool || observed.ownerTurn === tracker.turn) currentTurnExplicit.add(deniedKey);
+        const ownerTurn = isTool ? observed.ownerTurn : tracker.turn;
+        const ownerInferred = turnInferred.get(ownerTurn);
+        if (ownerInferred) {
+          ownerInferred.delete(deniedKey);
+          if (!ownerInferred.size) turnInferred.delete(ownerTurn);
+        }
+      }
+      addExplicitDenied(entry.tool, entry.target);
+      deniedChanged = Boolean(syncDenied());
+    }
+    if (seen.has(key)) {
+      if (deniedChanged)
+        onDiagnostic({toolErrors: structuredClone(toolErrors), deniedTools: structuredClone(computeDeniedTools())});
+      return;
+    }
     seen.add(key);
     if (toolErrors.length < 20) toolErrors.push(entry);
-    if (denied(message) && deniedTools.length < 20) deniedTools.push({tool: entry.tool, target: entry.target});
-    onDiagnostic({toolErrors: structuredClone(toolErrors), deniedTools: structuredClone(deniedTools)});
+    onDiagnostic({toolErrors: structuredClone(toolErrors), deniedTools: structuredClone(computeDeniedTools())});
   }
   function feed(text) {
     pending += text;
@@ -614,18 +712,11 @@ export function geminiStream(onEvent = () => {}, onDiagnostic = () => {}) {
   }
   return {
     write: chunk => feed(decoder.write(chunk)),
+    resetTurn,
     end() {
       feed(decoder.end());
       if (pending) line(pending);
-      for (const action of result?.denied_actions ?? []) {
-        const entry = lastTools.get(action.action) ?? {
-          tool: action.display_name ?? action.action ?? 'unknown',
-          target: ''
-        };
-        if (deniedTools.length < 20 && !deniedTools.some(t => t.tool === entry.tool && t.target === entry.target))
-          deniedTools.push(entry);
-      }
-      return {result, init, toolErrors, deniedTools, writeTargets: [...writeTargets]};
+      return {result, init, toolErrors, deniedTools: computeDeniedTools(), writeTargets: [...writeTargets]};
     }
   };
 }
@@ -657,10 +748,12 @@ export function geminiOutcome(
           : reason
     };
   const diagnostic = `${errorText(result?.error)}\n${stderr}`;
+  const quotaNotice = result?.status === 'SUCCESS' && !result?.error ? geminiQuotaNotice(output) : null;
   let error,
-    quotaCheckNeeded = false;
+    quotaCheckNeeded = false,
+    quotaNoticeUsed = false;
   const noOutput = /no output produced/iu.test(diagnostic),
-    permissionBlocked = noOutput && (deniedTools.length > 0 || denied(diagnostic));
+    permissionBlocked = (noOutput || Boolean(quotaNotice)) && (deniedTools.length > 0 || denied(diagnostic));
   if (permissionBlocked) {
     const labels = {
       view_file: '讀取檔案',
@@ -676,6 +769,10 @@ export function geminiOutcome(
   } else if (noOutput) error = 'agy no output produced（沒有最終回答；未取得足以確認原因的證據）。';
   else if (/authentication required|not (?:logged|signed) in|unauthenticated|login required/iu.test(diagnostic))
     error = 'agy 未登入；請由使用者操作官方登入。';
+  else if (code === 0 && quotaNotice) {
+    error = quotaNotice;
+    quotaNoticeUsed = true;
+  }
   else if (/quota|resource.exhausted|rate.limit|credits?.*(?:exhausted|insufficient)/iu.test(diagnostic)) {
     error = 'agy 額度或速率限制；未重試或換模。';
     quotaCheckNeeded = true;
@@ -698,7 +795,9 @@ export function geminiOutcome(
                 ? 'native-result-error'
                 : !output.trim()
                   ? 'no-output'
-                  : 'unknown'
+                  : quotaNoticeUsed
+                    ? 'quota-notice'
+                    : 'unknown'
         }
       : {}),
     ...(quotaCheckNeeded ? {quotaCheckNeeded: true} : {})
@@ -861,7 +960,7 @@ export function geminiProcess(
 }
 
 // agy print reads one NDJSON message per turn, preserving the same native conversation until stdin ends.
-function geminiQuestionExchange(instruction, askParent, signal, refreshAnswer) {
+function geminiQuestionExchange(instruction, askParent, signal, refreshAnswer, onTurnStart = () => {}) {
   let input, conversationId, finalResult, error;
   let turn = 1,
     waiting = false;
@@ -871,12 +970,13 @@ function geminiQuestionExchange(instruction, askParent, signal, refreshAnswer) {
       input = stream;
       send(instruction);
     },
+    acceptingSteps: () => !waiting && !finalResult && !error,
     observe(event) {
-      if (waiting || finalResult || error || (event.event ?? event.type) !== 'result') return;
+      if (waiting || finalResult || error || (event.event ?? event.type) !== 'result') return false;
       const result = event.result ?? event;
       // An old result is not an acknowledgement of a later answer.
       if (turn > 1 && result.status === 'SUCCESS' && Number.isInteger(result.num_turns) && result.num_turns < turn)
-        return;
+        return false;
       const question = result.status === 'SUCCESS' && !result.error && workerQuestionFrom(result.response);
       if (
         (question || (turn > 1 && result.status === 'SUCCESS')) &&
@@ -887,12 +987,12 @@ function geminiQuestionExchange(instruction, askParent, signal, refreshAnswer) {
       ) {
         error = Error('agy 未確認原生對話與回合，未再送入答覆。');
         input.end();
-        return;
+        return false;
       }
       if (!question) {
         finalResult = result;
         input.end();
-        return;
+        return true;
       }
       conversationId = result.conversation_id;
       waiting = true;
@@ -902,6 +1002,7 @@ function geminiQuestionExchange(instruction, askParent, signal, refreshAnswer) {
           const content = await refreshAnswer(answer);
           if (!input.isOpen()) return;
           turn++;
+          onTurnStart();
           waiting = false;
           send(content);
         })
@@ -909,6 +1010,7 @@ function geminiQuestionExchange(instruction, askParent, signal, refreshAnswer) {
           error = failure;
           input.end();
         });
+      return true;
     },
     result() {
       if (error) throw error;
@@ -1142,30 +1244,42 @@ export function createGeminiWorker({
           Boolean(askParent)
         );
         let commonKey = prepared.commonKey;
-        const exchange = askParent
-          ? geminiQuestionExchange(instruction, askParent, signal, async answer => {
-              const common = await writeGeminiCommonRule(runHome, root, commonKey);
-              commonKey = common.key;
-              return common.notice ? `${common.notice}\n\n${answer}` : answer;
-            })
-          : null;
         const telemetry = {},
           activity = createWorkActivity(telemetry);
-        parser = geminiStream(event => {
-          exchange?.observe(event);
-          const previous = telemetry.activity;
-          geminiWorkActivity(activity, event);
-          if (telemetry.activity !== previous) onActivity(telemetry.activity);
-          if (
-            ['error', 'result'].includes(event.event ?? event.type) &&
-            /quota|resource.exhausted|rate.limit|credits?.*(?:exhausted|insufficient)/iu.test(
-              errorText(event.error ?? event.result?.error)
+        const exchange = askParent
+          ? geminiQuestionExchange(
+              instruction,
+              askParent,
+              signal,
+              async answer => {
+                const common = await writeGeminiCommonRule(runHome, root, commonKey);
+                commonKey = common.key;
+                return common.notice ? `${common.notice}\n\n${answer}` : answer;
+              },
+              () => {
+                parser?.resetTurn();
+                activity.resetSteps();
+              }
             )
-          )
-            void Promise.resolve()
-              .then(onQuotaHint)
-              .catch(() => {});
-        }, onDiagnostic);
+          : null;
+        parser = geminiStream(
+          event => {
+            const previous = telemetry.activity;
+            geminiWorkActivity(activity, event, {settleOnly: Boolean(exchange && !exchange.acceptingSteps())});
+            if (telemetry.activity !== previous) onActivity(telemetry.activity);
+            if (
+              ['error', 'result'].includes(event.event ?? event.type) &&
+              /quota|resource.exhausted|rate.limit|credits?.*(?:exhausted|insufficient)/iu.test(
+                errorText(event.error ?? event.result?.error)
+              )
+            )
+              void Promise.resolve()
+                .then(onQuotaHint)
+                .catch(() => {});
+          },
+          onDiagnostic,
+          {acceptResult: exchange ? event => exchange.observe(event) : () => true}
+        );
         const args = [
           '-p',
           exchange ? '' : instruction,

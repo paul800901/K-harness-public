@@ -110,6 +110,8 @@ try {
   await features.click();
   const publicFeature = name => settings.getByRole('row').filter({has: page.getByRole('cell', {name, exact: true})});
   await publicFeature('語音秘書艾瑪通話').getByRole('cell', {name: '另設', exact: true}).waitFor();
+  await publicFeature('語音更正與喊停').getByRole('cell', {name: '另設', exact: true}).waitFor();
+  await publicFeature('圖片圈選、箭頭、文字與標示副本').getByRole('cell', {name: '✓', exact: true}).waitFor();
   await publicFeature('原型的 Gemini 多帳號即時額度、一鍵切換與借用歸還').getByRole('cell', {name: '—', exact: true}).waitFor();
   await features.click();
   await settings.getByRole('button', {name: '登入 GPT / Codex', exact: true}).waitFor();

@@ -515,7 +515,7 @@ test('the conversation controller relays through the schedule send path and repo
           return {threadId: data.threadId};
         },
         async send(data) {
-          this.state.messages.push({id: 'u1', role: 'user', text: data.text, createdAt: new Date().toISOString()});
+          this.state.messages.push({id: 'u1', role: 'user', text: data.text, source: data.source, createdAt: new Date().toISOString()});
           this.state.busy = true;
           this.state.status = 'working';
           onChange();
@@ -547,6 +547,7 @@ test('the conversation controller relays through the schedule send path and repo
     const target = controllers.find(c => c.state.threadId === 'room-target');
     assert(target, 'the unopened room was opened in the background');
     assert(target.state.messages[0].text.startsWith(relayMarker(result.code)));
+    assert.equal(target.state.messages[0].source, 'voice');
     assert.equal(cc.state.threadId, null, 'the shown room did not change');
     const archived = await cc.voice.tool({name: 'room_send', args: {threadId: 'room-old', text: 'x'}});
     assert.match(archived.error, /封存/);
@@ -559,9 +560,98 @@ test('the conversation controller relays through the schedule send path and repo
     // An external assistant (外接助理) takes the same send path under its own name, outside the secretary room.
     const muse = await cc.externalAssistant('Muse').tool({name: 'room_send', args: {threadId: 'room-target', text: '順便看排程'}}, 'external');
     assert.equal(muse.status, 'sent');
+    assert.equal(target.state.messages.at(-1).source, 'external');
     assert(target.state.messages.at(-1).text.startsWith(relayMarker(muse.code, 'Muse 轉達')));
     assert(!(await cc.voice.entries()).entries.some(e => e.code === muse.code));
     assert.match(await readFile(path.join(root, '.runtime/external-assistants/Muse.jsonl'), 'utf8'), new RegExp(muse.code));
+  } finally {
+    await cc.close();
+  }
+});
+
+test('both voice secretaries interrupt just the named work and never queue or retarget a stale correction', async () => {
+  const root = await tempRoot('voice-control');
+  const components = new Set(['codex', 'gptSecretary', 'emma']);
+  const threadId = 'room-active';
+  await saveMainSession(root, {threadId, title: '操作房', model: 'gpt-6-astra', workspace: root});
+  await saveMainSession(root, {threadId: 'room-closed', title: '另一房', model: 'gpt-6-astra', workspace: root});
+  const calls = [];
+  let active;
+  const interrupts = [];
+  const cc = createConversationController({root,
+    browserEndTurn: async (state, {finished}) => {if (!finished) interrupts.push(state.threadId);},
+    componentEnabled: name => components.has(name),
+    codexFactory: () => ({
+    state: {provider: 'codex', model: 'gpt-6-astra', workspace: root, messages: [], status: 'ready', busy: false},
+    async models() {return {models: [{model: 'gpt-6-astra'}]};},
+    async usage() {return {};},
+    async selectWorkspace() {return {workspace:root};},
+    async open(data) {this.state.threadId = data.threadId; return {threadId: data.threadId};},
+    async send() {
+      active = this;
+      this.runningWorkId = 'first';
+      Object.assign(this.state, {busy: true, status: 'working'});
+      return {sent: true};
+    },
+    async steer(data) {
+      if (this.beforeSteer) this.beforeSteer();
+      if (!data.canDeliver()) throw Object.assign(Error('指令已過期'), {notSent: true});
+      data.beforeSteer();
+      calls.push(data.text);
+      return {steered: true};
+    },
+    async stop() {calls.push('stop'); return {stopRequested: true};},
+    async workers() {return [];},
+    async close() {}
+  })});
+  try {
+    const sent = await cc.voice.tool({name: 'room_send', args: {threadId, text: '開始'}});
+    assert.equal(sent.status, 'sent', JSON.stringify(sent));
+    const current = async () => (await cc.voice.tool({name: 'room_list'})).rooms.find(r => r.threadId === threadId).workId;
+    assert.equal(await current(), undefined);
+    assert.match((await cc.voice.tool({name: 'room_control'})).error, /未啟用/);
+    components.add('voiceControl');
+    const setup = await cc.voice.gptSetup();
+    assert.ok(setup.tools.some(t => t.name === 'room_control'));
+    assert.match(setup.instructions, /口頭確認，才用 room_control/);
+    const workId = await current();
+    assert.ok(workId);
+    const control = (args, toolCallId, source = 'emma') =>
+      cc.voice.tool({name: 'room_control', args: {threadId, workId, ...args}, callId: 'voice-test', toolCallId}, source);
+    const correction = {action: 'correct', text: '點左邊'};
+    assert.equal((await control({...correction, threadId: 'room-closed'}, 'inactive')).status, 'not-sent');
+    assert.deepEqual(interrupts, []);
+    assert.ok((await control(correction, 'ext', 'external')).error);
+    components.delete('voiceControl');
+    assert.match((await control(correction, 'off')).error, /未啟用/);
+    components.add('voiceControl');
+    components.delete('emma');
+    assert.ok((await control(correction, 'no-emma')).error);
+    assert.equal((await control(correction, 'only-gpt', 'gpt')).status, 'corrected');
+    components.add('emma');
+    assert.match((await control({action:'stop', text:'多餘'}, 'extra')).error, /喊停/);
+    assert.equal((await control(correction, 'a')).status, 'corrected');
+    assert.equal((await control(correction, 'a')).status, 'not-sent');
+    assert.deepEqual(interrupts, [threadId, threadId]);
+    assert.match(calls[0], /點左邊/);
+    active.beforeSteer = () => {components.delete('voiceControl');};
+    assert.equal((await control(correction, 'disabled-midway')).status, 'not-sent');
+    components.add('voiceControl');
+    active.beforeSteer = () => {active.runningWorkId = 'second';};
+    assert.equal((await control(correction, 'b', 'gpt')).status, 'not-sent');
+    assert.deepEqual(interrupts, [threadId, threadId], 'rejected steer did not interrupt the browser');
+    assert.equal((await control({action:'stop'}, 'c')).status, 'not-sent');
+    const next = await current();
+    assert.notEqual(next, workId);
+    assert.equal((await control({action:'stop', workId: next}, 'd', 'gpt')).status, 'stopping');
+    assert.equal((await control({action:'stop', workId: next}, 'e')).status, 'not-sent');
+    assert.deepEqual(calls.slice(2), ['stop']);
+    assert.deepEqual(interrupts, [threadId, threadId, threadId]);
+    active.state.busy = false;
+    assert.equal(await current(), undefined);
+    active.state.busy = true;
+    assert.notEqual(await current(), next, 'idle invalidated the prior work even if a provider reused a turn ID');
+    assert.equal((await control({action:'stop', workId: next}, 'late')).status, 'not-sent');
   } finally {
     await cc.close();
   }

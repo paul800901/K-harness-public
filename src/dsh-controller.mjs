@@ -10,6 +10,8 @@ import {
   killDshTree,
   dshToolName,
   dshPatchFiles,
+  DSH_SANDBOX_GUIDANCE,
+  dshSandboxIssue,
   DSH_EDIT_TOOLS,
   DSH_MISSING
 } from './dsh-acp.mjs';
@@ -41,6 +43,9 @@ export const DEEPSEEK_PROFILE = {
   initialQuota: {status: 'unavailable', windows: [], note: '尚未查詢 DeepSeek 帳戶餘額。'},
   hasQuota: quota => quota?.balance != null,
   accessError: 'DeepSeek 提供唯讀、要求核准或完整存取權；未提供代我核准。',
+  sandboxGuidance: DSH_SANDBOX_GUIDANCE,
+  sandboxIssue: dshSandboxIssue,
+  imageGuidance: '圖片以原生 read_image 讀取 readPath。若讀取失敗，請說明未能看圖。',
   accessGuidance: {
     'read-only':
       '目前權限：唯讀。DeepSeek Harness 原生沙盒只允許讀取與唯讀命令；需要寫入或升級權限時 K 一律拒絕（拒絕會結束本回合）。需要寫入時先說明，由本人改權限。',

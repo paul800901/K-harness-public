@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir, mkdtemp} from 'node:fs/promises';
 import path from 'node:path';
-import os from 'node:os';
+import {scratchBase} from './scratch.mjs';
 import {createExternalBrowserGateway} from '../src/external-browser-gateway.mjs';
 
 test('browser operations continue without automatic human-yield hooks', async () => {
@@ -33,7 +33,7 @@ async function read(response) {
   return JSON.parse(data || text);
 }
 async function fixture(settings = {}) {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'k-external-gateway-')),
+  const root = await mkdtemp(path.join(scratchBase, 'k-external-gateway-')),
     directory = path.join(root, 'out'),
     profile = path.join(root, 'profiles');
   await mkdir(directory);
@@ -41,13 +41,15 @@ async function fixture(settings = {}) {
   const created = [],
     launched = [];
   async function childFactory(childOptions) {
+    await settings.beforeChild?.();
     const childName = path.basename(childOptions.profile).replace('external-', ''),
       mode = childName.split('-')[0];
-    const record = {mode, options: childOptions, calls: []};
+    const record = {mode, options: childOptions, calls: [], closes: []};
     created.push(record);
     let busy = false;
     const reply = message => Response.json(message);
     const request = async (m, signal) => {
+      if (m.params?.name === 'refused') return reply({jsonrpc: '2.0', id: m.id, result: {isError: true, content: []}});
       if (m.method === 'initialize')
         return reply({
           jsonrpc: '2.0',
@@ -97,10 +99,16 @@ async function fixture(settings = {}) {
     const gateway = {
       request,
       async getState() {
-        return {available: true, busy};
+        return record.gatewayClosed ? {available: false, busy, recoveryRequired: true} : {available: true, busy};
       },
-      async close() {
+      async close(options) {
         record.gatewayClosed = true;
+        const {stopSignal, discardBlank, ...decision} = options ?? {};
+        record.discardBlank = discardBlank;
+        record.stopSignal = stopSignal;
+        record.closes.push(decision);
+        if (settings.failClose) throw Error('close not confirmed');
+        return record.leftTabs;
       }
     };
     record.gateway = gateway;
@@ -114,7 +122,12 @@ async function fixture(settings = {}) {
     ...(settings.startExternalBrowser ? {startExternalBrowser: settings.startExternalBrowser} : {}),
     launchExternalContext: async options => {
       launched.push(options);
-      return {};
+      if (settings.failLaunch) throw Error('Chrome is gone');
+      return {
+        async close() {
+          options.closed = true;
+        }
+      };
     }
   });
   const send = message =>
@@ -129,7 +142,12 @@ async function fixture(settings = {}) {
     });
   const call = (id, name, args = {}) =>
     send({jsonrpc: '2.0', id, method: 'tools/call', params: {name, arguments: args}}).then(read);
-  return {root, directory, profile, gateway, created, launched, send, call};
+  // A cancelled or timed-out call ends its session at once and leaves its page open.
+  const cutOff = (child, leftTabs) => {
+    child.leftTabs = leftTabs;
+    child.gateway.getState = async () => ({available: false, busy: false, recoveryRequired: true});
+  };
+  return {root, directory, profile, gateway, created, launched, send, call, cutOff};
 }
 async function closeFixture(f) {
   await f.gateway.close();
@@ -246,7 +264,7 @@ test('warm-up RPC errors are reported and failed child is closed with no fallbac
     const result = await f.call(1, 'browser_session', {mode: 'incognito'});
     assert.match(JSON.stringify(result), /Chrome startup refused by test/);
     assert.equal((await f.gateway.getState()).selectedMode, null);
-    assert.equal(f.created[0].gatewayClosed, true);
+    assert.deepEqual(f.created[0].closes, [{leaveTabs: false}]);
   } finally {
     await closeFixture(f);
   }
@@ -339,6 +357,39 @@ test('a failed Chrome start is reported and selects nothing', async () => {
   } finally {
     await closeFixture(f);
   }
+});
+
+test('a lone closing profile is not started twice when the recheck finds none connected', async () => {
+  let starts = 0;
+  const profileId = 'a'.repeat(32),
+    settings = {profiles: [{profileId, connected: true, modes: ['regular'], closing: true}]};
+  settings.startExternalBrowser = async () => {
+    starts++;
+    settings.profiles = [{profileId, connected: false, modes: []}];
+    return settings.profiles;
+  };
+  const f = await fixture(settings);
+  try {
+    assert.match(JSON.stringify(await f.call(1, 'browser_session', {mode: 'regular'})), /no unique connected profile/i);
+    assert.equal(starts, 1);
+    assert.equal((await f.gateway.getState()).selectedMode, null);
+  } finally { await closeFixture(f); }
+});
+
+test('an explicitly requested profile is not connected while it is still closing after the wait', async () => {
+  let starts = 0;
+  const profileId = 'a'.repeat(32),
+    settings = {profiles: [{profileId, connected: true, modes: ['regular'], closing: true}]};
+  settings.startExternalBrowser = async () => {
+    starts++;
+    return [{profileId, connected: true, modes: ['regular']}];
+  };
+  const f = await fixture(settings);
+  try {
+    assert.match(JSON.stringify(await f.call(1, 'browser_session', {mode: 'regular', profileId})), /still closing/i);
+    assert.equal(starts, 1);
+    assert.equal(f.launched.length, 0);
+  } finally { await closeFixture(f); }
 });
 
 test('profiles are discoverable on demand, ambiguous selection fails and four targets stay distinct and pinned', async () => {
@@ -458,6 +509,473 @@ test('a pinned profile that went offline is reopened itself, not replaced by a c
     const reopened = await f.call(2, 'browser_session', {mode: 'incognito'});
     assert.match(reopened.result.content[0].text, new RegExp(`profileId=${b}`));
     assert.deepEqual(starts, [b]);
+  } finally {
+    await closeFixture(f);
+  }
+});
+
+const said = reply => reply.result.content[0].text;
+async function waitFor(check) {
+  for (const end = Date.now() + 5000; !check();) {
+    assert.ok(Date.now() < end, 'timed out');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+const chromeProfile = (letter, connected = true) => ({
+  profileId: letter.repeat(32),
+  connected,
+  modes: connected ? ['regular', 'incognito'] : []
+});
+
+test('browser_close ends the session with its tabs; the next browser_session goes back to the same profile', async () => {
+  const f = await fixture({profiles: [chromeProfile('a'), chromeProfile('b')]});
+  try {
+    await f.call(1, 'browser_session', {mode: 'regular', profileId: 'b'.repeat(32)});
+    assert.match(said(await f.call(2, 'browser_close')), /now closed\. Call browser_session again/);
+    assert.deepEqual(f.created[0].closes, [{leaveTabs: false}]);
+    assert.deepEqual(f.created[0].calls, ['browser_snapshot'], 'the upstream close tool is not used');
+    assert.equal((await f.gateway.getState()).available, false);
+    assert.match(said(await f.call(3, 'browser_navigate')), /Select browser_session mode/);
+    assert.match(said(await f.call(4, 'browser_close')), /Select browser_session mode/);
+    assert.match(
+      said(await f.call(5, 'browser_session', {mode: 'regular'})),
+      new RegExp(`profileId=${'b'.repeat(32)}`)
+    );
+    assert.equal(f.created.length, 2);
+  } finally {
+    await closeFixture(f);
+  }
+});
+
+test('a finished turn closes the tabs of every mode it used, and the next one starts afresh', async () => {
+  const f = await fixture();
+  try {
+    assert.match(
+      said(await f.call(1, 'browser_session', {mode: 'regular'})),
+      /K closes the tabs opened here when this turn ends/
+    );
+    await f.call(2, 'browser_session', {mode: 'incognito'});
+    await f.gateway.endTurn({finished: true});
+    assert.deepEqual(
+      f.created.map(item => item.closes),
+      [[{leaveTabs: false}], [{leaveTabs: false}]]
+    );
+    assert.equal((await f.gateway.getState()).available, false);
+    await f.gateway.endTurn({finished: true});
+    assert.match(said(await f.call(3, 'browser_session', {mode: 'regular'})), /Selected external Chrome regular mode/);
+    assert.equal(f.created.length, 3);
+    assert.equal(f.created[2].gatewayClosed, undefined);
+  } finally {
+    await closeFixture(f);
+  }
+  assert.deepEqual(f.created[2].closes, [{leaveTabs: false}], 'closing the room closes them too');
+});
+
+test('keepOpen leaves the tabs to the owner until the AI uses the browser again in a later turn', async () => {
+  const f = await fixture();
+  const closes = () => f.created[0].closes.length;
+  try {
+    await f.call(1, 'browser_session', {mode: 'regular'});
+    const kept = said(await f.call(2, 'browser_session', {mode: 'regular', keepOpen: true}));
+    assert.match(kept, /already selected/);
+    assert.match(kept, /stay open for the owner when this turn ends/);
+    await f.call(3, 'browser_navigate');
+    assert.match(said(await f.call(10, 'browser_session', {mode: 'regular'})), /stay open for the owner/);
+    await f.gateway.endTurn({finished: true});
+    await f.gateway.endTurn({finished: true});
+    assert.equal(closes(), 0, 'work after asking, and a later turn without the browser, change nothing');
+    assert.match(
+      JSON.stringify(await f.call(4, 'browser_navigate')),
+      /regular:browser_navigate/,
+      'the same tabs go on'
+    );
+    await f.gateway.endTurn({finished: true});
+    assert.equal(closes(), 1);
+  } finally {
+    await closeFixture(f);
+  }
+});
+
+test('keepOpen can be withdrawn, and holds when the room closes', async () => {
+  const f = await fixture();
+  try {
+    await f.call(1, 'browser_session', {mode: 'regular', keepOpen: true});
+    assert.match(
+      said(await f.call(2, 'browser_session', {mode: 'regular', keepOpen: false})),
+      /K closes the tabs opened here when this turn ends/
+    );
+    await f.gateway.endTurn({finished: true});
+    assert.equal(f.created[0].closes.length, 1);
+    await f.call(3, 'browser_session', {mode: 'regular', keepOpen: true});
+  } finally {
+    await closeFixture(f);
+  }
+  assert.deepEqual(f.created[1].closes, [{leaveTabs: true}]);
+});
+
+test('keepOpen and browser_close apply only to the selected profile and mode, even across turns', async () => {
+  const a = chromeProfile('a'),
+    b = chromeProfile('b');
+  for (const next of [
+    {mode: 'regular', profileId: b.profileId},
+    {mode: 'incognito', profileId: a.profileId}
+  ]) {
+    const f = await fixture({profiles: [a, b]});
+    try {
+      const first = {mode: 'regular', profileId: a.profileId};
+      await f.call(1, 'browser_session', {...first, keepOpen: true});
+      assert.match(said(await f.call(2, 'browser_session', next)), /K closes the tabs/);
+      await f.gateway.endTurn({finished: true});
+      assert.deepEqual(
+        f.created.map(item => item.closes),
+        [[], [{leaveTabs: false}]]
+      );
+      await f.call(3, 'browser_session', {...next, keepOpen: false});
+      await f.call(4, 'browser_close');
+      await f.gateway.endTurn({finished: true});
+      assert.equal(f.created[0].closes.length, 0);
+      await f.call(5, 'browser_session', first);
+      await f.gateway.endTurn({finished: true});
+      assert.deepEqual(f.created[0].closes, [{leaveTabs: false}]);
+    } finally {
+      await closeFixture(f);
+    }
+  }
+});
+
+test('the selected kept session is usable after another mode closes and a stop checks only unkept blanks', async () => {
+  const f = await fixture();
+  try {
+    await f.call(1, 'browser_session', {mode: 'incognito'});
+    await f.call(2, 'browser_session', {mode: 'regular', keepOpen: true});
+    await f.gateway.endTurn({finished: true});
+    assert.equal((await f.gateway.getState()).selectedMode, 'regular');
+    await f.call(3, 'browser_session', {mode: 'incognito'});
+    await f.gateway.endTurn({finished: false});
+    assert.equal(f.created[1].discardBlank, false);
+    assert.equal(f.created[2].discardBlank, true);
+  } finally {
+    await closeFixture(f);
+  }
+});
+
+test('room shutdown starts closing live tabs before cancelling the active tool', async () => {
+  const f = await fixture();
+  await f.call(1, 'browser_session', {mode: 'regular'});
+  const record = f.created[0],
+    started = Promise.withResolvers(),
+    events = [];
+  const close = record.gateway.close;
+  record.gateway.close = options => {
+    events.push('close');
+    return close(options);
+  };
+  record.gateway.request = async (_, signal) => {
+    started.resolve();
+    return new Promise((resolve, reject) =>
+      signal.addEventListener(
+        'abort',
+        () => {
+          events.push('abort');
+          if (!record.gatewayClosed) record.leftTabs = [41];
+          reject(signal.reason);
+        },
+        {once: true}
+      )
+    );
+  };
+  const call = f.call(2, 'hold').catch(() => {});
+  await started.promise;
+  await closeFixture(f);
+  await call;
+  assert.deepEqual(events, ['close', 'abort']);
+  assert.deepEqual(record.closes, [{leaveTabs: false}]);
+  assert.equal(f.launched.length, 1);
+});
+
+test('a rejected tool call does not reclaim a page left for its owner', async () => {
+  const f = await fixture();
+  try {
+    await f.call(1, 'browser_session', {mode: 'regular', keepOpen: true});
+    await f.gateway.endTurn({finished: true});
+    assert.equal((await f.call(2, 'refused')).result.isError, true);
+    await f.gateway.endTurn({finished: true});
+    assert.equal(f.created[0].closes.length, 0);
+    await f.call(3, 'browser_navigate');
+    await f.gateway.endTurn({finished: true});
+    assert.equal(f.created[0].closes.length, 1);
+  } finally {
+    await closeFixture(f);
+  }
+});
+
+test("the owner's stop leaves what is open to them for good, whatever the AI does next", async () => {
+  // Stopped between two browser calls, or during one that is cut off first or a moment later.
+  for (const cutOff of ['never', 'first', 'later']) {
+    const f = await fixture();
+    try {
+      await f.call(1, 'browser_session', {mode: 'regular', keepOpen: true});
+      if (cutOff === 'first') f.cutOff(f.created[0], [41]);
+      const stopped = f.gateway.endTurn({finished: false});
+      if (cutOff === 'later') f.cutOff(f.created[0], [41]);
+      await stopped;
+      assert.equal(f.created[0].discardBlank, false, 'explicitly kept pages always stay');
+      assert.match(said(await f.call(2, 'browser_navigate')), /Select browser_session mode/, 'the AI starts afresh');
+      assert.match(said(await f.call(3, 'browser_session', {mode: 'regular'})), /K closes the tabs opened here/);
+      await f.gateway.endTurn({finished: true});
+      assert.deepEqual(
+        f.created.map(item => item.closes),
+        [[{leaveTabs: true}], [{leaveTabs: false}]],
+        cutOff
+      );
+      assert.deepEqual(
+        f.launched.map(({leftTabs}) => leftTabs),
+        [undefined, undefined]
+      );
+    } finally {
+      await closeFixture(f);
+    }
+  }
+});
+
+test('a connection that is just being replaced when the owner stops does not take their pages over', async () => {
+  // While K looks at the old connection a second time, to replace it, and while it closes that one.
+  for (const [step, nth] of [
+    ['getState', 2],
+    ['close', 1]
+  ]) {
+    const f = await fixture();
+    try {
+      await f.call(1, 'browser_session', {mode: 'regular'});
+      f.cutOff(f.created[0], [41]);
+      const {gateway} = f.created[0],
+        original = gateway[step];
+      let calls = 0;
+      gateway[step] = async options => {
+        if (++calls === nth) await f.gateway.endTurn({finished: false});
+        return original(options);
+      };
+      assert.equal((await f.call(2, 'browser_session', {mode: 'regular'})).result.isError, true);
+      assert.equal(f.launched.length, 1, step);
+      assert.equal((await f.gateway.getState()).selectedMode, null);
+      await f.call(3, 'browser_session', {mode: 'regular'});
+      assert.equal(f.launched.length, 2);
+      assert.equal(f.launched[1].leftTabs, undefined, step);
+    } finally {
+      await closeFixture(f);
+    }
+  }
+});
+
+test('a room that closes its browser while it stops leaves the tabs too', async () => {
+  const f = await fixture();
+  await f.call(1, 'browser_session', {mode: 'regular'});
+  const stopped = f.gateway.endTurn({finished: false});
+  await closeFixture(f);
+  await stopped;
+  assert.equal(f.created[0].discardBlank, true);
+  assert.deepEqual(f.created[0].closes, [{leaveTabs: true}]);
+});
+
+test('a replacement that finishes opening after a stop can never return the old tabs to K', async () => {
+  const settings = {},
+    f = await fixture(settings);
+  try {
+    await f.call(1, 'browser_session', {mode: 'regular'});
+    f.cutOff(f.created[0], [41]);
+    let stopped;
+    settings.beforeChild = () => {
+      stopped = f.gateway.endTurn({finished: false});
+    };
+    assert.equal((await f.call(2, 'browser_session', {mode: 'regular'})).result.isError, true);
+    await stopped;
+    assert.deepEqual(f.created[1].closes, [{leaveTabs: true}]);
+    assert.equal((await f.gateway.getState()).selectedMode, null);
+    settings.beforeChild = undefined;
+    await f.call(3, 'browser_session', {mode: 'regular'});
+    assert.deepEqual(
+      f.launched.map(item => item.leftTabs),
+      [undefined, undefined]
+    );
+  } finally {
+    await closeFixture(f);
+  }
+});
+
+test('stopping while a close is underway cancels cleanup before it sends a removal', async () => {
+  const f = await fixture();
+  try {
+    await f.call(1, 'browser_session', {mode: 'regular'});
+    const first = f.created[0];
+    f.cutOff(first, [41]);
+    const close = first.gateway.close;
+    first.gateway.close = async options => {
+      await f.gateway.endTurn({finished: false});
+      return close(options);
+    };
+    await f.gateway.endTurn({finished: true});
+    assert.equal(first.stopSignal.aborted, true);
+    assert.equal(f.launched.length, 1, 'no new cleanup connection opened');
+  } finally {
+    await closeFixture(f);
+  }
+});
+
+test('a turn that ends while a browser call still runs closes the tabs after that call', async () => {
+  const f = await fixture(),
+    closes = () => f.created[0].closes.length,
+    hold = async id => {
+      const pending = f.call(id, 'hold');
+      await waitFor(() => f.created[0].calls.filter(name => name === 'hold').length === id - 1);
+      await f.gateway.endTurn({finished: true});
+      assert.equal(closes(), 0, 'the running call is not cut off');
+      return pending;
+    };
+  try {
+    await f.call(1, 'browser_session', {mode: 'regular'});
+    const first = hold(2);
+    await waitFor(() => f.created[0].calls.includes('hold'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(JSON.stringify(await f.call(9, 'browser_navigate')), /regular:browser_navigate/);
+    assert.match(JSON.stringify(await first), /finished/);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(closes(), 0, 'the next turn is already using the browser');
+    assert.match(JSON.stringify(await hold(3)), /finished/);
+    await waitFor(() => closes() === 1);
+  } finally {
+    await closeFixture(f);
+  }
+});
+
+test('a browser_session call that is refused or fails leaves the owner what was kept for them', async () => {
+  const settings = {failWarmMode: 'incognito'},
+    f = await fixture(settings),
+    [kept] = (await f.call(1, 'browser_session', {mode: 'regular', keepOpen: true}), f.created);
+  try {
+    for (const turn of [1, 2]) {
+      for (const [n, invalid] of [{mode: 'other'}, {profileId: 'x'}, {keepOpen: 0}].entries()) {
+        const {error} = await f.call(n + 2, 'browser_session', {mode: 'regular', keepOpen: false, ...invalid});
+        assert.equal(error.code, -32602);
+      }
+      const failed = f.call(5, 'browser_session', {mode: 'incognito', keepOpen: false});
+      assert.match(said(await failed), /Could not open external Chrome incognito mode/);
+      assert.match(said(await f.call(6, 'browser_navigate')), /Select browser_session mode/);
+      await f.gateway.endTurn({finished: true});
+      assert.equal(kept.closes.length, 0, `turn ${turn}`);
+    }
+    // Their page no longer answers, for example because it asks something.
+    settings.failWarmMode = 'regular';
+    assert.match(said(await f.call(7, 'browser_session', {mode: 'regular'})), /Could not open external Chrome regular/);
+    assert.deepEqual(kept.closes, [{leaveTabs: true}]);
+  } finally {
+    await closeFixture(f);
+  }
+});
+
+test('a browser that fails to close neither fails the turn nor blocks a fresh one', async () => {
+  const settings = {failClose: true},
+    f = await fixture(settings);
+  try {
+    await f.call(1, 'browser_session', {mode: 'regular'});
+    await f.gateway.endTurn({finished: true});
+    await f.call(2, 'browser_session', {mode: 'regular'});
+    assert.match(said(await f.call(3, 'browser_close')), /could not confirm that every tab it opened closed/);
+    assert.match(said(await f.call(4, 'browser_session', {mode: 'regular'})), /Selected external Chrome regular mode/);
+    assert.equal(f.created.length, 3);
+  } finally {
+    settings.failClose = false;
+    await closeFixture(f);
+  }
+});
+
+test('pages a cut-off call left open are closed with the tabs of the connection that replaces it', async () => {
+  const f = await fixture();
+  try {
+    await f.call(1, 'browser_session', {mode: 'regular'});
+    f.cutOff(f.created[0], [41, 42]);
+    await f.call(2, 'browser_session', {mode: 'regular'});
+    assert.deepEqual(
+      f.launched.map(({leftTabs}) => leftTabs),
+      [undefined, [41, 42]]
+    );
+    await f.gateway.endTurn({finished: true});
+    assert.equal(f.launched.length, 2, 'they need no connection of their own');
+  } finally {
+    await closeFixture(f);
+  }
+});
+
+test('pages a cut-off call left open are not forgotten when the connection that should replace it fails', async () => {
+  const next = {
+    'the AI tries again': async f => {
+      await f.call(3, 'browser_session', {mode: 'regular'});
+      assert.deepEqual(f.launched[2].leftTabs, [41]);
+      await f.gateway.endTurn({finished: true});
+      assert.equal(f.launched.length, 3, 'they went with the tabs of that connection');
+    },
+    'the AI gives up': async f => {
+      await f.gateway.endTurn({finished: true});
+      const {closed, leftTabs} = f.launched[2];
+      assert.deepEqual({closed, leftTabs}, {closed: true, leftTabs: [41]});
+    },
+    'the owner stops': async f => {
+      await f.gateway.endTurn({finished: false});
+      await f.gateway.endTurn({finished: true});
+      assert.equal(f.launched.length, 2);
+    }
+  };
+  for (const [what, then] of Object.entries(next)) {
+    const settings = {},
+      f = await fixture(settings);
+    try {
+      await f.call(1, 'browser_session', {mode: 'regular'});
+      f.cutOff(f.created[0], [41]);
+      settings.failLaunch = true;
+      assert.match(said(await f.call(2, 'browser_session', {mode: 'regular'})), /Could not open external Chrome/, what);
+      settings.failLaunch = false;
+      await then(f);
+      const {length} = f.launched;
+      await f.gateway.endTurn({finished: true});
+      assert.equal(f.launched.length, length, 'nothing is left after that');
+    } finally {
+      await closeFixture(f);
+    }
+  }
+});
+
+test('pages a cut-off call left open are closed at the end also when the AI never went back to the browser', async () => {
+  const ends = {
+    'the turn': f => f.gateway.endTurn({finished: true}),
+    'the room': f => f.gateway.close(),
+    'the AI': f => f.call(9, 'browser_close')
+  };
+  for (const [who, end] of Object.entries(ends)) {
+    const f = await fixture({profiles: [chromeProfile('b')]});
+    try {
+      await f.call(1, 'browser_session', {mode: 'incognito'});
+      f.cutOff(f.created[0], [41]);
+      await end(f);
+      const {closed, ...own} = f.launched[1];
+      assert.deepEqual(own, {mode: 'incognito', profileId: 'b'.repeat(32), leftTabs: [41], timeoutMs: 8000}, who);
+      assert.equal(closed, true);
+    } finally {
+      await closeFixture(f);
+    }
+    assert.equal(f.launched.length, 2);
+  }
+});
+
+test('pages a cut-off call left open that K cannot reach any more are not reported as closed', async () => {
+  const settings = {},
+    f = await fixture(settings);
+  try {
+    await f.call(1, 'browser_session', {mode: 'regular'});
+    f.cutOff(f.created[0], [41]);
+    settings.failLaunch = true;
+    assert.match(said(await f.call(2, 'browser_close')), /one may still be open/);
+    settings.failLaunch = false;
+    await f.call(3, 'browser_session', {mode: 'regular'});
+    assert.deepEqual(f.launched[2].leftTabs, [41]);
   } finally {
     await closeFixture(f);
   }

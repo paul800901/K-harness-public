@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "K 瀏覽器助手",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "讓 K 在專用 Chrome 的一般或無痕新分頁執行你交代的工作。",
   "permissions": [
     "debugger",

@@ -93,12 +93,15 @@ export async function createBrowserOwnerGateway({directory, profile, launchConte
     else signal?.addEventListener('abort', abort, {once: true});
     return new Response(body, {status: response.status, statusText: response.statusText, headers: response.headers});
   }
-  async function close() {
+  async function close(options) {
     if (!closePromise)
       closePromise = (async () => {
         closing = true;
-        await live.close();
-        await mcp?.close();
+        try {
+          return await live.close(options);
+        } finally {
+          await mcp?.close();
+        }
       })();
     return closePromise;
   }

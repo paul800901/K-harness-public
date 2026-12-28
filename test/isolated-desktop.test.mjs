@@ -49,7 +49,7 @@ function childProcess({write, final} = {}) {
   return child;
 }
 
-function fakePool({claudeLoggedIn = false} = {}) {
+function fakePool({claudeLoggedIn = false, fakeGeminiExecutable} = {}) {
   const calls = [];
   const appServerMessages = [];
   let claudeMcpConfig = null;
@@ -59,6 +59,15 @@ function fakePool({claudeLoggedIn = false} = {}) {
     },
     spawnImpl(command, args, options) {
       calls.push({command, args: [...args], options});
+      if (fakeGeminiExecutable && command === fakeGeminiExecutable && args[0] === 'models') {
+        const child = childProcess();
+        setImmediate(() => {
+          child.stdout.end('gemini-4-neon-high\n');
+          child.emit('exit', 0, null);
+          child.emit('close', 0, null);
+        });
+        return child;
+      }
       if (command === claudeSpec.command && args.includes('--input-format')) {
         const configIndex = args.indexOf('--mcp-config');
         claudeMcpConfig = configIndex >= 0 ? JSON.parse(args[configIndex + 1]) : null;
@@ -200,7 +209,7 @@ function fakePool({claudeLoggedIn = false} = {}) {
   };
 }
 
-async function fixture(t, {allowLogin = false, claudeLoggedIn = false, workspaceAccess, seedProjectMetadata} = {}) {
+async function fixture(t, {allowLogin = false, claudeLoggedIn = false, fakeGemini = false, workspaceAccess, seedProjectMetadata} = {}) {
   await mkdir(testRoot, {recursive: true});
   const base = await mkdtemp(path.join(testRoot, 'isolated-desktop-'));
   const root = path.join(base, 'state');
@@ -216,7 +225,8 @@ async function fixture(t, {allowLogin = false, claudeLoggedIn = false, workspace
       JSON.stringify([{path: workspace, ...seedProjectMetadata}])
     );
   }
-  const sandbox = fakePool({claudeLoggedIn});
+  const fakeGeminiExecutable = fakeGemini ? path.join(base, 'fake-agy.exe') : undefined;
+  const sandbox = fakePool({claudeLoggedIn, fakeGeminiExecutable});
   const {pool, calls} = sandbox;
   const mocked = t.mock.method(childProcessModule, 'spawn', pool.spawnImpl);
   syncBuiltinESMExports();
@@ -225,16 +235,23 @@ async function fixture(t, {allowLogin = false, claudeLoggedIn = false, workspace
     syncBuiltinESMExports();
   });
   let options;
-  const browserCalls = [];
+  const browserCalls = [],
+    workerRooms = [],
+    stoppedRooms = [];
   const browsers = {
     request: async () => ({}),
+    endTurn: async (room, outcome) => { if (!outcome.finished) stoppedRooms.push(room); },
     close: async () => {
       browserCalls.push('close');
     },
-    session() {
+    session(room) {
       browserCalls.push('session');
+      if (room) workerRooms.push(room);
       return {
-        config: async () => null,
+        config: async () => {
+          if (room) throw Error('A worker gets no browser in this test.');
+          return null;
+        },
         close: async () => {
           browserCalls.push('session-close');
         }
@@ -250,7 +267,8 @@ async function fixture(t, {allowLogin = false, claudeLoggedIn = false, workspace
     env: {
       ...agentEnv,
       CLAUDE_CONFIG_DIR: path.join(base, 'claude-config'),
-      K_TEST_CLAUDE_LOGGED_IN: claudeLoggedIn ? '1' : '0'
+      K_TEST_CLAUDE_LOGGED_IN: claudeLoggedIn ? '1' : '0',
+      ...(fakeGeminiExecutable ? {K_GEMINI_EXECUTABLE: fakeGeminiExecutable} : {})
     },
     browsers,
     allowLogin,
@@ -279,7 +297,9 @@ async function fixture(t, {allowLogin = false, claudeLoggedIn = false, workspace
     calls,
     appServerMessages: sandbox.appServerMessages,
     sandbox,
-    browsers: browserCalls
+    browsers: browserCalls,
+    workerRooms,
+    stoppedRooms
   };
 }
 
@@ -338,8 +358,8 @@ test('Claude auth inspection and Codex catalog use explicit isolated runner, CLI
 });
 
 test('Claude Luna bridge launches its Codex host through the same isolated runner', async t => {
-  const f = await fixture(t, {claudeLoggedIn: true});
-  await f.app.controller.open({model: 'claude-opus-5-5'});
+  const f = await fixture(t, {claudeLoggedIn: true, fakeGemini: true});
+  const {threadId} = await f.app.controller.open({model: 'claude-opus-5-5'});
   const claudeHostCall = f.calls.find(
     call => call.command === claudeSpec.command && call.args.includes('--input-format')
   );
@@ -398,6 +418,26 @@ test('Claude Luna bridge launches its Codex host through the same isolated runne
   assert.ok(lunaHost, 'Luna bridge should create its native Codex host via the injected runner');
   assert.equal(lunaHost.options.cwd, f.workspace);
   assert.equal(lunaHost.options.env.USERPROFILE, agentEnv.USERPROFILE);
+
+  const job = {requestId: 'browse', task: 'look something up', model: 'gemini-4-neon', effort: 'high'};
+  const started = await fetch(luna.url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({jsonrpc: '2.0', id: 3, method: 'tools/call', params: {name: 'luna_start', arguments: job}})
+  });
+  assert.ok(started.ok);
+  await started.text();
+  for (const end = Date.now() + 5000; !f.workerRooms.length;) {
+    assert.ok(Date.now() < end, 'the fake Gemini worker did not request its browser');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(
+    f.workerRooms.map(room => room.threadId),
+    [threadId],
+    "a stop in this room has to find its workers' browsers"
+  );
+  await f.app.controller.stop({threadId});
+  assert.equal(f.stoppedRooms[0], f.workerRooms[0], 'the stop identifies the same owning room');
 });
 
 test('switching registered workspace routes Claude and its Luna Codex host to that workspace', async t => {

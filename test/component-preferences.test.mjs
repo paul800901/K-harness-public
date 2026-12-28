@@ -27,6 +27,8 @@ test('installation with existing rooms keeps its components and invalid selectio
   const choices = await createComponentPreferences(root);
   assert.deepEqual(choices.value, legacyComponents);
   assert.ok(!choices.value.includes('external') && !choices.value.includes('gptSecretary'));
+  assert.ok(!choices.value.includes('voiceControl'));
+  assert.throws(() => choices.set(['voiceControl']));
   assert.throws(() => choices.set(['gptSecretary']));
   assert.throws(() => choices.set(['android']));
   assert.throws(() => choices.set(['made-up']));

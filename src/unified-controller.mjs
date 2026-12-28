@@ -28,6 +28,7 @@ export function createUnifiedController(options) {
     root,
     componentEnabled = () => true,
     onChange = () => {},
+    onStop = () => {},
     codexFactory = createDesktopController,
     claudeFactory = createClaudeController,
     geminiFactory = createGeminiController,
@@ -140,9 +141,12 @@ export function createUnifiedController(options) {
         throw Error('請輸入 1–32000 字元的訊息或附上檔案。');
       // Claim discussion context only when a human message actually leaves the queue.
       // Queue edits/removals retain the person's original text and consume no handoff.
-      prepared = prepareHumanSend ? await prepareHumanSend(data) : undefined;
+      // A native command is not a model prompt. Keep pending notes for the next ordinary message.
+      const command = controller.isNativeCommand?.(data);
+      if (command && data.discussionNote) throw Error('原生指令不能同時啟動討論，請分開送出。');
+      prepared = !command && prepareHumanSend ? await prepareHumanSend(data) : undefined;
       const text = prepared?.text ?? data.text ?? '';
-      claim = roomNotes && id ? await roomNotes.claim(id, text) : null;
+      claim = !command && roomNotes && id ? await roomNotes.claim(id, text) : null;
       if (epoch !== stopEpoch || changing || active !== controller || controller.state.threadId !== id)
         throw Object.assign(Error('送出前已停止或切換對話；訊息未送出。'), {notSent: true});
       const {discussionNote, ...input} = data;
@@ -164,7 +168,7 @@ export function createUnifiedController(options) {
     if (result?.sent === false) {
       await claim?.restore().catch(() => {});
       await prepared?.rejected?.().catch(() => {});
-    } else await claim?.commit(controller.state.messages?.findLast(m => m.role === 'user')?.id).catch(() => {});
+    } else await claim?.commit(result?.messageId ?? controller.state.messages?.findLast(m => m.role === 'user')?.id).catch(() => {});
     return result;
   };
   queue = createInputQueue({
@@ -178,6 +182,7 @@ export function createUnifiedController(options) {
     }
   });
   const api = {
+    get runningWorkId() { return changing ? null : active.runningWorkId; },
     enqueueFollowUp: data => queue.enqueue(data),
     scheduleFollowUps: () => queue.schedule(),
     pauseFollowUps: () => queue.pause(),
@@ -787,10 +792,18 @@ export function createUnifiedController(options) {
       check();
     });
   };
-  api.steer = async data => {
+  api.steer = async (data, stillCurrent) => {
     if (changing) throw Object.assign(Error('正在切換對話。'), {notSent: true});
-    const controller = active, epoch = stopEpoch;
-    return sendWithNotes(controller, data, () => !changing && active === controller && epoch === stopEpoch);
+    const controller = active, epoch = stopEpoch, work = controller.runningWorkId;
+    if (controller.state.provider === 'grok' && (stillCurrent || data.source === 'voice'))
+      throw Object.assign(Error('Grok 可能會把插話轉到下一回合，無法接收只限本次工作的語音更正。未送出。'), {notSent: true});
+    const current = () => !changing && active === controller && epoch === stopEpoch &&
+      (controller.state.provider !== 'grok' || (work && controller.runningWorkId === work)) &&
+      (!stillCurrent || stillCurrent());
+    if (!current()) throw Object.assign(Error(stillCurrent ? '語音更正已過期。' : '目前無法立即插話，未送出。'), {notSent: true});
+    // Only interrupt this room's browser at native dispatch, after the core's final eligibility check.
+    const beforeSteer = stillCurrent ? () => onStop(controller.state) : undefined;
+    return sendWithNotes(controller, {...data, beforeSteer}, current);
   };
   api.send = async ({followUpMode, ...data}) => {
     // A continuation must reach the native send boundary or fail. Never enqueue it for a later turn.
@@ -829,8 +842,10 @@ export function createUnifiedController(options) {
     if (typeof beforeStop === 'function') {
       await paused;
       beforeStop();
+      onStop(active.state);
       return active.stop();
     }
+    onStop(active.state);
     const [result] = await Promise.all([active.stop(), paused]);
     return result;
   };

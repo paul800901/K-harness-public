@@ -1,6 +1,11 @@
+import path from 'node:path';
 import {createAcpController} from './acp-controller.mjs';
 import {openGrokAgent, grokEnvironment, grokExecutable, grokHome, ensureGrokHome, killGrokTree} from './grok-acp.mjs';
 import {createGrokLogin} from './grok-login.mjs';
+import {
+  grokCommand, checkGrokCommand, grokSearchKind,
+  grokCapabilities, grokHostText, trackGrok
+} from './grok-native.mjs';
 
 // grok 1.0.70 routes MCP calls through its `use_tool` dispatcher; the real
 // `server__tool` name is in rawInput.tool_name (live probe).
@@ -32,34 +37,28 @@ export const GROK_PROFILE = {
   executable: grokExecutable,
   home: grokHome,
   ensureHome: ensureGrokHome,
-  environment: (env, home) => grokEnvironment(env, home),
+  // Native workflow files use percent-encoded cwd + session + run IDs. A normal
+  // Windows path can exceed MAX_PATH during the report's atomic rename.
+  environment: (env, home) => grokEnvironment(env, path.toNamespacedPath(home)),
   openAgent: openGrokAgent,
   loginFactory: createGrokLogin,
   killTree: killGrokTree,
   toolName,
+  command: grokCommand,
+  capabilities: grokCapabilities,
+  hostText: grokHostText,
+  track: trackGrok,
+  closeOnStop: true,
+  checkCommand: checkGrokCommand,
+  searchKind: grokSearchKind,
+  imageBlocks: true,
   toolLabel: update => update._meta?.['x.ai/tool']?.label,
   // grok takes K's rules as session metadata and can reload a session it cannot resume.
   metaRules: true,
   loadFallback: true,
   // 1.0.92 loads persisted sessions from the supplied workspace; another cwd returns FS_NOT_FOUND.
   resumeSameDirectory: true,
-  processPerAccessMode: false,
-  notification(method, update, state) {
-    if (
-      method !== '_x.ai/session_notification' ||
-      update.sessionUpdate !== 'turn_completed' ||
-      !Number.isFinite(update.usage?.totalTokens)
-    )
-      return false;
-    state.progress.tokenUsage = {
-      last: {
-        totalTokens: update.usage.totalTokens,
-        inputTokens: update.usage.inputTokens,
-        outputTokens: update.usage.outputTokens
-      }
-    };
-    return true;
-  }
+  processPerAccessMode: false
 };
 
 /** Grok Build main entry: the shared ACP controller with Grok's profile. */

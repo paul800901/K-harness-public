@@ -148,7 +148,7 @@ try {
           name,
           base64: request.postDataBuffer().toString('base64')
         });
-        return route.fulfill({json: name === filename ? image : doc});
+        return route.fulfill({json: name.startsWith('標示-') ? {...image, name, id:'marked-copy'} : name === filename ? image : doc});
       }
       if (path === '/api/send') {
         const body = route.request().postDataJSON();
@@ -312,6 +312,75 @@ try {
     await page.keyboard.press('Escape');
     await viewer.waitFor({state: 'hidden'});
     assert.equal(await opener.evaluate(el => el === document.activeElement), true, 'focus returns to the image');
+
+    // Both directions use the real built renderer. A model can reference this room's image, never a URL.
+    const guide = page.locator('.mark-reply');
+    state.messages.push({id:'guide',role:'assistant',streaming:true,
+      text:['```k-mark','fake-image','arrow 140 160 470 500 看這裡','circle 430 36'].join('\n')});
+    await page.evaluate(s => window.__emit(s), state);
+    await guide.locator('canvas').waitFor({timeout: 6000});
+    assert.equal(await guide.locator('figcaption button').count(), 1);
+    state.messages[state.messages.length - 1] = {id:'guide',role:'assistant',text:[
+      '```k-mark', 'fake-image', 'arrow 140 160 470 500 看這裡', 'circle 430 360 730 740 比較範圍',
+      'text 300 810 說明', '```', '', '```k-mark', 'not-this-room', 'text 20 20 其他房', '```'
+    ].join('\n')};
+    await page.evaluate(s => window.__emit(s), state);
+    await guide.locator('figcaption button').nth(2).waitFor({timeout:6000});
+    assert.equal(await guide.count(), 1);
+    assert(!attachmentRequests.some(url => url.includes('not-this-room')));
+    const first = guide.locator('figcaption button').first();
+    await first.click();
+    assert.equal(await first.getAttribute('aria-pressed'), 'true');
+    await first.click();
+    await guide.screenshot({path: resolve(output, provider+'-guide.png')});
+    await guide.getByRole('button',{name:'放大圖上講解並回標'}).click();
+    const layer = viewer.locator('canvas');
+    await layer.waitFor();
+    const stroke = async (x,y) => {
+      const b = await layer.boundingBox();
+      await page.mouse.move(b.x + b.width*x, b.y + b.height*y);
+      await page.mouse.down();
+      await page.mouse.move(b.x + b.width*(x+.21), b.y + b.height*(y+.22));
+      await page.mouse.up();
+    };
+    await stroke(.1,.42);
+    await viewer.getByRole('button',{name:'箭頭'}).click();
+    await stroke(.4,.1);
+    await viewer.getByRole('button',{name:'文字'}).click();
+    await viewer.getByRole('textbox',{name:'標示文字'}).fill('改這裡');
+    await layer.click({position:{x:18,y:151}});
+    await viewer.getByRole('button',{name:'復原'}).click();
+    await layer.click({position:{x:18,y:160}});
+    await page.screenshot({path: resolve(output, provider+'-markup.png')});
+    const saveCopy = viewer.getByRole('button', {name: '加入標示副本'});
+    const beforeCopy = uploads.length;
+    await page.evaluate(s => window.__emit({...s, status: 'offline'}), state);
+    await saveCopy.click();
+    await viewer.getByText('未加入草稿。請確認連線，回到原聊天室再試。', {exact: true}).waitFor({timeout: 5000});
+    assert.equal(uploads.length, beforeCopy);
+    await page.evaluate(s => window.__emit(s), state);
+    await saveCopy.click();
+    await viewer.waitFor({state:'hidden'});
+    assert.equal(sends.length, 2);
+    assert.equal(uploads.length, beforeCopy + 1);
+    assert.equal(uploads.at(-1).threadId, state.threadId);
+    assert.match(uploads.at(-1).name,/^標示-/);
+    assert.notEqual(uploads.at(-1).base64, png);
+    const colors = await page.evaluate(async data => {
+      const im = new Image();
+      im.src = 'data:image/png;base64,' + data;
+      await im.decode();
+      const c = document.createElement('canvas');
+      c.width=im.width;c.height=im.height;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(im,0,0);
+      const pixels = new Set(new Uint32Array(ctx.getImageData(0,0,c.width,c.height).data.buffer));
+      return [pixels.has(0xff2131d4),pixels.has(0xffbf6208)];
+    }, uploads.at(-1).base64);
+    assert.deepEqual(colors,[true,true]);
+    await draftImage.getByRole('button',{name:/移除附件/}).click();
+    await draftImage.waitFor({state:'hidden'});
+    checks.push(provider + ': rendered guide, highlights, back-annotations and unsent PNG copy verified');
 
     // An image that cannot be shown becomes a file card that still downloads the original and can reload.
     const broken = {...image, id: 'broken-image', name: '無法顯示.png'};

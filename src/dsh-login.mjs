@@ -57,7 +57,6 @@ export function createDeepSeekLogin({cwd, env = process.env, executable, apiKey,
           ...option,
           provider: 'deepseek',
           available: true,
-          inputModalities: ['text'],
           supportedReasoningEfforts: efforts.levels.map(level => ({
             reasoningEffort: level.value,
             description: level.description ?? ''

@@ -28,6 +28,25 @@ export function workerObservation(record, {owned = false, now = Date.now(), quie
 }
 const pendingQuestionId = record =>
   !record?.settled && !record?.cancelRequested && !record?.executionUnowned && record?.pendingQuestion?.id;
+const pendingToolOf = record => {
+  const recorded = record?.activity?.pendingTool;
+  return typeof recorded?.name === 'string' && Number.isFinite(recorded.since)
+    ? {name: recorded.name, since: recorded.since}
+    : null;
+};
+const hasDiagnostics = record =>
+  (Array.isArray(record?.toolErrors) && record.toolErrors.length > 0) ||
+  (Array.isArray(record?.deniedTools) && record.deniedTools.length > 0);
+// agy print (`-p --output-format stream-json`) emits no thinking deltas during long
+// Carbon/Neon reasoning. Allow a longer pure-reasoning grace before waking the parent,
+// while keeping the standard 5-minute watch for unfinished tools, errors, unresolved
+// states and every other core.
+const isGeminiReasoningQuiet = record =>
+  record?.provider === 'gemini' &&
+  record?.status === 'running' &&
+  !pendingToolOf(record) &&
+  !['tool', 'worker'].includes(record?.activity?.phase) &&
+  !hasDiagnostics(record);
 export const workerNeedsAttention = record =>
   !record.settled && !!(pendingQuestionId(record) || record.inspection || ['failed', 'unresolved'].includes(record.status));
 const nativeNotice = record => record.provider === 'codex' && record.requestId === `codex:${record.threadId}`;
@@ -98,6 +117,8 @@ export const workerNoticeText = (records, answerTool = 'luna_answer') => {
 
 /** Runtime-only observation. A timer can inspect a job, never cancel or replay it. */
 export function createWorkerWatch({inspect, publish, now = Date.now, quietMs = 300000}) {
+  const reasoningQuietMs = quietMs * 2;
+  const quietLimit = record => (isGeminiReasoningQuiet(record) ? reasoningQuietMs : quietMs);
   const entries = new Map();
   const forget = id => {
     const entry = entries.get(id);
@@ -125,15 +146,18 @@ export function createWorkerWatch({inspect, publish, now = Date.now, quietMs = 3
       observe(result);
       return;
     }
+    const limit = quietLimit(result);
+    if (limit > entry.limit && now() - entry.progress < limit) {
+      entry.record = result;
+      entry.limit = limit;
+      schedule(entry, entry.progress + limit - now());
+      return;
+    }
     // The last tool the worker reported as started and not finished. This is
     // already-recorded evidence, not a process probe: it lets the parent see a
     // command that may never end by itself (a resident service), without K
     // judging the job dead.
-    const recorded = result.activity?.pendingTool,
-      pendingTool =
-        typeof recorded?.name === 'string' && Number.isFinite(recorded.since)
-          ? {name: recorded.name, since: recorded.since}
-          : null;
+    const pendingTool = pendingToolOf(result);
     const quietReason =
       result.status === 'unresolved'
         ? '久無新活動，原生執行狀態無法確認；未停止或重送。'
@@ -175,6 +199,9 @@ export function createWorkerWatch({inspect, publish, now = Date.now, quietMs = 3
     // One quiet notice per job, not one model wake for every long command.
     // A changed diagnostic or unresolved readback can warrant new attention.
     // The parent delivery path persists its at-most-once receipt.
+    entry.record = result;
+    entry.limit = limit;
+    entry.published = true;
     try {
       publish(entry.id, inspection);
     } catch {
@@ -196,15 +223,16 @@ export function createWorkerWatch({inspect, publish, now = Date.now, quietMs = 3
       return;
     }
     if (record.inspection && record.inspection.lastActivityAt !== at) delete record.inspection;
+    const limit = quietLimit(record);
     const prior = entries.get(id);
-    if (prior?.progress === at) {
+    if (prior?.progress === at && (prior.limit === limit || (prior.published && limit >= prior.limit))) {
       prior.record = record;
       return;
     }
     forget(id);
-    const entry = {id, record, progress: at, timer: null};
+    const entry = {id, record, progress: at, limit, published: false, timer: null};
     entries.set(id, entry);
-    schedule(entry, at + quietMs - now());
+    schedule(entry, at + limit - now());
   }
   return {
     observe,

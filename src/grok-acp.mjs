@@ -92,6 +92,10 @@ export function grokModelsFrom(initialize) {
         description: row.description ?? '',
         provider: 'grok',
         available: true,
+        // 1.0.116 omits workflowSource here. Check the session's richer catalog before dispatch.
+        nativeCommands: (initialize?._meta?.availableCommands ?? [])
+          .filter(c => !c._meta?.skillPath && (!c._meta?.workflowSource || c._meta.workflowSource === 'builtin'))
+          .map(c => c.name),
         inputModalities: image ? ['text', 'image'] : ['text'],
         supportedReasoningEfforts: row._meta?.supportsReasoningEffort
           ? efforts.map(e => ({reasoningEffort: e.value, description: e.description ?? ''}))

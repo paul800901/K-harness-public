@@ -20,19 +20,16 @@ export function restrictedBrowserTransport(raw, directory, liveSession = null) {
   const lists = new Set();
   const activeCalls = new Set();
   const cancelledCalls = new Set();
-  const closeCalls = new Set();
   const dataNavigations = new Set();
   const pendingDataNavigations = new Set();
   const pendingReloads = new Set();
   const internalTabLists = new Map();
   const suppressedInternalTabLists = new Set();
   const releaseCall = id => {
-    closeCalls.delete(id);
     if (activeCalls.delete(id)) liveSession?.endAiCall();
     if (!pendingDataNavigations.has(id) && !pendingReloads.has(id)) cancelledCalls.delete(id);
   };
   const deny = message => {
-    closeCalls.delete(message.id);
     if (activeCalls.delete(message.id)) liveSession?.endAiCall();
     return raw.send({
       jsonrpc: '2.0',
@@ -44,7 +41,7 @@ export function restrictedBrowserTransport(raw, directory, liveSession = null) {
     async start() {
       raw.onclose = () => {
         this.onclose?.();
-        void liveSession?.close();
+        void liveSession?.close().catch(error => this.onerror?.(error));
       };
       raw.onerror = e => this.onerror?.(e);
       raw.onmessage = async message => {
@@ -54,7 +51,9 @@ export function restrictedBrowserTransport(raw, directory, liveSession = null) {
             if (activeCalls.has(requestId) && liveSession) {
               // Cancellation is only a request to stop. Playwright tools may
               // ignore their abort signal, so close the whole browser session
-              // before releasing the AI-call lock.
+              // before releasing the AI-call lock. The page stays, as the owner
+              // may have stopped the call to go on in it; if the work goes on
+              // instead, the outer gateway closes it in the end.
               cancelledCalls.add(requestId);
               for (const [internalId, request] of internalTabLists) {
                 if (request.parentId !== requestId) continue;
@@ -63,7 +62,7 @@ export function restrictedBrowserTransport(raw, directory, liveSession = null) {
                 request.reject(new Error('Browser reload was cancelled.'));
               }
               void liveSession
-                .failClosed()
+                .failClosed({leaveTabs: true})
                 .then(() => {
                   if (cancelledCalls.has(requestId)) releaseCall(requestId);
                 })
@@ -79,7 +78,6 @@ export function restrictedBrowserTransport(raw, directory, liveSession = null) {
             if (liveSession && !liveSession.beginAiCall())
               return await deny({...message, reason: 'browser session is unavailable. Call browser_session to reconnect; interrupted operations are not replayed.'});
             if (liveSession) activeCalls.add(message.id);
-            if (name === 'browser_close' && liveSession) closeCalls.add(message.id);
             // Upstream explicitly exempts code-origin file accesses from its
             // workspace guard; do not expose that escape hatch in K.
             if (name === 'browser_run_code_unsafe')
@@ -239,28 +237,6 @@ export function restrictedBrowserTransport(raw, directory, liveSession = null) {
       if (cancelledCalls.has(message.id)) {
         if (!activeCalls.has(message.id)) cancelledCalls.delete(message.id);
         return;
-      }
-      // Upstream browser_close disposes its tab state but leaves the context open,
-      // so the next call would hit a dead backend. End the session instead; the
-      // next browser_session opens a fresh one.
-      if (closeCalls.delete(message.id) && message.result && !message.error && !message.result.isError) {
-        await liveSession.failClosed().catch(() => {});
-        // A cancellation that arrived meanwhile owns the release (it may already
-        // have run); the cancelled call gets no reply.
-        if (cancelledCalls.has(message.id) || !activeCalls.has(message.id)) {
-          if (!activeCalls.has(message.id)) cancelledCalls.delete(message.id);
-          return;
-        }
-        message = {
-          ...message,
-          result: {
-            ...message.result,
-            content: [
-              ...(message.result?.content ?? []),
-              {type: 'text', text: 'This browser session is now closed. Call browser_session again before using browser tools.'}
-            ]
-          }
-        };
       }
       if (activeCalls.has(message.id)) releaseCall(message.id);
       return raw.send(message);

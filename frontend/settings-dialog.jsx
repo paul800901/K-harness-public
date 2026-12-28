@@ -27,6 +27,7 @@ export function SettingsDialog({
   mobile,
   archiveCount,
   components,
+  componentsError,
   onComponents,
   onUsage,
   onArchive,
@@ -36,41 +37,28 @@ export function SettingsDialog({
 }) {
   const enabled = useComponentEnabled();
   const [showFeatures, setShowFeatures] = useState(false);
+  const showAccounts = ['codex', 'claude', 'gemini', 'grok'].some(enabled);
+  const showCoreUpdates = !remoteClient && [...nativeCores, 'gemma', 'colab'].some(enabled);
+  const showUsage = remoteClient && (nativeCores.some(enabled) || enabled('emma'));
   return (
     <Modal title="設定" onClose={onClose}>
-      <section className="settings-section">
-        <h3 className="settings-section-label">元件</h3>
-        <div className="setting-row">
-          <span>
-            {components == null
-              ? '尚未選擇'
-              : components.length === componentIds.length
-                ? '目前顯示全部功能。'
-                : `已選 ${components.length} 項`}
-            <small>選擇 K 要顯示的功能。取消選取會保留登入、設定和聊天室。</small>
-          </span>
-          <button onClick={onComponents}>{components == null ? '選擇元件' : '更改元件'}</button>
-        </div>
-      </section>
-      <section className="settings-section">
+      {componentsError && <p role="alert">{componentsError}</p>}
+      {(showAccounts || showCoreUpdates || showUsage) && <section className="settings-section">
         <h3 className="settings-section-label">{remoteClient ? '帳號與額度' : '帳號與核心'}</h3>
-        {['codex', 'claude', 'gemini', 'grok'].some(enabled) && <AccountConnections defaultOpen disabled={disabled} />}
-        {!remoteClient && [...nativeCores, 'gemma', 'colab'].some(enabled) && <CoreUpdates />}
-        {!visibleProviders(enabled).length && <p className="modal-description">尚未選擇 AI。</p>}
-        {remoteClient && (nativeCores.some(enabled) || enabled('emma')) && (
-          <>
-            <p className="modal-description">
-              可在此登入、登出訂閱帳號；官方驗證請本人完成。更新核心及操作電腦視窗仍需在電腦進行。
-            </p>
-            <div className="setting-row">
-              <span>
-                額度與用量<small>查看目前登入帳號的官方額度與查詢時間。</small>
-              </span>
-              <button onClick={onUsage}>查看／更新額度</button>
-            </div>
-          </>
+        {showUsage && (
+          <div className="setting-row">
+            <span>
+              額度與用量<small>查看目前登入帳號的官方額度與查詢時間。</small>
+            </span>
+            <button onClick={onUsage}>查看／更新額度</button>
+          </div>
         )}
-      </section>
+        {showAccounts && <AccountConnections defaultOpen disabled={disabled} />}
+        {showUsage && showAccounts && <p className="modal-description">
+          可在此登入、登出訂閱帳號；官方驗證請本人完成。更新核心及操作電腦視窗仍需在電腦進行。
+        </p>}
+        {showCoreUpdates && <CoreUpdates />}
+      </section>}
       {enabled('dictation') && <section className="settings-section">
         <h3 className="settings-section-label">聽寫</h3>
         <div className="dictation-provider-options" role="radiogroup" aria-label="聽寫辨識方式">
@@ -165,6 +153,21 @@ export function SettingsDialog({
         <h3 className="settings-section-label">已連結的外接助理</h3>
         <ExternalAssistants />
       </section>}
+      <section className="settings-section">
+        <h3 className="settings-section-label">元件</h3>
+        <div className="setting-row">
+          <span>
+            {components == null
+              ? '尚未選擇'
+              : components.length === componentIds.length
+                ? '目前顯示全部功能。'
+                : `已選 ${components.length} 項`}
+            <small>選擇 K 要顯示的功能。取消選取會保留登入、設定和聊天室。</small>
+          </span>
+          <button onClick={onComponents}>{components == null ? '選擇元件' : '更改元件'}</button>
+        </div>
+        {!visibleProviders(enabled).length && <p className="modal-description">尚未選擇 AI。</p>}
+      </section>
       <section className="settings-section">
         <h3 className="settings-section-label">資料</h3>
         <div className="setting-row">

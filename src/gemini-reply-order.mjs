@@ -18,7 +18,7 @@ export async function geminiReplyBoundary(home, id) {
   }
 }
 
-export async function geminiFinalText(boundary, prompt, createdAt) {
+export async function geminiFinalText(boundary, prompt, createdAt, {requireGoal = false} = {}) {
   if (!boundary || !prompt) return null;
   const input = '<USER_REQUEST>\n' + prompt + '\n</USER_REQUEST>';
   const since = Math.floor(Date.parse(createdAt) / 1000) * 1000;
@@ -34,6 +34,11 @@ export async function geminiFinalText(boundary, prompt, createdAt) {
         if (matched || row.source !== 'USER_EXPLICIT' || row.status !== 'DONE' ||
             !(time >= since && time <= Date.now()) ||
             !(row.content === input || row.content?.startsWith(input + '\n<ADDITIONAL_METADATA>'))) return null;
+        // agy 1.6 keeps the literal slash command. Only the native metadata
+        // after this exact input proves it expanded the goal in this turn.
+        if (requireGoal && !row.content.slice(input.length).split('\n').some(line =>
+          line.startsWith('The user has marked this task with /goal,') &&
+          line.includes('<!-- GOAL_COMPLETE -->'))) return null;
         matched = true;
       }
       last = row;

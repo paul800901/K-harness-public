@@ -99,7 +99,7 @@ export function callSlot(show, begin = startVoiceCall) {
 const SEND_STATUS = {sent: '已送出', queued: '已排隊', 'not-sent': '確定未送出', uncertain: '狀態不明'};
 const CREATE_STATUS = {'not-created': '新聊天室確定未建立', uncertain: '新聊天室建立狀態不明'};
 // The tools that act: answered only once K knows the outcome, and shown as the latest send.
-const RELAY_TOOLS = new Set(['room_send', 'room_create']);
+const RELAY_TOOLS = new Set(['room_send', 'room_create', 'room_control']);
 // The shape K accepts for Gemini's tool call id (src/voice-secretary.mjs).
 const TOOL_CALL_ID = /^[!-~]{1,128}$/u;
 const FLAGS = ['incomplete', 'uncertain'];
@@ -388,6 +388,7 @@ export function startVoiceCall({
               title: response.title ?? '',
               text: response.sentText ?? '',
               status:
+                call.name === 'room_control' ? response.result :
                 call.name === 'room_create' && response.created !== 'created'
                   ? (CREATE_STATUS[response.created] ?? CREATE_STATUS.uncertain)
                   : `${call.name === 'room_create' ? '已開新聊天室，' : ''}${SEND_STATUS[response.status] ?? response.status}`,

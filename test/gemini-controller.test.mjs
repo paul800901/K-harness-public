@@ -905,6 +905,8 @@ test('Gemini absence does not remove GPT/Claude models or route a Gemini request
     root: f.root,
     codexFactory: () => peer('codex'),
     claudeFactory: () => peer('claude'),
+    grokFactory: () => ({...peer('grok'), models: async () => ({models: []})}),
+    deepseekFactory: () => ({...peer('deepseek'), models: async () => ({models: []})}),
     geminiFactory: options =>
       createGeminiController({
         ...options,
@@ -1184,6 +1186,9 @@ test('Gemini accepts attachment-only input through native file references', asyn
     const prompt = promptTextOf(f.calls[0]);
     assert.ok(prompt.startsWith('\n\n附件'));
     assert.match(prompt, /pixel\.png/);
+    const reference = JSON.parse(prompt.slice(prompt.indexOf('：') + 1));
+    assert.equal(reference.id, image.id);
+    assert.match(reference.imageMarkup, /k-mark/);
     const user = f.controller.state.messages.find(m => m.role === 'user');
     assert.equal(user.text, '');
     assert.equal(user.attachments.length, 1);
@@ -1859,10 +1864,10 @@ async function replyRoom(onPrompt) {
           if (method !== 'session/prompt') return {};
           const text = params.prompt.at(-1).text;
           const dir = path.join(opts.env.USERPROFILE, '.gemini/antigravity-cli/brain', sessionId, '.system_generated/logs');
-          const log = async (answer, input = params.prompt.map(p => p.text).join('')) => {
+          const log = async (answer, input = params.prompt.map(p => p.text).join(''), metadata = '') => {
             await mkdir(dir, {recursive: true});
             const rows = [
-              {type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\n' + input + '\n</USER_REQUEST>'},
+              {type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\n' + input + '\n</USER_REQUEST>' + metadata},
               {type: 'PLANNER_RESPONSE', source: 'MODEL', content: answer, thinking: 'not public'}
             ];
             await appendFile(path.join(dir, 'transcript_full.jsonl'), rows.map(row => JSON.stringify({
@@ -1923,6 +1928,36 @@ test('only matching native public text extends a reply, with no duplicates or re
     assert.equal(c.state.messages.length, 8);
     assert.equal(agents.length, 4);
     assert.equal(agents.flatMap(a => a.requests).filter(x => x === 'session/prompt').length, 4);
+  } finally {
+    await c.close();
+  }
+});
+
+test('non-echoing agy goal requires this submission, native expansion and a matching final answer', async () => {
+  const marker = '<!-- GOAL_COMPLETE -->', answer = 'done\n' + marker;
+  const metadata = '\n<ADDITIONAL_METADATA>\nThe user has marked this task with /goal, include ' + marker + '\n</ADDITIONAL_METADATA>';
+  let step = 0;
+  const {c, agents} = await replyRoom(async ({agent, log}) => {
+    step++;
+    if (step === 1) {
+      agent.chunk('done');
+      agent.drainOutput = async () => { agent.chunk('\n' + marker); return true; };
+    } else if (step === 2) agent.chunk('do');
+    else if (step === 7) agent.chunk(answer + '\nstill working');
+    else agent.chunk(answer);
+    if (step === 3) return; // No new native reply: prior transcript cannot certify this turn.
+    await log(step === 4 ? 'different\n' + marker : step === 7 ? answer + '\nstill working' : answer,
+      step === 5 ? '/goal other' : undefined, step === 6 ? '' : metadata);
+  });
+  try {
+    for (let n = 1; n <= 7; n++) {
+      await c.goal({objective: 'sample ' + n});
+      await finish(c);
+      assert.equal(c.state.goal.status, n <= 2 ? 'complete' : 'ended', 'step ' + n);
+      assert.equal(c.state.messages.at(-1).text, n <= 2 ? 'done' : n === 7 ? answer + '\nstill working' : answer);
+      assert.equal(agents[n - 1].exited, true);
+      await c.goal({clear: true});
+    }
   } finally {
     await c.close();
   }

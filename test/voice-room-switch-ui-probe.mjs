@@ -179,6 +179,7 @@ const app = await startConfiguredDesktop({
         const wav = decodePcm16Mono16kWav(audio);
         const plan = transcriptionPlans.shift();
         if (!plan) throw Error('unexpected transcription request');
+        plan.audio = audio;
         calls.push({op: 'transcribe', bytes: wav.length});
         plan.markStarted();
         return plan.result;
@@ -490,6 +491,33 @@ try {
     });
     await assertNoSend();
     if (viewport.mobile) {
+      plan = await beginTranscription(page, '卡住的草稿', '過期結果', true);
+      const keep = page.getByRole('button', {name: '停止等待並保留錄音'});
+      const received = page.getByText('電腦已收到錄音，等候轉錄結果。', {exact: true});
+      await received.waitFor();
+      assert.equal(await keep.count(), 0);
+      await keep.waitFor({timeout: 40000});
+      await openRoom(page, roomB);
+      assert.equal(await keep.count(), 0);
+      await openRoom(page, roomA);
+      await received.waitFor();
+      await page.screenshot({path: path.join(out, 'mobile-slow-transcription.png')});
+      await keep.click();
+      const retryButton = page.getByRole('button', {name: '重新辨識', exact: true});
+      await retryButton.waitFor();
+      assert.equal(await received.count(), 0);
+      assert.equal(await input.inputValue(), '卡住的草稿');
+      const retryPlan = deferredPlan('保留後辨識');
+      transcriptionPlans.push(retryPlan);
+      await retryButton.click();
+      await retryPlan.started;
+      assert.equal(await received.count(), 0);
+      await page.getByText('尚未確認電腦收到錄音，可繼續等候。', {exact: true}).waitFor({timeout: 40000});
+      assert.ok(plan.audio === retryPlan.audio);
+      plan.resolve();
+      await resolvePlan(page, retryPlan);
+      await page.waitForFunction(() => document.querySelector('textarea.composer-input')?.value === '卡住的草稿\n保留後辨識');
+      await assertNoSend();
       plan = await beginTranscription(page, '手機離線草稿', '回到前景再送', true);
       await page.evaluate(() => Object.defineProperty(document, 'visibilityState', {configurable: true, value: 'hidden'}));
       await hideApp();
@@ -674,6 +702,7 @@ try {
           'hidden app callback/mobile visibility does not cancel a stopped transcription',
           'hidden or room switch while recording ends capture and fills only the source draft',
           `desktop send intent survives room switch + hidden window for ${longHoldMs} ms and sends once to A with its draft and attachment`,
+          'mobile retention cancels send, retries the same recording into the original draft, and ignores the stale result',
           'mobile arrow sends once to the source room in foreground or after switching rooms; offline completion keeps draft and explains how to send',
           'desktop send intent is shown and kept after returning before completion',
           'rejected background send is not retried, keeps the draft, labels the global error and notices in A',

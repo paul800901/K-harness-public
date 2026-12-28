@@ -31,6 +31,47 @@ function controller({busy = false, status = busy ? 'working' : 'ready', send, st
 }
 const queueFor = (root, active, onChange = () => {}) => createInputQueue({root, getController: () => active, onChange});
 
+test('Grok follow-ups cannot interject into a replacement turn while the queue is being saved', async t => {
+  const active = controller({busy: true});
+  active.state.provider = 'grok';
+  active.runningWorkId = 'original';
+  const queue = queueFor(await root(), active);
+  t.after(() => queue.close());
+  await queue.load(active.state.threadId);
+  const delivery = queue.enqueue({text: '更正這一題'}, {steer: true});
+  active.runningWorkId = 'replacement';
+  const queued = await delivery;
+  assert.ok(queued.queued);
+  const manual = queue.action({id: queued.id, action: 'send-now'});
+  active.runningWorkId = 'another';
+  assert.ok((await manual).queued);
+  assert.deepEqual(active.calls, []);
+  assert.equal(queue.state.queuedMessages[0].status, 'queued');
+});
+
+test('Grok retains a scheduled source across queue reload and does not interject it', async t => {
+  const base = await root();
+  let delivered;
+  const active = controller({busy: true, send: input => { delivered = input; return {sent: true}; }});
+  active.state.provider = 'grok';
+  active.runningWorkId = 'original';
+  const queue = queueFor(base, active);
+  await queue.load(active.state.threadId);
+  const row = await queue.enqueue({text: '/深度研究 題目', source: 'schedule'}, {steer: true});
+  assert.ok(row.queued);
+  assert.deepEqual(active.calls, []);
+  await queue.close();
+  const reopened = queueFor(base, active);
+  t.after(() => reopened.close());
+  await reopened.load(active.state.threadId);
+  assert.equal(reopened.state.queuedMessages[0].source, 'schedule');
+  active.state.busy = false;
+  active.state.status = 'ready';
+  await reopened.action({id: row.id, action: 'send-now'});
+  assert.equal(delivered.source, 'schedule');
+  assert.deepEqual(active.calls, [['send', '/深度研究 題目']]);
+});
+
 test('automatic steering retains an uncertain message without returning the draft for retry', async () => {
   const base = await root();
   const active = controller({

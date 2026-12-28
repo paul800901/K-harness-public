@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir, mkdtemp, readdir} from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import {browserSessionKey, toClaudeBrowserMcpServer} from '../src/browser-mcp-config.mjs';
 import {createOwnerBrowserRegistry} from '../src/owner-browser-registry.mjs';
 import {loadKBrowserAssistant} from '../src/k-browser-assistant.mjs';
+import {scratchBase} from './scratch.mjs';
 
 test('fresh installations without browser setup allow default text conversations without creating profiles', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'k-owner-no-browser-'));
+  const root = await mkdtemp(path.join(scratchBase, 'k-owner-no-browser-'));
   const vault = path.join(root, 'vault'),
     outputRoot = path.join(root, 'output');
   await mkdir(vault);
@@ -36,7 +36,7 @@ test('fresh installations without browser setup allow default text conversations
 });
 
 async function fixture(options = {}) {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'k-owner-registry-'));
+  const root = await mkdtemp(path.join(scratchBase, 'k-owner-registry-'));
   const vault = path.join(root, 'vault'),
     outputRoot = path.join(root, 'output');
   await mkdir(vault);
@@ -49,7 +49,7 @@ async function fixture(options = {}) {
     ...options,
     gatewayFactory: async options => {
       const id = ++next,
-        call = {id, ...options, closed: 0, closeError: null, request: null};
+        call = {id, ...options, closed: 0, closeError: null, request: null, turns: []};
       calls.push(call);
       return {
         aiMcpServer: {
@@ -59,6 +59,9 @@ async function fixture(options = {}) {
         },
         async getState() {
           return call.response ?? {available: true, id};
+        },
+        async endTurn(outcome) {
+          call.turns.push(outcome);
         },
         async close() {
           call.closed++;
@@ -202,7 +205,7 @@ test('a failed owner close retains the per-conversation lease', async () => {
 });
 
 test('close waits for a deferred gateway open, deduplicates concurrent closes, and only then releases the profile', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'k-owner-registry-open-'));
+  const root = await mkdtemp(path.join(scratchBase, 'k-owner-registry-open-'));
   const vault = path.join(root, 'vault'),
     outputRoot = path.join(root, 'output');
   await mkdir(vault);
@@ -257,5 +260,55 @@ test('close waits for a deferred gateway open, deduplicates concurrent closes, a
     await first.close();
     await second.close();
     await registry.close();
+  }
+});
+
+test('the end of a turn reaches only the browser of its own conversation', async () => {
+  const f = await fixture(),
+    sessions = ['a', 'b'].map(() => f.registry.session());
+  const state = key => ({threadId: `thread-${key}`, browserAccess: {enabled: true, sessionKey: `conversation-${key}`}});
+  try {
+    await config(sessions[0], 'conversation-a');
+    await config(sessions[1], 'conversation-b');
+    await f.registry.endTurn(state('b'), {finished: true});
+    await f.registry.endTurn(state('b'), {finished: false});
+    assert.deepEqual(
+      f.calls.map(call => call.turns),
+      [[], [{finished: true}, {finished: false}]]
+    );
+    // A room without a browser, or whose browser is gone, has nothing to close.
+    await f.registry.endTurn({threadId: 'text-only', browserAccess: {enabled: false}}, {finished: true});
+    await f.registry.endTurn({threadId: 'old'}, {finished: true});
+    await sessions[1].close();
+    await f.registry.endTurn(state('b'), {finished: true});
+    assert.equal(f.calls[1].turns.length, 2);
+  } finally {
+    await Promise.all(sessions.map(session => session.close()));
+    await f.registry.close();
+  }
+});
+
+test("the owner's stop reaches the browsers of the conversation's workers too, the end of its turn does not", async () => {
+  const f = await fixture(),
+    room = {threadId: 'thread-a', browserAccess: {enabled: true, sessionKey: 'conversation-a'}},
+    other = {threadId: 'thread-b', browserAccess: {enabled: true, sessionKey: 'conversation-b'}};
+  try {
+    await config(f.registry.session(), 'conversation-a');
+    await config(f.registry.session(room), 'worker-a1');
+    await config(f.registry.session(room), 'worker-a2');
+    await config(f.registry.session(other), 'worker-b');
+    const [own, ...workers] = f.calls.map(call => call.turns);
+    await f.registry.endTurn(room, {finished: true});
+    assert.deepEqual([own, workers], [[{finished: true}], [[], [], []]]);
+    await f.registry.endTurn(room, {finished: false});
+    assert.deepEqual(own.slice(1), [{finished: false}]);
+    assert.deepEqual(workers, [[{finished: false}], [{finished: false}], []]);
+    // Its own browser is closed by now, but workers go on.
+    await f.registry.endTurn({threadId: 'thread-c', browserAccess: {enabled: false}}, {finished: false});
+    room.browserAccess = {enabled: false};
+    await f.registry.endTurn(room, {finished: false});
+    assert.deepEqual([own.length, ...workers.map(turns => turns.length)], [2, 2, 2, 0]);
+  } finally {
+    await f.registry.close();
   }
 });

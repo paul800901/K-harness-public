@@ -198,6 +198,9 @@ test('fresh handoff creates once, preserves settings without parent history, and
     await assert.rejects(f.request('fork'), /模式衝突/);
     await f.finish();
     await wait(() => f.calls.filter(c => c[0] === 'send').length === 1);
+    // Activation follows the two receipt writes. Seeing send() alone can still
+    // leave the source selected when the test looks up the new room's title.
+    await wait(() => f.c.state.threadId === f.calls.find(c => c[0] === 'send')[2]);
     assert.equal(f.calls.filter(c => c[0] === 'start').length, 1);
     assert.equal(f.calls.filter(c => c[0] === 'fork').length, 0);
     const child = f.owners.find(o => o.state.threadId === f.c.state.threadId),

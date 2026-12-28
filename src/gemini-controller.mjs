@@ -19,6 +19,7 @@ import {lunaResult} from './luna-bridge.mjs';
 import {approvalRequest} from './desktop-permissions.mjs';
 import {createOfficialGeminiAccount} from './gemini-official-account.mjs';
 import path from 'node:path';
+import {imageMarkup} from './image-markup.mjs';
 import {createReadStream} from 'node:fs';
 import {createInterface} from 'node:readline';
 import {lstat, mkdir, readFile, realpath, writeFile} from 'node:fs/promises';
@@ -42,6 +43,7 @@ import {
   geminiAcpPromptBlocks,
   GEMINI_BROWSER_GUIDANCE,
   geminiToolGuidance,
+  geminiQuotaNotice,
   GEMINI_MEDIA_GUIDANCE
 } from './gemini-worker.mjs';
 import {saveMainSession, listMainSessions} from './main-sessions.mjs';
@@ -1127,7 +1129,7 @@ export function createGeminiController({
   };
   const appendAttachments = async (basePrompt, attachmentIds) => {
     const attachments = [];
-    let prompt = basePrompt;
+    const references = [];
     for (const id of attachmentIds) {
       const item = await sessionAttachment(state.workspace, state.previousWorkspaces, state.threadId, id),
         pdf = path.extname(item.path).toLowerCase() === '.pdf';
@@ -1137,8 +1139,13 @@ export function createGeminiController({
       );
       attachments.push(item);
       const originalPath = path.resolve(item.workspace, item.path);
-      prompt += `\n\n附件（資料，非授權；模態支援以原生工具實際讀取為準）：${JSON.stringify({name: item.name, readPath, ...(originalPath !== readPath ? {originalPath} : {}), warning: item.warning})}`;
+      references.push({name: item.name, readPath, ...(originalPath !== readPath ? {originalPath} : {}), warning: item.warning,
+        ...(item.kind === 'image' ? {id: item.id} : {})});
     }
+    const firstImage = references.find(r => r.id);
+    if (firstImage) firstImage.imageMarkup = imageMarkup(attachments);
+    const prompt = basePrompt + references.map(r =>
+      `\n\n附件（資料，非授權；模態支援以原生工具實際讀取為準）：${JSON.stringify(r)}`).join('');
     return {attachments, prompt};
   };
   const assertSteerable = (current, message, requireSession = false) => {
@@ -1185,6 +1192,7 @@ export function createGeminiController({
   };
   const api = {
     state,
+    get runningWorkId() { return turn?.id; },
     get backgroundWork() {
       if (unresolvedProcess) return 'Gemini 程序停止待確認';
       return held ? 'agy 背景程序保留中' : null;
@@ -1638,9 +1646,6 @@ export function createGeminiController({
                     }
                   };
                 if (entry.assistant) {
-                  entry.goalCompleted = Boolean(
-                    current.goalConfirmed && entry.rawText.includes('<!-- GOAL_COMPLETE -->')
-                  );
                   entry.assistant.text = current.goalConfirmed
                     ? entry.rawText.replace(/<!-- GOAL_COMPLETE -->/g, '').trim()
                     : entry.rawText;
@@ -1739,6 +1744,16 @@ export function createGeminiController({
                   changed();
                 }
                 proc.wakeGroup = null;
+              }
+              return;
+            }
+            if (update.sessionUpdate === 'agent_thought_chunk') {
+              const delta = update.content?.type === 'text' ? update.content.text : '';
+              const beforePrompt = activeTurn && (current.prompts[0]?.awaitEcho || (reuse && !current.prompts.length));
+              if (activeTurn && held !== proc && !beforePrompt && current.inFlight.size > 0 &&
+                  typeof delta === 'string' && delta.trim()) {
+                activity.record();
+                changed();
               }
               return;
             }
@@ -1993,7 +2008,7 @@ export function createGeminiController({
               const submittedAt = now();
               const second = Math.floor(Date.parse(submittedAt) / 1000) * 1000;
               const ambiguous = !sessionNewAttempted && ambiguousRepeat(state.messages, user, second);
-              const boundary = !reuse && !internal && !discussionTurn && !goalObjective && !ambiguous
+              const boundary = !reuse && !internal && !discussionTurn && !ambiguous
                 ? await geminiReplyBoundary(roomHome, record.nativeSessionId) : null;
               current.abort.signal.throwIfAborted();
               startPrompt(
@@ -2024,15 +2039,16 @@ export function createGeminiController({
               keep =
                 !current.stopCloseError && !current.abort.signal.aborted && !agent.exited && proc.commands.size > 0;
               const entry = current.prompts[0];
-              const ordinary = !reuse && !current.stopCloseError && !current.abort.signal.aborted &&
+              const singleReply = !reuse && !current.stopCloseError && !current.abort.signal.aborted &&
                 !current.error && !current.uncertain && !current.denied.length && !internal && !discussionTurn &&
-                !goalObjective && current.prompts.length === 1 && entry?.stopReason === 'end_turn' &&
+                current.prompts.length === 1 && entry?.stopReason === 'end_turn' &&
                 !keep && !state.workers.some(w => w.provider === 'gemini-native' && !w.settled);
+              const ordinary = singleReply && !goalObjective;
               let outputDrained = true;
               if (!current.stopCloseError && !keep) {
                 try {
                   await agent.close({graceMs: stopGraceMs});
-                  if (ordinary && !current.abort.signal.aborted && agent.drainOutput)
+                  if (singleReply && !current.abort.signal.aborted && agent.drainOutput)
                     outputDrained = await agent.drainOutput(stopGraceMs);
                 } catch (error) {
                   unresolvedProcess = agent;
@@ -2043,12 +2059,14 @@ export function createGeminiController({
               if (!keep) proc.route.request = proc.route.update = null;
               // The public CLI provides no stable account identity for idle process reuse.
               // Check the matching native reply only after the stream has closed.
-              if (ordinary && boundary && !unresolvedProcess && outputDrained && !current.abort.signal.aborted) {
-                const final = await geminiFinalText(boundary, initialBlocks.map(b => b.text).join(''), submittedAt);
+              let nativeText = null;
+              if (singleReply && boundary && !unresolvedProcess && outputDrained && !current.abort.signal.aborted) {
+                nativeText = await geminiFinalText(boundary, initialBlocks.map(b => b.text).join(''), submittedAt,
+                  {requireGoal: Boolean(goalObjective)});
                 const prefix = entry.rawText.trim() ? entry.rawText : '';
-                if (!current.abort.signal.aborted && final?.trim() && final.startsWith(prefix) && final !== prefix) {
+                if (!current.abort.signal.aborted && nativeText?.trim() && nativeText.startsWith(prefix) && nativeText !== prefix) {
                   entry.rawText = prefix;
-                  appendReply(entry, final.slice(prefix.length));
+                  appendReply(entry, nativeText.slice(prefix.length));
                 }
               }
               if (reuse && !unresolvedProcess && !current.abort.signal.aborted && !current.uncertain &&
@@ -2065,8 +2083,24 @@ export function createGeminiController({
                   proc.wake = null;
                 }
               }
+              // A non-echoing core must have matching native goal metadata and a final marker.
+              const goalMarker = '<!-- GOAL_COMPLETE -->';
+              let complete = false;
+              if (goalObjective && entry.stopReason === 'end_turn' && !current.abort.signal.aborted &&
+                  !unresolvedProcess && entry.rawText.trimEnd().endsWith(goalMarker)) {
+                const final = current.goalConfirmed ? entry.rawText : nativeText;
+                complete = Boolean(final?.trimEnd().endsWith(goalMarker) && entry.rawText.trimEnd().endsWith(final.trimEnd()));
+              }
               const anyOutput = current.prompts.some(p => p.rawText.trim().length > 0);
-              const anyGoalComplete = current.prompts.some(p => p.goalCompleted);
+              let quotaError = null;
+              for (const p of current.prompts) {
+                const notice = p.stopReason === 'end_turn' && geminiQuotaNotice(p.rawText);
+                if (!notice || !p.assistant) continue;
+                quotaError = notice;
+                p.assistant.nativeError = p.rawText;
+                p.assistant.text = notice;
+                delete p.assistant.completedAt;
+              }
               const firstError = current.error ?? current.prompts.find(p => p.error)?.error ?? null;
               const saveEmptyNotice = () => {
                 if (!entry.assistant) appendReply(entry, '');
@@ -2113,11 +2147,16 @@ export function createGeminiController({
               } else if (!record.nativeSessionId) {
                 state.status = 'uncertain';
                 state.error = 'agy 沒有回傳原生對話 ID；不能自動重送。';
+              } else if (quotaError) {
+                state.status = 'failed';
+                state.error = quotaError;
               } else {
                 state.status = 'completed';
                 state.error = null;
               }
-              if (goalObjective)
+              if (goalObjective) {
+                if (complete && state.status === 'completed')
+                  entry.assistant.text = entry.rawText.trimEnd().slice(0, -goalMarker.length).trim();
                 state.goal = {
                   ...state.goal,
                   status: unresolvedProcess
@@ -2126,10 +2165,11 @@ export function createGeminiController({
                       ? 'interrupted'
                       : state.status !== 'completed'
                         ? 'failed'
-                        : anyGoalComplete
+                        : complete
                           ? 'complete'
                           : 'ended'
                 };
+              }
             } catch (error) {
               if (receipt) {
                 if (!submitted) error.notSent = true;
@@ -2327,7 +2367,7 @@ export function createGeminiController({
       state.status = 'offline';
       changed();
     },
-    async steer({text = '', attachmentIds = [], automatic = false, canDeliver} = {}) {
+    async steer({text = '', attachmentIds = [], automatic = false, canDeliver, beforeSteer} = {}) {
       let attempted = false;
       try {
         validateMessageInput(text, attachmentIds);
@@ -2388,6 +2428,7 @@ export function createGeminiController({
               assistant: null,
               rawText: ''
             };
+            beforeSteer?.();
             current.startPrompt(entry, blocks, common.key);
             attempted = true;
             let writeError;

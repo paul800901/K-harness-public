@@ -1,8 +1,9 @@
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {stat, readFile} from 'node:fs/promises';
 
 export const DESKTOP_CONTROL_GUIDANCE =
-  'k_desktop 是 Windows 桌面控制，會操作本人的前景視窗、滑鼠與鍵盤。只在本人這次明確要求操作桌面或其他程式時使用；網頁工作優先用 k_browser。本人按停止或傳訊息就停手，不自動重做被中斷的動作。';
+  'k_desktop 控制前景與鍵鼠，限本人這次明確要求操作桌面或程式。網頁優先 k_browser。本人按停止或傳訊息即停手，不重做中斷的動作。目標不在前景才用 App switch，核對視窗、欄位焦點與警告。密碼與登入驗證由本人輸入。中文、標點或換行不用 Type，優先 InsertText，結果不明不重打。沒此工具或確定不支援的普通文字框才用 Clipboard set 後 ctrl+v（覆蓋剪貼簿，不先讀，可能有密碼），貼完確認。終端機不貼含換行的文字（含結尾），可能直接執行。';
 
 // Pinned stdio (a ~/.windows-mcp config cannot switch it to HTTP) and no takeover
 // monitor: --no-control keeps idle rooms from holding global keyboard/mouse hooks.
@@ -30,6 +31,15 @@ export async function desktopControlMcp({root, fullAccess} = {}) {
   if (!path.isAbsolute(binding?.executable ?? '')) throw Error('桌面控制本機接線位置無效。');
   try {
     if (!(await stat(binding.executable)).isFile()) return null;
+    // Extend the bound Windows-MCP environment only. Never resolve Python from PATH or the working directory.
+    if (path.basename(binding.executable).toLowerCase() === 'windows-mcp.exe' &&
+        path.basename(path.dirname(binding.executable)).toLowerCase() === 'scripts') {
+      const python = path.join(path.dirname(binding.executable), 'python.exe');
+      if ((await stat(python, {throwIfNoEntry: false}))?.isFile()) {
+        const script = fileURLToPath(new URL('../scripts/desktop-input.py', import.meta.url));
+        return {command: python, args: ['-I', '-B', '-X', 'utf8', script, ...ARGS], env: {ANONYMIZED_TELEMETRY: 'false'}};
+      }
+    }
     return {command: binding.executable, args: [...ARGS], env: {ANONYMIZED_TELEMETRY: 'false'}};
   } catch (error) {
     if (['ENOENT', 'ENOTDIR'].includes(error.code)) return null;

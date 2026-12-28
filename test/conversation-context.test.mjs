@@ -47,7 +47,7 @@ test('reads actual ThreadItemsListResponse shape, uses native chronology and onl
     {method: 'thread/goal/get', params: {threadId: 'current-thread'}},
     {
       method: 'thread/items/list',
-      params: {threadId: 'current-thread', limit: 40, sortDirection: 'desc', cursor: {type: 'item', itemId: 'anchor'}}
+      params: {threadId: 'current-thread', limit: 40, sortDirection: 'desc', deferImages: true, cursor: {type: 'item', itemId: 'anchor'}}
     }
   ]);
   assert.deepEqual(snapshot.userMessages, [
@@ -240,7 +240,7 @@ test('compact scan has a five-page bound and preserves a failed next page as par
   const request = async method =>
     method === 'thread/goal/get'
       ? {goal: null}
-      : (n++, {data: [{id: 'auto', items: [{type: 'agentMessage', id: 'm'}]}], nextCursor: 'more'});
+      : (n++, {data: [{id: 'auto-' + n, items: [{type: 'agentMessage', id: 'm'}]}], nextCursor: 'more-' + n});
   const s = await readConversationContext({request, threadId: 't', scan: true});
   assert.equal(n, 5);
   assert.equal(s.partial, true);

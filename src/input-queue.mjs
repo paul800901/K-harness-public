@@ -2,6 +2,7 @@ import {readFile} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {atomicWrite} from './atomic-write.mjs';
+import {canInterjectGrok} from '../shared/grok-interjection.mjs';
 // K owns only unsent input. Once delivery is attempted the native core owns execution.
 export function createInputQueue({
   root,
@@ -9,7 +10,8 @@ export function createInputQueue({
   held = () => false,
   onChange = () => {},
   send = (c, data, canDeliver, {automatic}) =>
-    canDeliver ? c.steer(automatic ? {...data, automatic, canDeliver} : data) : c.send(data)
+    canDeliver ? c.steer(automatic || c.state.provider === 'grok'
+      ? {...data, ...(automatic ? {automatic} : {}), canDeliver} : data) : c.send(data)
 }) {
   let threadId = null,
     rows = [],
@@ -83,6 +85,7 @@ export function createInputQueue({
       id = threadId,
       epoch = stopEpoch,
       immediate = mode !== 'queue',
+      grokTurn = immediate && c.state.provider === 'grok' && c.state.busy ? c.runningWorkId : null,
       automatic = mode === 'steer';
     if (c.state.threadId !== id) throw Error('對話已切換。');
     if (draining) throw Error('已有訊息正在送出。');
@@ -91,6 +94,7 @@ export function createInputQueue({
     if (row.status !== 'queued') throw Error('送出狀態未確認，請先查明；不自動重送。');
     if (immediate && c.state.busy && c.state.capabilities?.steer === false)
       throw Error('此核心目前不支援執行中立即送入；訊息與附件保留排隊。');
+    if (grokTurn && !canInterjectGrok(row)) throw Error('這則訊息無法插話，已保留在待送佇列。');
     draining = true;
     row.status = 'sending';
     notify();
@@ -104,7 +108,7 @@ export function createInputQueue({
         s = c.state;
       if (closed || current !== c || threadId !== id || epoch !== stopEpoch || s.threadId !== id)
         throw Error('送出前對話已切換或停止。');
-      if (automatic && !canSteer(s)) {
+      if ((automatic && !canSteer(s)) || (grokTurn && c.runningWorkId !== grokTurn)) {
         row.status = 'queued';
         await save();
         return {queued: true, id: row.id};
@@ -121,10 +125,12 @@ export function createInputQueue({
       const input = {
         text: row.text,
         attachmentIds: row.attachmentIds ?? [],
+        ...(row.source ? {source: row.source} : {}),
         ...(row.effort ? {effort: row.effort} : {})
       };
       const canDeliver = immediate && s.busy
-        ? () => !closed && epoch === stopEpoch && threadId === id && getController() === c && c.state.threadId === id
+        ? () => !closed && epoch === stopEpoch && threadId === id && getController() === c && c.state.threadId === id &&
+          (s.provider !== 'grok' || (!!grokTurn && c.runningWorkId === grokTurn))
         : undefined;
       result = await send(c, input, canDeliver, {automatic});
       if (result?.sent === false) {
@@ -137,7 +143,7 @@ export function createInputQueue({
       return automatic ? {...result, sent: true, steered: true} : result;
     } catch (error) {
       if (rows.includes(row)) row.status = attempted && error.notSent !== true ? 'uncertain' : 'queued';
-      if (!automatic || error.notSent !== true) paused = true;
+      if (error.notSent !== true || (!automatic && !(grokTurn && error.queueOnly))) paused = true;
       row.error = error.message;
       await save().catch(() => {});
       // The original draft is already in the queue. Keep one copy even when delivery is uncertain.
@@ -178,7 +184,7 @@ export function createInputQueue({
       closed = false;
       notify();
     },
-    async enqueue({text = '', attachmentIds = [], effort}, {steer = false} = {}) {
+    async enqueue({text = '', attachmentIds = [], effort, source}, {steer = false} = {}) {
       if (
         typeof text !== 'string' ||
         text.length > 32000 ||
@@ -189,6 +195,7 @@ export function createInputQueue({
       if (!Array.isArray(attachmentIds) || attachmentIds.some(x => typeof x !== 'string'))
         throw Error('附件格式無效。');
       const owner = getController(),
+        grokTurn = owner.state.provider === 'grok' ? owner.runningWorkId : null,
         epoch = stopEpoch,
         pausedAtStart = paused,
         automatic =
@@ -197,6 +204,7 @@ export function createInputQueue({
         id: randomUUID(),
         text,
         attachmentIds,
+        ...(source ? {source} : {}),
         ...(effort ? {effort} : {}),
         createdAt: new Date().toISOString(),
         status: 'queued'
@@ -215,6 +223,7 @@ export function createInputQueue({
         epoch === stopEpoch &&
         owner === getController() &&
         owner.state.threadId === threadId &&
+        (owner.state.provider !== 'grok' || (grokTurn && owner.runningWorkId === grokTurn && canInterjectGrok(row))) &&
         rows.includes(row) &&
         row.status === 'queued' &&
         !editingWrites.has(row) &&

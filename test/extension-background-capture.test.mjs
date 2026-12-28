@@ -23,10 +23,62 @@ async function withChrome(chrome, run) {
 function connectionFor(RelayConnection, attachedTabs = []) {
   const connection = Object.create(RelayConnection.prototype);
   connection._attachedTabs = new Set(attachedTabs);
+  connection._pendingReattach = new Set();
   connection._mode = 'regular';
   connection._targetWindowId = 4;
   return connection;
 }
+
+test('only the group a popup belongs to hears of it, even when Chrome names another visible tab', async () => {
+  const {RelayConnection} = await loadRelayConnection();
+  const events = [];
+  const create = (group, visible) => {
+    const relay = connectionFor(RelayConnection, [visible]);
+    relay.belongsToGroup = tab => tab.groupId === group;
+    relay._sendMessage = msg => events.push([group, ...msg.params]);
+    return relay;
+  };
+  const first = create(1, 11),
+    second = create(2, 22);
+  const tab = {id: 33, groupId: 1, openerTabId: 22};
+  for (const relay of [first, second]) {
+    relay._onChromeEvent('chrome.tabs.onCreated', [tab]);
+    relay._onChromeEvent('chrome.tabs.onCreated', [{id: 44, groupId: 3, openerTabId: 11}]);
+  }
+  assert.deepEqual(events, [[1, tab]]);
+  first._pendingReattach.add(tab.id);
+  first.attachTab(tab);
+  assert.deepEqual(events[1], [1, tab, 'reattached']);
+  first.detachTab(tab.id);
+  first.attachTab(tab);
+  assert.deepEqual(events[2], [1, tab], 'a drag out cancels the pending reattach before a drag back');
+});
+
+test('checking an old tab ID for cleanup never moves the tab into the current group', async () => {
+  const {RelayConnection} = await loadRelayConnection();
+  const relay = connectionFor(RelayConnection, [11]);
+  relay.ontabattached = () => assert.fail('unexpected group change');
+  const chrome = {tabs: {get: async id => ({id, incognito: false})}, debugger: {attach: async () => {}}};
+  await withChrome(chrome, () =>
+    relay._handleCommand({
+      id: 1,
+      method: 'chrome.debugger.attach',
+      params: [{tabId: 42}, '1.3'],
+      cleanupOnly: true
+    })
+  );
+  assert.ok(relay.attachedTabs.has(42), 'still detached on connection close');
+});
+
+test('the assistant never reattaches a tab dragged out during a debugger restart', async () => {
+  const {RelayConnection} = await loadRelayConnection();
+  const relay = connectionFor(RelayConnection, [11]);
+  relay._pendingReattach = new Set([33]);
+  relay.belongsToGroup = tab => tab.groupId === 1;
+  relay.attachTab = () => assert.fail('the tab left the group');
+  await withChrome({tabs: {get: async id => ({id, groupId: -1})}}, () => relay._tryReattach(33));
+  assert.equal(relay._pendingReattach.size, 0);
+});
 
 test('capture activates only its attached tab before forwarding unchanged CDP arguments', async () => {
   const {RelayConnection} = await loadRelayConnection();

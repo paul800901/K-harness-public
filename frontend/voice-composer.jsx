@@ -41,6 +41,8 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
     owner = useRef({});
   useEffect(() => () => microphone.dictation(owner.current, false), []);
   const [phase, setPhaseState] = useState('idle'),
+    [slowJob, setSlowJob] = useState(null),
+    [receivedJob, setReceivedJob] = useState(null),
     [notice, setNotice] = useState(''),
     [consent, setConsent] = useState(false),
     [hasRetained, setHasRetained] = useState(false);
@@ -67,14 +69,18 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
     activity.current?.(next !== 'idle');
   };
   const release = entry => {
+    clearTimeout(entry.slowTimer);
+    entry.pendingAudio = null;
     cancelAnimationFrame(entry.frame);
     entry.stream?.getTracks().forEach(track => track.stop());
     entry.context?.close().catch(() => {});
     entry.stream = null;
     entry.context = null;
   };
-  const cancel = () => {
+  const cancel = (keep = false) => {
     const entry = job.current;
+    const audio = keep === true && entry === slowJob && entry?.scope === scope.current && entry.pendingAudio;
+    if (keep === true && !audio) return;
     if (entry) {
       job.current = null;
       entry.view = null;
@@ -82,13 +88,18 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
       entry.session?.cancel();
       release(entry);
     }
-    if (onBackgroundResult) retainedRecordings.delete(scope.current);
-    setHasRetained(false);
+    if (audio) retainedRecordings.set(entry.scope, {audioBase64: audio, send: false, gpt: entry.gpt});
+    else if (onBackgroundResult) retainedRecordings.delete(scope.current);
+    setHasRetained(Boolean(audio));
+    setSlowJob(null);
+    setReceivedJob(null);
     setPhase('idle');
-    setNotice('已取消這段聽寫，原草稿保留。');
+    setNotice(audio ? '錄音暫存於本頁，重新辨識後只填入草稿。' : '已取消這段聽寫，原草稿保留。');
   };
   const attach = entry => {
     entry.view = {
+      slow: () => setSlowJob(entry),
+      received: () => setReceivedJob(entry),
       retained: () => {
         if (entry.scope === scope.current) setHasRetained(retainedRecordings.has(scope.current));
       },
@@ -102,10 +113,13 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
       finish: (result, error) => {
         if (job.current !== entry || entry.scope !== scope.current) return false;
         job.current = null;
+        setSlowJob(null);
+        setReceivedJob(null);
         setPhase('idle');
         if (error) setNotice(`${error} 未送出；原草稿保留。`);
         else if (!result.text.trim()) setNotice('沒有辨識到文字，未送出訊息。');
         else {
+          setNotice('');
           callback.current(result);
           if (entry.hitLimit) setNotice('已達 5 分鐘上限；辨識已完成。');
         }
@@ -159,6 +173,8 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
     if (pending) {
       job.current = pending;
       attach(pending);
+      if (pending.slow) setSlowJob(pending);
+      if (pending.received) setReceivedJob(pending);
       setPhase(pending.session.getState());
       setNotice(
         pending.notice ??
@@ -214,8 +230,24 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
       ...(useGpt ? createGptDictation({normalize: async (text, signal) => {
         signal.throwIfAborted();
         return {ok: true, text: normalizeDictationText(text)};
-      }}) : {prepareTranscription: (signal, id) => post('/api/dictation/prepare', {id}, signal),
+      }}) : {prepareTranscription: async (signal, id) => {
+        const response = await post('/api/dictation/prepare', {id}, signal);
+        // Only adoption of this exact warm job confirms receipt of the validated WAV.
+        if (remote && entry.backgroundResult && response.ok && (await response.json()).prepared === true && !signal.aborted) {
+          entry.received = true;
+          entry.view?.received();
+        }
+      },
       requestTranscription: async (audioBase64, signal, id) => {
+        // A mobile POST can hang even while the separate chat connection is healthy.
+        // Offer an escape without cutting off a legitimate long transcription.
+        if (remote && entry.backgroundResult && !signal.aborted) {
+          entry.pendingAudio = audioBase64;
+          entry.slowTimer = setTimeout(() => {
+            entry.slow = true;
+            entry.view?.slow();
+          }, 30_000);
+        }
         const response = await post('/api/dictation/transcribe', {id, audioBase64}, signal);
         const payload = await response.json();
         if (!response.ok) throw new Error(payload?.error || '本機語音辨識失敗。');
@@ -371,7 +403,9 @@ export function useVoiceComposer({onResult, onBackgroundResult, disabled: blocke
     canvas,
     start,
     stop,
-    cancel,
+    cancel: () => cancel(),
+    stopWaiting: slowJob && slowJob === job.current && phase === 'transcribing' ? () => cancel(true) : null,
+    received: Boolean(receivedJob && receivedJob === job.current),
     consent,
     native,
     consentKey,

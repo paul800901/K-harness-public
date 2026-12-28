@@ -183,3 +183,27 @@ test('explicit stopping suppresses later stop uncertainty and interruption; a ne
     assert.equal(a.state.sequence, 1);
   }
 });
+
+test('a finished turn is reported once, only when it really finished, not when it was stopped or failed', () => {
+  const ended = [],
+    a = createCompletionAttention({onFinished: state => ended.push(state.threadId)});
+  a.observe(completed());
+  a.observe(working());
+  a.observe(completed('a', {workers: [{status: 'running', settled: false}]}));
+  a.observe(completed('a', {workers: [{status: 'completed', settled: true}]}));
+  assert.deepEqual(ended, [], 'history and a turn still waiting for its workers have not ended');
+  a.observe(working());
+  a.observe(completed('a', {goal: {status: 'active'}}));
+  assert.deepEqual(ended, [], 'a goal goes on');
+  a.observe(completed());
+  a.observe(completed());
+  assert.deepEqual(ended, ['a']);
+  for (const status of ['interrupted', 'failed']) {
+    a.observe(working('b'));
+    a.observe({threadId: 'b', status, busy: false});
+  }
+  assert.deepEqual(ended, ['a']);
+  a.observe(working('b'));
+  a.observe(completed('b'));
+  assert.deepEqual(ended, ['a', 'b']);
+});

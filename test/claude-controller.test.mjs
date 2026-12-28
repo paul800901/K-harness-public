@@ -661,6 +661,40 @@ test('sends one prompt, requires per-tool UI approval and persists resulting pro
   }
 });
 
+test('Claude work identity follows native starts, not the display group or an in-flight steer', async () => {
+  const f = await fixture();
+  try {
+    const c = f.controller;
+    await c.open({});
+    const seen = new Set();
+    const finish = () => {
+      assert.ok(c.runningWorkId && !seen.has(c.runningWorkId));
+      seen.add(c.runningWorkId);
+      f.hostOptions.onMessage({type: 'result', is_error: false});
+      assert.equal(c.runningWorkId, null);
+    };
+    await c.send({text: 'original work'});
+    finish();
+    f.hostOptions.onMessage({type: 'system', subtype: 'status', status: 'requesting'});
+    finish();
+    f.hostOptions.onMessage({type: 'assistant', uuid: 'background', message: {content: [{type:'text', text:'resume'}]}});
+    finish();
+    await c.compact();
+    finish();
+    await c.send({text: 'another work'});
+    const run = c.runningWorkId;
+    let cuts = 0;
+    const beforeSteer = () => cuts++;
+    await assert.rejects(c.steer({text:'old', canDeliver: () => false, beforeSteer}), {notSent:true});
+    assert.equal(cuts, 0);
+    await c.steer({text:'new', beforeSteer});
+    assert.equal(cuts, 1);
+    assert.equal(c.runningWorkId, run);
+  } finally {
+    await f.controller.close();
+  }
+});
+
 test('Claude exposes only native public status and actual context usage, never thinking blocks or inferred totals', async () => {
   const f = await fixture();
   try {
@@ -1487,6 +1521,7 @@ for (const [provider, model] of [
       await writeFile(file, '- 通知前假偏好甲');
       await f.controller.open({});
       await f.controller.send({text: 'delegate bounded work'});
+      const originalWork = f.controller.runningWorkId;
       assert.ok(f.hostOptions.commonMemoryInstructions.includes(file));
       assert.match(f.host.commonBlocks[0], /通知前假偏好甲/);
       await writeFile(file, '- 通知時假偏好乙');
@@ -1507,6 +1542,7 @@ for (const [provider, model] of [
       await waitFor(() => f.host.startCalls.length === 2);
       assert.equal(f.host.startCalls.length, 2);
       assert.match(f.host.commonBlocks[1], /通知時假偏好乙/);
+      assert.ok(f.controller.runningWorkId && f.controller.runningWorkId !== originalWork);
       assert.doesNotMatch(f.host.commonBlocks[1], /通知前假偏好甲/);
       assert.equal(f.host.startOptions[1], undefined, 'notification UUID behavior stays unchanged');
       assert.match(f.host.startCalls[1][0].text, /K 工人完成通知/);
@@ -4755,6 +4791,12 @@ test('Claude sends and steers image-only content with no empty text block', asyn
       ['', '   ']
     );
     assert.equal(f.controller.state.title, 'pixel.png');
+    await f.controller.steer({text: '標出上一張圖的重點'});
+    const followUp = f.host.startCalls.at(-1);
+    assert.equal(followUp.length, 1);
+    assert.ok(followUp[0].text.includes(image.id));
+    assert.match(followUp[0].text, /k-mark/);
+    assert.equal(f.controller.state.messages.at(-1).text, '標出上一張圖的重點');
   } finally {
     await f.controller.close();
   }

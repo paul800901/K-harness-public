@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import fs, {appendFile, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
 import {randomUUID} from 'node:crypto';
 import {createGrokController} from '../src/grok-controller.mjs';
+import {grokCommand} from '../src/grok-native.mjs';
+import {createConversationController} from '../src/conversation-controller.mjs';
+import {createUnifiedController} from '../src/unified-controller.mjs';
+import {createRoomNotes} from '../src/room-notes.mjs';
 import {createGrokWorker} from '../src/grok-worker.mjs';
 import {commonMemoryPath, globalRulesPath} from '../src/common-memory.mjs';
 import {grokEnvironment, grokModelsFrom, grokQuotaFrom} from '../src/grok-acp.mjs';
@@ -20,6 +25,8 @@ const INITIALIZE = {
   agentCapabilities: {loadSession: true, promptCapabilities: {image: true}},
   _meta: {
     agentVersion: '1.0.70',
+    availableCommands: ['goal', 'compact', 'session-info', 'workflow', 'deep-research'].map(name =>
+      name === 'deep-research' ? {name, _meta: {workflowSource: 'builtin'}} : {name}),
     modelState: {
       currentModelId: 'grok-4.7',
       availableModels: [
@@ -53,6 +60,7 @@ function fakeGrok({scripts = []} = {}) {
   const calls = [],
     agents = [];
   const openAgent = async ({onNotification, onRequest, env, cwd}) => {
+    const closed = Promise.withResolvers();
     let exited = false,
       cancelled = null;
     const agent = {
@@ -60,11 +68,19 @@ function fakeGrok({scripts = []} = {}) {
       env,
       cwd,
       initialize: INITIALIZE,
+      onNotification,
+      closed: closed.promise,
       get exited() {
         return exited;
       },
       async request(method, params) {
         calls.push({method, params});
+        if (method === '_x.ai/interject') {
+          if (agent.interject) return agent.interject(params);
+          onNotification({method: '_x.ai/session/interjection', params});
+          return {result: {status: 'queued'}};
+        }
+        if (method === '_x.ai/commands/list') return {commands: INITIALIZE._meta.availableCommands};
         if (method === 'session/new') return {sessionId: randomUUID()};
         if (method === 'session/resume' || method === 'session/load' || method === 'session/set_config_option')
           return {};
@@ -85,7 +101,7 @@ function fakeGrok({scripts = []} = {}) {
                 ]
               }
             });
-          return step({update, ask, params, cancelled: () => cancelled});
+          return step({update, ask, params, cancelled: () => cancelled, notify: onNotification});
         }
         throw Error(`unexpected ${method}`);
       },
@@ -101,6 +117,7 @@ function fakeGrok({scripts = []} = {}) {
       },
       async close() {
         exited = true;
+        closed.resolve();
         calls.push({method: 'close'});
       }
     };
@@ -282,7 +299,7 @@ test('a Grok room creates one native session, streams the reply and records work
   ]);
   // K's environment never hands an API key to grok.
   assert.equal(f.fake.agents[0].env.XAI_API_KEY, undefined);
-  assert.equal(f.fake.agents[0].env.GROK_HOME, path.join(f.root, 'agent-home', 'grok'));
+  assert.equal(f.fake.agents[0].env.GROK_HOME, path.toNamespacedPath(path.join(f.root, 'agent-home', 'grok')));
   const saved = JSON.parse(await readFile(path.join(f.root, '.runtime/grok-sessions', `${threadId}.json`), 'utf8'));
   assert.match(saved.nativeSessionId, /^[0-9a-f-]{36}$/u);
   assert.equal(saved.nativeStarted, true);
@@ -428,6 +445,7 @@ test('a Grok worker answers its own permission prompts, never delegates and repo
   assert.deepEqual(result.outputFiles, ['out.md']);
   assert.deepEqual(result.deniedTools, ['Execute curl x']);
   assert.equal(fake.agents[0].env.GROK_SUBAGENTS, '0');
+  assert.equal(fake.agents[0].env.GROK_WORKFLOWS, '0');
   const created = fake.calls.find(c => c.method === 'session/new');
   assert.deepEqual(created.params.mcpServers, []);
   assert.match(created.params._meta.rules, /不再派工/);
@@ -923,4 +941,656 @@ test('a Grok worker whose stop fails during setup, or whose startup cleanup is u
     .catch(e => e);
   assert.equal(failed.settled, false);
   assert.deepEqual(started, [888]);
+});
+
+// Grok Build 1.0.116 emits the workflow's first end_turn before the research.
+const grokRoom = {model: 'grok-4.7', effort: 'low', accessMode: 'read-only'};
+const endTurn = {stopReason: 'end_turn'};
+const nativeEvent = (notify, sessionId, update, method = '_x.ai/session_notification') =>
+  notify({method, params: {sessionId, update}});
+const message = text => ({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text}});
+const nativeDir = (f, id) => path.join(f.root, 'agent-home', 'grok', 'sessions',
+  encodeURIComponent(f.root).replace(/[!'()*]/gu, c => '%' + c.charCodeAt(0).toString(16).toUpperCase()), id);
+
+async function steeringRoom({prepareHumanSend, text = '/x 查證', source, rooms = false, withNotes = false} = {}) {
+  const ready = Promise.withResolvers(), end = Promise.withResolvers();
+  const f = await fixture([async ({params, notify, update}) => {
+    const {sessionId} = params, promptId = params._meta?.promptId ?? randomUUID();
+    const emit = (method, data) => notify({method, params: {sessionId, ...data}});
+    const queue = (runningPromptId, runningText) =>
+      emit('_x.ai/queue/changed', {runningPromptId, runningKind: 'prompt', runningText, entries: []});
+    const record = (id, texts) => appendFile(file, [
+      ...texts.map(text => ({method: 'session/update', params: {sessionId, update: {
+        sessionUpdate: 'user_message_chunk', _meta: {interjection: true}, content: {_meta: {displayText: text}}
+      }}})),
+      {method: '_x.ai/session/update', params: {sessionId, update: {sessionUpdate: 'turn_completed', prompt_id: id}}}
+    ].map(row => JSON.stringify(row) + '\n').join(''));
+    const file = path.join(nativeDir(f, sessionId), 'updates.jsonl');
+    await mkdir(path.dirname(file), {recursive: true});
+    await record(randomUUID(), ['補充']);
+    queue(promptId, text);
+    update(message('查找中。'));
+    ready.resolve({queue, emit, update, sessionId, file, record, promptId});
+    const stop = f.fake.agents[0].waitForCancel().then(() => 'cancelled');
+    const stopReason = await Promise.race([end.promise, stop]);
+    queue();
+    nativeEvent(notify, sessionId, {sessionUpdate: 'turn_completed', prompt_id: promptId, stop_reason: stopReason});
+    return {stopReason, _meta: {promptId}};
+  }]);
+  const sessionFactory = options => createUnifiedController({...options,
+    grokFactory: opts => createGrokController({...opts, ...f.opts})});
+  const roomNotes = withNotes ? createRoomNotes({root: f.root}) : undefined;
+  const c = rooms ? createConversationController({root: f.root, sessionFactory}) : sessionFactory({root: f.root, prepareHumanSend, roomNotes});
+  const {threadId} = await c.open(grokRoom);
+  await c.send({threadId, text, source});
+  const wire = await ready.promise;
+  return {...f, ...wire, c, threadId, roomNotes, agent: f.fake.agents[0], end: () => end.resolve('end_turn'),
+    async finish(...texts) {
+      await wire.record(wire.promptId, texts);
+      end.resolve('end_turn');
+    },
+    attempts: () => f.fake.calls.filter(call => call.method === '_x.ai/interject')};
+}
+
+test('Grok automatic and manual interjections need the matching echo and fresh same-prompt evidence', async t => {
+  const f = await steeringRoom(), {c, threadId} = f;
+  t.after(() => c.close());
+  assert.equal(c.state.capabilities.steer, true);
+  const sent = Promise.withResolvers();
+  f.agent.interject = params => {
+    sent.resolve(params);
+    return {result: {status: 'queued'}};
+  };
+  const first = c.send({text: '補充', followUpMode: 'steer'});
+  const request = await sent.promise;
+  f.emit('_x.ai/session/interjection', {...request, sessionId: randomUUID()});
+  f.emit('_x.ai/session/interjection', {...request, interjectionId: randomUUID()});
+  f.emit('_x.ai/session/interjection', {...request, text: '不同'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.state.queuedMessages[0].status, 'sending');
+  assert.equal(c.state.messages.length, 2);
+  f.emit('_x.ai/session/interjection', request);
+  assert.equal((await first).steered, true);
+  assert.equal(c.state.messages[1].grokInterjection, 'accepted');
+  f.agent.interject = null;
+  const second = await c.send({text: '補充', followUpMode: 'queue'});
+  assert.equal(f.attempts().length, 1);
+  assert.equal((await c.queue({action: 'send-now', id: second.id})).steered, true);
+  assert.equal(c.state.queuedMessages.length, 0);
+  assert.equal(f.attempts().length, 2);
+  f.update(message('https://example.org/1'));
+  f.emit('_x.ai/session_notification', {update: {sessionUpdate: 'response_completed'}});
+  f.update(message('**查證**'));
+  await f.finish('補充', '補充');
+  await settled(c);
+  assert.equal(c.state.status, 'completed');
+  assert.equal(c.state.capabilities.steer, false);
+  assert.deepEqual(c.state.messages.map(m => m.text), ['/x 查證', '補充', '補充', '查找中。https://example.org/1\n\n**查證**']);
+  assert.equal(new Set(c.state.messages.map(m => m.groupId)).size, 1);
+  assert.equal(f.fake.calls.filter(call => call.method === 'session/prompt').length, 1);
+  const saved = JSON.parse(await readFile(path.join(f.root, '.runtime/grok-sessions', threadId + '.json'), 'utf8'));
+  assert.deepEqual(saved.messages.slice(1, 3).map(m => m.grokInterjection), ['inserted', 'inserted']);
+  assert.equal(saved.messages.at(-1).searchReceipt, '未收到 X 搜尋完成紀錄');
+});
+
+test('Grok owns a late fallback until its actual turn ends and does not replay identical text', async t => {
+  const f = await steeringRoom(), {c} = f;
+  t.after(() => c.close());
+  for (let i = 0; i < 2; i++) await c.send({text: '補充', followUpMode: 'steer'});
+  await f.finish('補充');
+  for (let i = 0; i < 200 && !c.state.nativeJobs.length; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(c.state.nativeJobs[0]?.label, '插話處理待確認');
+  const fallback = 'interject-fallback-' + randomUUID();
+  f.queue(fallback, '補充');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.state.messages[1].grokInterjection, 'inserted');
+  assert.equal(c.state.messages[2].grokInterjection, 'followUp');
+  assert.equal(c.state.capabilities.steer, false);
+  f.queue();
+  assert.ok(c.state.busy);
+  f.update(message('接續完成'));
+  f.emit('_x.ai/session_notification', {update: {sessionUpdate: 'turn_completed', prompt_id: fallback, stop_reason: 'end_turn'}});
+  await settled(c);
+  assert.equal(c.state.status, 'completed');
+  assert.equal(c.state.nativeJobs.length, 0);
+  assert.equal(f.attempts().length, 2);
+  assert.equal(f.fake.calls.filter(call => call.method === 'session/prompt').length, 1);
+});
+
+test('Grok accepts the echo in the originating room even when the user has switched to another room', async t => {
+  const f = await steeringRoom({rooms: true}), {c, threadId} = f;
+  t.after(() => c.close());
+  const posted = Promise.withResolvers();
+  f.agent.interject = params => {
+    posted.resolve(params);
+    return {result: {status: 'queued'}};
+  };
+  const delivery = c.send({threadId, text: '留在原房', followUpMode: 'steer'});
+  const params = await posted.promise;
+  const other = await c.open(grokRoom);
+  assert.notEqual(other.threadId, threadId);
+  f.emit('_x.ai/session/interjection', params);
+  assert.ok((await delivery).steered);
+  await f.finish('留在原房');
+  assert.equal(c.state.threadId, other.threadId);
+  assert.equal(c.state.messages.length, 0);
+  await c.open({model: grokRoom.model, threadId});
+  await settled(c);
+  assert.equal(c.state.messages[1].text, '留在原房');
+  assert.equal(c.state.messages[1].grokInterjection, 'inserted');
+  assert.equal(f.attempts().length, 1);
+});
+
+test('Grok keeps unsupported input intact, and refuses a voice correction, a stale room and the wrong prompt', async t => {
+  const f = await steeringRoom(), {c} = f;
+  t.after(() => c.close());
+  const held = [
+    {text: '附件', attachmentIds: ['image']}, {text: '  /web 新問題'}, {text: '中'.repeat(8334)},
+    {text: '排程', source: 'schedule'}, {text: '不同推理', effort: 'high'}
+  ];
+  for (const value of held) {
+    const row = await c.send({...value, followUpMode: 'steer'});
+    assert.ok(row.queued);
+    assert.equal(c.state.queuedMessages.at(-1).text, value.text);
+  }
+  assert.deepEqual(c.state.queuedMessages[0].attachmentIds, ['image']);
+  await assert.rejects(c.steer({text: '更正', source: 'voice'}, () => true), {notSent: true});
+  await assert.rejects(c.steer({text: '跨房', threadId: 'another-room'}), {notSent: true});
+  const blocked = await c.send({text: '/always-approve', followUpMode: 'steer'});
+  assert.ok(blocked.queued);
+  f.queue(randomUUID(), '過期的工作');
+  assert.equal(c.state.capabilities.steer, false);
+  await assert.rejects(c.steer({text: '更正'}), {notSent: true});
+  f.queue(f.promptId);
+  assert.equal(c.state.capabilities.steer, true);
+  await c.stop();
+  assert.equal(f.attempts().length, 0);
+  assert.equal(c.state.queuedMessages.length, held.length + 1);
+});
+
+test('Grok only opens the interjection window for human prompts, not workflows or schedules', async () => {
+  for (const input of [{text: '/深度研究 查證'}, {text: '執行', source: 'schedule'}]) {
+    const f = await steeringRoom(input), {c} = f;
+    try {
+      assert.equal(c.state.capabilities.steer, false);
+      assert.ok((await c.send({text: '下次', followUpMode: 'steer'})).queued);
+      assert.equal(f.attempts().length, 0);
+    } finally { await c.close(); }
+  }
+});
+
+test('Grok stop during preparation leaves one unsent input and never posts into the next turn', async t => {
+  const preparing = Promise.withResolvers(), release = Promise.withResolvers();
+  const f = await steeringRoom({prepareHumanSend: async data => {
+    if (data.text !== '插話') return;
+    preparing.resolve();
+    await release.promise;
+  }});
+  const {c} = f;
+  t.after(() => c.close());
+  const delivery = c.send({text: '插話', followUpMode: 'steer'});
+  await preparing.promise;
+  await c.stop();
+  release.resolve();
+  assert.ok((await delivery).queued);
+  assert.equal(c.state.queuePaused, true);
+  assert.deepEqual(c.state.queuedMessages.map(m => m.status), ['queued']);
+  assert.equal(f.attempts().length, 0);
+});
+
+test('Grok stop after native submission without an echo keeps the input uncertain and blocks retries', async t => {
+  const f = await steeringRoom(), {c} = f;
+  t.after(() => c.close());
+  const posted = Promise.withResolvers();
+  f.agent.interject = params => {
+    posted.resolve(params);
+    return {result: {status: 'queued'}};
+  };
+  const delivery = c.send({text: '插話', followUpMode: 'steer'});
+  const params = await posted.promise;
+  await c.stop();
+  f.emit('_x.ai/session/interjection', params);
+  const result = await delivery;
+  assert.ok(result.queued);
+  assert.deepEqual(c.state.queuedMessages.map(m => m.status), ['uncertain']);
+  assert.equal(c.state.messages.some(m => m.source === 'steer'), false);
+  assert.equal(c.state.capabilities.steer, false);
+  await assert.rejects(c.queue({action: 'resume'}), /未確認/u);
+  await assert.rejects(c.queue({action: 'send-now', id: result.id}), /未確認/u);
+  assert.equal(f.attempts().length, 1);
+});
+
+test('Grok does not count old text or an unrelated native completion and retains the stop button', async t => {
+  const f = await steeringRoom(), {c} = f;
+  t.after(() => c.close());
+  await c.send({text: '補充', followUpMode: 'steer'});
+  await f.record(randomUUID(), ['補充']);
+  await f.finish();
+  for (let i = 0; i < 100 && !c.state.nativeJobs.length; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(c.state.busy);
+  assert.equal(c.state.nativeJobs[0]?.label, '插話處理待確認');
+  assert.equal(c.state.messages[1].grokInterjection, 'accepted');
+  await c.stop();
+  assert.equal(c.state.status, 'interrupted');
+  assert.equal(c.state.messages[1].grokInterjection, 'unconfirmed');
+  assert.equal(f.attempts().length, 1);
+});
+
+test('Grok never turns a dropped connection into a new prompt', async t => {
+  const f = await steeringRoom(), {c} = f;
+  t.after(() => c.close());
+  f.agent.interject = async () => {
+    await f.agent.close();
+    throw Object.assign(Error('closed'), {processEnded: true});
+  };
+  const outcome = await c.send({text: '補充', followUpMode: 'steer'});
+  await f.finish();
+  await settled(c);
+  assert.equal(c.state.status, 'uncertain');
+  assert.equal(c.state.queuedMessages[0].status, 'uncertain');
+  assert.equal(c.state.queuedMessages[0].id, outcome.id);
+  assert.equal(c.state.queuePaused, true);
+  assert.equal(f.attempts().length, 1);
+  assert.equal(f.fake.calls.filter(row => row.method === 'session/prompt').length, 1);
+});
+
+test('Grok ignores earlier completions and reads a delayed receipt for this prompt without resending', async t => {
+  const f = await steeringRoom(), {c} = f;
+  t.after(() => c.close());
+  await c.send({text: '這一題', followUpMode: 'steer'});
+  await f.record(randomUUID(), ['上一題']);
+  f.end();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await f.record(f.promptId, ['這一題']);
+  await settled(c);
+  assert.equal(c.state.status, 'completed');
+  assert.equal(c.state.messages[1].grokInterjection, 'inserted');
+  assert.equal(f.attempts().length, 1);
+  await assert.rejects(c.steer({text: '已結束'}), /目前無法立即插話/u);
+});
+
+test('Grok matches separate trimmed late prompts in order and reports a failed follow-up', async t => {
+  const f = await steeringRoom(), {c} = f;
+  t.after(() => c.close());
+  const texts = [' \n' + '多行\n文字'.repeat(200) + '\n　', '  補充  二 \n'];
+  for (const text of texts) assert.ok((await c.send({text, followUpMode: 'steer'})).steered);
+  f.update(message('第一段\n'));
+  await f.finish();
+  for (let i = 0; i < 200 && !c.state.nativeJobs.length; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  for (const [i, text] of texts.entries()) {
+    const id = 'interject-fallback-' + randomUUID();
+    f.queue(id, text.trim());
+    f.queue(id, text.trim());
+    assert.ok(c.state.busy);
+    assert.equal(c.state.messages[i + 1].text, text);
+    assert.equal(c.state.messages[i + 1].grokInterjection, 'followUp');
+    f.update(message('補答' + i));
+    f.emit('_x.ai/session_notification', {update: {sessionUpdate: 'turn_completed', prompt_id: id,
+      stop_reason: i ? 'cancelled' : 'end_turn'}});
+  }
+  await settled(c);
+  assert.equal(c.state.status, 'failed');
+  assert.match(c.state.error, /接續訊息時中斷/u);
+  assert.equal(c.state.messages.at(-1).text, '查找中。第一段\n\n補答0\n\n補答1');
+  assert.equal(f.attempts().length, 2);
+});
+
+for (const cause of ['rpc', 'unexpected status', 'missing echo']) {
+  test('Grok uncertain interjection cannot block or offset accepted receipts: ' + cause, async t => {
+    const f = await steeringRoom(), {c} = f;
+    t.after(() => c.close());
+    if (cause !== 'missing echo') await c.send({text: '已接收', followUpMode: 'steer'});
+    const posted = Promise.withResolvers();
+    f.agent.interject = params => {
+      posted.resolve();
+      if (cause === 'rpc') throw Object.assign(Error('unknown'), {rpc: {code: -32000}});
+      if (cause === 'missing echo') return {result: {status: 'queued'}};
+      f.emit('_x.ai/session/interjection', params);
+      return {result: {status: 'unknown'}};
+    };
+    const delivery = c.send({text: '未確認', followUpMode: 'steer'});
+    await posted.promise;
+    if (cause === 'missing echo') await f.finish();
+    const held = await delivery;
+    assert.ok(held.queued);
+    if (cause !== 'missing echo') {
+      f.queue(f.promptId);
+      assert.equal(c.state.capabilities.steer, false);
+      await assert.rejects(c.steer({text: '再送'}), {notSent: true});
+      assert.equal(f.agent.exited, false);
+      await f.finish('已接收');
+    }
+    await settled(c);
+    assert.equal(c.state.status, 'failed');
+    assert.match(c.state.error, /插話結果未確認/u);
+    assert.equal(c.state.busy, false);
+    assert.equal(f.agent.exited, true);
+    assert.deepEqual(c.state.nativeJobs, []);
+    assert.deepEqual(c.state.queuedMessages.map(m => [m.id, m.status]), [[held.id, 'uncertain']]);
+    assert.equal(c.state.queuePaused, true);
+    if (cause !== 'missing echo') assert.equal(c.state.messages[1].grokInterjection, 'inserted');
+    assert.equal(f.attempts().length, cause === 'missing echo' ? 1 : 2);
+    assert.equal(f.fake.calls.filter(v => v.method === 'session/prompt').length, 1);
+  });
+}
+
+test('Grok leaves one accepted copy on snapshot failure and saves it at turn end', async t => {
+  const f = await steeringRoom(), {c} = f;
+  t.after(() => c.close());
+  const target = path.join(f.root, '.runtime/grok-sessions', f.threadId + '.json');
+  const rename = fs.rename;
+  const mock = t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === target) throw Object.assign(Error('save failed'), {code: 'EIO'});
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.ok((await c.send({text: '已收到', followUpMode: 'steer'})).steered);
+    assert.match(c.state.error, /暫存失敗/u);
+    assert.equal(c.state.queuedMessages.length, 0);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  await f.finish('已收到');
+  await settled(c);
+  assert.equal(c.state.status, 'completed');
+  const saved = JSON.parse(await readFile(target, 'utf8'));
+  assert.deepEqual(saved.messages.filter(m => m.source === 'steer').map(m => m.grokInterjection), ['inserted']);
+  assert.equal(f.attempts().length, 1);
+});
+
+test('Grok checks the full message with coordination notes and consumes only on dispatch', async t => {
+  let prepared = 0;
+  const f = await steeringRoom({withNotes: true, prepareHumanSend: async () => { prepared++; }});
+  const {c, threadId, roomNotes} = f;
+  t.after(() => c.close());
+  const note = await roomNotes.add(threadId, {fromThreadId: 'team', text: '資料補充'});
+  const beforeVoice = prepared;
+  await assert.rejects(c.steer({text: '更正', source: 'voice'}, () => true), /語音更正/u);
+  assert.equal(prepared, beforeVoice);
+  const text = '字'.repeat(8333);
+  const row = await c.send({text, followUpMode: 'steer'});
+  assert.ok(row.queued);
+  await assert.rejects(c.queue({action: 'send-now', id: row.id}), {notSent: true});
+  assert.equal(c.state.queuePaused, false);
+  assert.equal(c.state.queuedMessages[0].text, text);
+  assert.ok(roomNotes.pending(threadId).some(row => row.id === note.id));
+  assert.equal(f.attempts().length, 0);
+  await c.queue({action: 'edit-start', id: row.id});
+  await c.queue({action: 'edit-save', id: row.id, text: '加這句'});
+  const delivered = await c.queue({action: 'send-now', id: row.id});
+  assert.ok(delivered.steered);
+  assert.equal(c.state.queuedMessages.length, 0);
+  assert.equal(f.attempts().length, 1);
+  const merged = f.attempts()[0].params.text;
+  assert.match(merged, /加這句[\s\S]+資料補充/u);
+  assert.ok(!roomNotes.pending(threadId).some(row => row.id === note.id));
+  const saved = JSON.parse(await readFile(path.join(f.root, '.runtime/room-notes', threadId + '.json'), 'utf8'));
+  assert.equal(saved.notes[0].status, 'consumed');
+  assert.equal(saved.notes[0].consumedMessageId, delivered.messageId);
+  await f.finish(merged);
+  await settled(c);
+  assert.equal(c.state.messages[1].grokInterjection, 'inserted');
+});
+
+test('Grok search evidence requires completed native calls, survives reload, and image bytes travel via ACP', async () => {
+  const f = await fixture([
+    async ({update}) => {
+      update({sessionUpdate: 'tool_call', toolCallId: 'x1', kind: 'search', _meta: {backend: true}, rawInput: {variant: 'XSearch'}});
+      update({sessionUpdate: 'tool_call_update', toolCallId: 'x1', status: 'completed', rawOutput: {name: 'x_keyword_search'}});
+      update({sessionUpdate: 'tool_call_update', toolCallId: 'x2', status: 'failed', rawOutput: {name: 'x_semantic_search'}});
+      update(message('查到一篇'));
+      return endTurn;
+    },
+    async ({update}) => {
+      for (const name of ['use_tool', 'k_browser__search', 'run_terminal_command']) {
+        update({sessionUpdate: 'tool_call', toolCallId: name, kind: 'search', _meta: {'x.ai/tool': {name}},
+          rawInput: {variant: 'XSearch'}});
+        update({sessionUpdate: 'tool_call_update', toolCallId: name, status: 'completed', rawOutput: {name: 'x_keyword_search'}});
+      }
+      update(message('聲稱已查過 X'));
+      return endTurn;
+    }
+  ]);
+  const c = f.controller, {threadId} = await c.open(grokRoom);
+  const base64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const a = await c.upload({threadId, name: '研究.png', base64});
+  await c.send({text: '/x 找作者', attachmentIds: [a.id]});
+  await settled(c);
+  const prompt = f.fake.calls.find(x => x.method === 'session/prompt').params.prompt;
+  assert.deepEqual(prompt.at(-1), {type: 'image', mimeType: 'image/png', data: base64});
+  assert.match(prompt.at(-2).text, /原生 X 搜尋[\s\S]*找作者/u);
+  assert.equal(c.state.messages.at(-1).searchReceipt, 'X 關鍵字');
+  await c.send({text: '/x 查另一篇'});
+  await settled(c);
+  assert.equal(c.state.messages.at(-1).searchReceipt, '未收到 X 搜尋完成紀錄');
+  await c.send({text: '/web 查證'});
+  await settled(c);
+  assert.equal(c.state.messages.at(-1).searchReceipt, '未收到網頁搜尋完成紀錄');
+  assert.match(c.state.messages.at(-1).text, /未回傳搜尋結果/u);
+  await c.close();
+  const again = createGrokController(f.opts);
+  await again.open({...grokRoom, threadId});
+  assert.equal(again.state.messages[1].searchReceipt, 'X 關鍵字');
+  await again.close();
+});
+
+test('Grok search aliases keep the requested native source and reject implicit fallback', () => {
+  for (const text of ['/x 查證', '/X搜尋 查證']) {
+    const command = grokCommand({text});
+    assert.equal(command.search, 'x');
+    assert.match(command.text, /原生 X 搜尋[\s\S]*無法使用 X 搜尋請明說/u);
+  }
+  for (const text of ['/web 查證', '/網路搜尋 查證', '/網頁搜尋 查證']) {
+    const command = grokCommand({text});
+    assert.equal(command.search, 'web');
+    assert.match(command.text, /原生網頁搜尋[\s\S]*無法使用原生網頁搜尋請明說/u);
+  }
+  assert.equal(grokCommand({text: '/x 查證', source: 'schedule'}), null);
+  assert.equal(grokCommand({text: '/workflow runs'}), null);
+  assert.equal(grokCommand({text: '/goal pause'}), null);
+});
+
+test('Grok slash commands use the actual session catalog and only explicit human input', async () => {
+  const f = await fixture([]);
+  const c = f.controller;
+  await c.open(grokRoom);
+  assert.equal(c.state.capabilities.research, true);
+  const other = structuredClone(INITIALIZE);
+  other._meta.availableCommands = [{name: 'goal', _meta: {skillPath: 'skill'}},
+    {name: 'deep-research', _meta: {workflowSource: 'custom'}}, {name: 'compact'}];
+  assert.deepEqual(grokModelsFrom(other)[0].nativeCommands, ['compact']);
+  await assert.rejects(c.send({text: '/always-approve'}), /不能用指令略過/u);
+  await assert.rejects(c.send({text: '/深度研究'}), /輸入要查/u);
+  await assert.rejects(c.send({text: '/深度研究 題目', attachmentIds: ['a']}), /只接受文字/u);
+  await c.send({text: '/深度研究 題目'});
+  await settled(c);
+  for (const data of [{text: '/goal resume'}, {text: '/workflow runs'},
+    {text: '/深度研究 題目', source: 'schedule'}, {text: '/yolo-all'}]) {
+    await c.send(data);
+    await settled(c);
+  }
+  const prompts = f.fake.calls.filter(x => x.method === 'session/prompt').map(x => x.params.prompt);
+  assert.deepEqual(prompts[0], [{type: 'text', text: '/deep-research 題目'}]);
+  assert.ok(prompts.slice(1).every(rows => rows.every(p => !p.text.trim().startsWith('/'))));
+  assert.equal(f.fake.calls.filter(x => x.method === '_x.ai/commands/list').length, 1);
+  await c.close();
+});
+
+test('Grok rejects deep research when its live session lacks the builtin native command', async () => {
+  const f = await fixture([]), c = f.controller;
+  await c.open(grokRoom);
+  await c.send({text: '準備'});
+  await settled(c);
+  const agent = f.fake.agents[0], request = agent.request.bind(agent);
+  for (const commands of [
+    [{name: 'deep-research', _meta: {workflowSource: 'builtin'}}],
+    [{name: 'workflow'}, {name: 'deep-research', _meta: {workflowSource: 'custom'}}],
+    [{name: 'workflow'}, {name: 'deep-research', _meta: {workflowSource: 'builtin', skillPath: 'other'}}]
+  ]) {
+    agent.request = (method, params) => method === '_x.ai/commands/list' ? {commands} : request(method, params);
+    await assert.rejects(c.send({text: '/深度研究 題目'}), /未提供原生/u);
+  }
+  assert.equal(f.fake.calls.filter(x => x.method === 'session/prompt').length, 1);
+  await c.close();
+});
+
+test('Grok deep research waits for its actual follow-up and uses only its own native report', async () => {
+  let emit, sid;
+  const flow = {sessionUpdate: 'workflow_updated', run_id: 'wf_123', name: 'deep-research', foreground: false};
+  const f = await fixture([async ({notify, params, update}) => {
+    sid = params.sessionId;
+    emit = (u, id = sid, method) => nativeEvent(notify, id, u, method);
+    emit({...flow, revision: 2, status: 'active', current_phase: 'Research'});
+    emit({sessionUpdate: 'subagent_spawned', subagent_id: 'child', child_session_id: 'child',
+      attempt_id: 'try1', parent_session_id: sid, workflow_run_id: flow.run_id}, sid, '_x.ai/session/update');
+    emit({sessionUpdate: 'tool_call', toolCallId: 'web', kind: 'search', _meta: {backend: true},
+      rawInput: {variant: 'WebSearch'}}, 'child', 'session/update');
+    emit(message('錯房'), 'child', 'session/update');
+    emit({...flow, revision: 3, status: 'complete'}, 'wrong');
+    update(message('原生工作已啟動'));
+    return endTurn;
+  }]);
+  const c = f.controller;
+  await c.open(grokRoom);
+  await c.send({text: '/深度研究 重學'});
+  assert.equal(c.state.busy, true);
+  assert.equal(c.state.nativeJobs[0].phase, 'Research');
+  const folder = path.join(nativeDir(f, sid), 'workflows', flow.run_id, 'scratch');
+  await mkdir(folder, {recursive: true});
+  await writeFile(path.join(folder, 'report.md'), '**Status: Partial**\n\n研究原文');
+  emit({...flow, status: 'complete', revision: 8, result_summary: '片段'});
+  assert.ok(c.state.nativeJobs.some(row => row.id === 'child'));
+  emit({sessionUpdate: 'subagent_finished', subagent_id: 'child', attempt_id: 'try1', will_wake: true}, sid, '_x.ai/session/update');
+  emit({sessionUpdate: 'tool_call_update', toolCallId: 'web', status: 'completed'}, 'child', 'session/update');
+  emit({...flow, status: 'active', revision: 7});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.state.busy, true);
+  const promptId = 'workflow-completed-wf_123-8';
+  f.fake.agents[0].onNotification({method: '_x.ai/queue/changed', params: {sessionId: sid, runningPromptId: promptId}});
+  emit(message('完成查核'), sid, 'session/update');
+  emit({sessionUpdate: 'turn_completed', prompt_id: promptId, stop_reason: 'end_turn'});
+  await settled(c);
+  assert.equal(c.state.status, 'completed');
+  const reply = c.state.messages.at(-1);
+  assert.match(reply.text, /原生工作已啟動完成查核/u);
+  assert.match(reply.text, /完成查核[\s\S]*僅部分查證[\s\S]*研究原文/u);
+  assert.doesNotMatch(reply.text, /錯房|片段/u);
+  assert.equal(reply.searchReceipt, '網頁搜尋');
+  assert.equal(c.backgroundWork, null);
+  await c.close();
+});
+
+test('Grok background stop or process exit does not replay or release a false completion', async () => {
+  for (const stop of [true, false]) {
+    const f = await fixture([async ({params, notify}) => {
+      nativeEvent(notify, params.sessionId, {sessionUpdate: 'workflow_updated', run_id: 'wf_ab',
+        name: 'deep-research', status: 'active', revision: 1});
+      return endTurn;
+    }]);
+    const c = f.controller;
+    await c.open(grokRoom);
+    await c.send({text: '查資料'});
+    await new Promise(r => setImmediate(r));
+    assert.ok(c.state.busy);
+    if (stop) await c.stop();
+    else await f.fake.agents[0].close();
+    await settled(c);
+    assert.equal(c.state.status, stop ? 'interrupted' : 'uncertain');
+    assert.equal(f.fake.agents[0].exited, true);
+    assert.equal(f.fake.calls.filter(x => x.method === 'session/prompt').length, 1);
+    assert.equal(c.state.nativeJobs.length, 0);
+    await c.close();
+  }
+});
+
+test('Grok failed workflow waits only for its own summary and keeps the failure visible', async () => {
+  let emit;
+  const f = await fixture([async ({notify, params}) => {
+    emit = u => nativeEvent(notify, params.sessionId, u);
+    emit({sessionUpdate: 'workflow_updated', run_id: 'wf_a', revision: 1, name: 'deep-research', status: 'active'});
+    return endTurn;
+  }]);
+  const c = f.controller;
+  await c.open(grokRoom);
+  await c.send({text: '/deep-research 是否保留'});
+  emit({sessionUpdate: 'workflow_updated', run_id: 'wf_a', revision: 2, name: 'deep-research', status: 'failed',
+    pause_message: 'scratch atomic persist: os error 3'});
+  emit({sessionUpdate: 'turn_completed', prompt_id: 'workflow-completed-wf_b-2', stop_reason: 'end_turn'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(c.state.busy);
+  emit({sessionUpdate: 'turn_completed', prompt_id: 'workflow-completed-wf_a-2', stop_reason: 'end_turn'});
+  await settled(c);
+  assert.equal(c.state.status, 'failed');
+  assert.match(c.state.error, /暫存報告/u);
+  assert.ok(c.state.messages.at(-1).partial);
+  await c.close();
+});
+
+test('Grok tracks independent background replies before and after the foreground return, once per ID', async () => {
+  let emit;
+  const f = await fixture([async ({notify, params}) => {
+    const id = params.sessionId;
+    emit = u => nativeEvent(notify, id, u);
+    emit({sessionUpdate: 'task_backgrounded', task_id: 'job'});
+    emit({sessionUpdate: 'task_completed', task_id: 'job', will_wake: true});
+    emit({sessionUpdate: 'subagent_spawned', parent_session_id: id, subagent_id: 'agent'});
+    return endTurn;
+  }]);
+  const c = f.controller;
+  await c.open(grokRoom);
+  await c.send({text: '查證'});
+  await new Promise(resolve => setImmediate(resolve));
+  emit({sessionUpdate: 'subagent_finished', subagent_id: 'agent', will_wake: true});
+  const done = prompt_id => emit({sessionUpdate: 'turn_completed', prompt_id, stop_reason: 'end_turn'});
+  done('task-completed-elsewhere');
+  done('subagent-completed-agent');
+  done('subagent-completed-agent');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.state.busy, true);
+  assert.equal(c.state.nativeJobs[0]?.label, '整理背景結果');
+  done('task-completed-job');
+  await settled(c);
+  assert.equal(c.state.status, 'completed');
+  await c.close();
+});
+
+test('Grok cancellation keeps background work owned until close succeeds or reports an unresolved process', async () => {
+  for (const fail of [false, true]) {
+    const closing = Promise.withResolvers(), release = Promise.withResolvers(), settledStates = [];
+    const f = await fixture([async ({notify, params}) => {
+      nativeEvent(notify, params.sessionId, {sessionUpdate: 'task_backgrounded', task_id: 'live'});
+      return endTurn;
+    }], {onConversationSettled: event => settledStates.push(event.status), killTree: async () => {}});
+    const c = f.controller;
+    await c.open(grokRoom);
+    await c.send({text: '查證'});
+    const a = f.fake.agents[0], close = a.close;
+    a.close = async () => {
+      closing.resolve();
+      await release.promise;
+      if (fail) throw Error('still live');
+      await close();
+    };
+    const stopping = c.stop();
+    await closing.promise;
+    assert.equal(c.state.busy, true);
+    assert.equal(c.state.nativeJobs.length, 1);
+    assert.ok(c.backgroundWork);
+    assert.deepEqual(settledStates, []);
+    release.resolve();
+    if (fail) {
+      await assert.rejects(stopping, /still live/);
+      assert.equal(c.state.status, 'uncertain');
+      assert.match(c.backgroundWork, /待確認/u);
+      assert.equal(c.state.nativeJobs.length, 1);
+      await assert.rejects(c.send({text: '不能重送'}));
+    } else {
+      await stopping;
+      assert.deepEqual(settledStates, ['interrupted']);
+      assert.equal(c.state.nativeJobs.length, 0);
+    }
+    await c.close();
+  }
 });
