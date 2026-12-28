@@ -22,9 +22,66 @@ K 是 Windows 上的 AI 工作台。你可以在同一個視窗管理專案、�
 | 與 GPT 秘書通話 | 勾選「GPT 秘書」會一併選取 Codex。用自己的 ChatGPT 訂閱登入 Codex，允許麥克風。用量與可用性依帳號及核心版本。 |
 | 與艾瑪通話 | 選取「語音秘書艾瑪」，在「API 連線」設定自己的 Gemini Live 金鑰並允許麥克風。依 API 用量計費。預設關閉 Google 搜尋與額外資料夾，詳見[設定說明](docs/windows-install.md#如何核對這台電腦)。 |
 | 連結 Muse 等外接助理 | 勾選「外接助理」後，在電腦完成[本機配對](docs/external-assistants.md)。配對預設唯讀，可讀取聊天室與已登記工作區的文字檔。 |
-| 用手機連回工作台 | 在自己的電腦設定遠端連線、HTTPS 網址與登入。Android 手機端是連回 Windows 工作台的選用配件。 |
+| 使用 Android 手機 K | 同一個 App 可切換工作位置。手機模式需另備 Termux 與所選核心，電腦模式需自己的遠端連線及登入。見[手機 K](#手機-k)。 |
 | 用電腦聽寫中文 | 勾選「聽寫」，依[本機聽寫](#本機聽寫)選 Windows、Qwen3-ASR 臺灣版或 Whisper。使用 [GPT 辨識](#gpt-聽寫)可略過本機模型設定。 |
 | 使用本機模型或 Colab | 設定自己的推論環境、模型與位置。使用 Colab 時請確認所選帳號及運算費用。 |
+
+## 手機 K
+
+在 Android 10 以上安裝一個 K，就能從「工作位置」切換兩種模式。
+
+- **手機**透過 Termux 執行 GPT 或 Gemini 核心。電腦可以關機，對話仍會透過網路傳給所選供應商。你只需在手機安裝並登入要用的核心。手機專案、對話和草稿與電腦端分開保存。
+- **電腦**連回自己的 Windows K，須先設定遠端 HTTPS 連線並登入。按「回手機」可切回手機模式。
+
+允許 Android 通知並連上電腦 K 後，切回手機模式仍會收到電腦端的工作通知。點「K 已連線」回到電腦模式，點工作通知回到原聊天室。滑掉連線通知後，K 會補回。要暫停通知，請按通知上的「結束」，下次開啟 K 時恢復。手機本機工作的進度顯示在手機頁。
+
+### 建置與安裝
+
+在 Windows 原始碼目錄安裝相依套件，準備 JDK 17、Android SDK Platform 36 和 Build Tools 36.0.0，以及 PowerShell 7。依[Windows 安裝說明](docs/windows-install.md)設定自己的遠端入口。執行下方指令前，請把範例換成自己的 Tailscale HTTPS 根網址和該次 Windows K 安裝的私有狀態目錄。
+
+```powershell
+npm ci
+pwsh -NoProfile -File android\build.ps1 -ServerOrigin 'https://your-host.tailnet-name.ts.net' -StateRoot 'C:\path\to\your-state'
+```
+
+建置會先重新產生手機頁，再建立 `android/build/K-<版本>.apk`。第一次簽章會在本儲存庫主工作樹的 `.local/android-keystore` 建立金鑰。請妥善保存整個簽章資料夾，之後的更新必須使用同一金鑰。將 APK 傳到自己的手機，在 Android 系統確認安裝。
+
+透過 Windows K 提供後續更新時，先提高 `android/version.txt` 的版號，再以相同網址、狀態目錄與簽章執行上述建置指令，並加上 `-Publish`。同版號的檔案不能換成不同內容。App 開啟時會檢查更新，也可以在電腦模式按「App 更新」。下載後會核對檔案，若手機端仍有工作執行中或等候結果，會暫停安裝。
+
+### 手機本機核心設定
+
+以下以 ARM64 手機為例。這是使用 Termux 的相容做法，核心版本與裝置都可能影響結果。公開版已做模擬器測試，尚未用真機登入供應商驗證完整對話。
+
+1. 從 [Termux 官方來源](https://github.com/termux/termux-app) 安裝 Termux。在手機的 Termux 執行下列指令。
+
+   ```sh
+   pkg update
+   pkg install nodejs-lts proot openssl ca-certificates nano
+   mkdir -p ~/.termux
+   nano ~/.termux/termux.properties
+   ```
+
+   在檔案中設定 `allow-external-apps = true`，存檔後執行 `termux-reload-settings`。接著在 Android 的 K App 資訊頁，手動允許「在 Termux 環境中執行指令」。這個 Termux 設定搭配 Android 權限，會讓你授權的 App 能在 Termux 執行指令，請只授權你信任的 App。[Termux 權限說明](https://github.com/termux/termux-app/wiki/RUN_COMMAND-Intent)
+
+2. 使用 Gemini 時，可參考 [Antigravity 官方安裝說明](https://antigravity.google/docs/getting-started/?tab=cli)在 Termux 嘗試安裝 CLI。K 使用 `~/.local/bin/agy`。安裝後先以 `~/.local/bin/agy --version` 和 `~/.local/bin/agy --help` 確認程式及選項，再執行 `~/.local/bin/agy`，由你完成官方設定與 Google 登入。K 會在每次呼叫前檢查 CLI 是否提供本次對話專用的 `--settings`，不相容就顯示失敗。[官方疑難排解](https://antigravity.google/docs/cli/troubleshooting/)
+
+3. 使用 GPT 時，在 Termux 安裝官方 ARM64 Linux 套件並以裝置碼登入。以下範例指定 Codex 0.174.0。帳號是否支援裝置碼登入由 OpenAI 決定。
+
+   ```sh
+   npm install -g --force --ignore-scripts @openai/codex-linux-arm64@0.174.0
+   export PROOT_NO_SECCOMP=1
+   export SSL_CERT_FILE="$PREFIX/etc/tls/cert.pem"
+   export SSL_CERT_DIR="$PREFIX/etc/tls/certs"
+   proot -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" "$PREFIX/lib/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex" -c 'model_provider="openai"' -c 'forced_login_method="chatgpt"' login --device-auth
+   ```
+
+   依官方畫面自行完成登入。K 使用相同的 Termux 私有登入，不會把電腦登入資料複製到手機。`--force` 是因 npm 在 Android 上安裝 Linux ARM64 套件，`--ignore-scripts` 不執行套件安裝腳本。PRoot 的選項只用於這些程序。
+
+4. 開啟 K 的手機模式，建立專案及 GPT 或 Gemini 對話，讀取該核心實際提供的模型並選擇，再送一則測試訊息。模型、登入、網路或 Termux 權限不可用時，依畫面提示處理。結果未確認時先查看原對話，K 不會自動重送。
+
+一般訊息預設只聊天。按輸入框旁的「＋」，可針對下一則訊息分別允許 AI 讀取及新建目前手機專案的文字檔，或使用手機畫面工具。送出後選項會清除。檔案工具限專案內的單層文字檔，不覆寫同名檔。畫面工具另需你在 Android 無障礙設定開啟 K，僅提供 K 手機頁、顯示設定導覽和支援的三星計算機操作。畫面及讀到的檔案內容可能送給本次使用的模型。關閉無障礙服務可撤銷畫面存取。
+
+拍照、麥克風、安裝更新及電池最佳化等系統權限各自依 Android 提示由你選擇。背景執行可能受手機系統限制。
 
 ## 秘書室
 
@@ -92,4 +149,4 @@ K HARNESS 公開版的原創程式採 GNU Affero General Public License 第 3 �
 
 專案側欄使用 DeepSeekHarness 的 MIT 授權程式。[來源與授權全文](docs/third-party-workspace.md)
 
-Google 商家讀取功能需自行設定相容的 Google 商家用戶端及專案綁定。討論中的網頁搜尋選用 Exa 服務，搜尋內容會送往該服務。選用 Android 手機端時，請在建置時以 `-ServerOrigin` 指定自己的 Tailscale HTTPS 根網址；自訂 Windows 安裝位置時，以 `-StateRoot` 指定該次安裝的狀態目錄。
+Google 商家讀取功能需自行設定相容的 Google 商家用戶端及專案綁定。討論中的網頁搜尋選用 Exa 服務，搜尋內容會送往該服務。
