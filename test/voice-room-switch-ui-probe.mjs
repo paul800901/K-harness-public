@@ -514,7 +514,7 @@ try {
       // Send intent survives leaving A and a hidden window past the former 120 s cutoff, and sends once to A
       // with A's own draft and attachment; B keeps its draft.
       await input.fill('');
-      await page.locator('input[type="file"]').setInputFiles({
+      await page.locator('input[type="file"]:not([accept])').setInputFiles({
         name: 'a-note.txt',
         mimeType: 'text/plain',
         buffer: Buffer.from('A 的附件')

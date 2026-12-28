@@ -105,7 +105,7 @@ try {
       });
     });
     await page.goto('http://127.0.0.1:5206/');
-    const fileInput = page.locator('input[type=file]'),
+    const fileInput = page.locator('input[type=file]:not([accept])'),
       composer = page.getByRole('textbox', {name: '工作訊息', exact: true}),
       chips = page.locator('.composer-card .attachment-chip');
     await composer.fill('保留此草稿；只驗證附件，不送出。');

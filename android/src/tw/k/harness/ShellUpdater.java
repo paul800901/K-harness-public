@@ -38,8 +38,9 @@ final class ShellUpdater {
      */
     static void check(Activity activity, boolean manual) {
         if (step != Step.IDLE) {
-            if (manual && step == Step.DOWNLOADING)
-                Toast.makeText(activity, "正在下載新版 K App…", Toast.LENGTH_SHORT).show();
+            if (manual && (step == Step.DOWNLOADING || step == Step.CHECKING))
+                Toast.makeText(activity, step == Step.CHECKING ? "正在檢查 K App 更新…" : "正在下載新版 K App…",
+                        Toast.LENGTH_SHORT).show();
             return;
         }
         step = Step.CHECKING;
@@ -55,7 +56,8 @@ final class ShellUpdater {
                     activity.runOnUiThread(() -> offer(activity, info));
                     return;
                 }
-                note = "K App 已是最新版（" + mine.versionName + "）";
+                note = info.optBoolean("available") ? "K App 已是最新版（" + mine.versionName + "）"
+                        : "電腦上的 K 尚未提供 App 更新";
             } catch (Exception e) {
                 note = "連不到電腦上的 K，稍後再試";
             }
@@ -127,8 +129,11 @@ final class ShellUpdater {
                         Shell.open("/api/android/shell.apk?versionCode=" + info.optLong("versionCode"));
                 connection.setReadTimeout(30000);
                 if (connection.getResponseCode() != 200) throw new Exception("電腦回覆 " + connection.getResponseCode());
-                sessionId = installer.createSession(
-                        new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL));
+                PackageInstaller.SessionParams params =
+                        new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                // Never install a different K package alongside the one holding the phone's data.
+                params.setAppPackageName(activity.getPackageName());
+                sessionId = installer.createSession(params);
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");
                 try (PackageInstaller.Session session = installer.openSession(sessionId)) {
                     try (InputStream in = connection.getInputStream();
@@ -143,6 +148,8 @@ final class ShellUpdater {
                     }
                     if (!hex(digest.digest()).equalsIgnoreCase(info.optString("sha256")))
                         throw new Exception("下載的檔案不完整");
+                    if (PhoneBackend.get(activity).hasPendingWork())
+                        throw new Exception("手機還有工作在執行或等候結果，請稍後再更新");
                     Intent status = new Intent(activity, InstallStatusActivity.class);
                     session.commit(PendingIntent.getActivity(activity, 2, status,
                             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE).getIntentSender());

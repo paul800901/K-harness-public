@@ -1,11 +1,18 @@
 ﻿# Builds the K phone app (WebView shell + ongoing notification) with the Android SDK tools
 # directly, using the user's Android SDK.
-#   pwsh -File android\build.ps1            -> android\build\K-<version>.apk
-#   pwsh -File android\build.ps1 -Publish   -> also offers it to the phone's in-app update
+#   pwsh -File android\build.ps1 -ServerOrigin https://your-host.ts.net
+#   Add -Publish to offer it through the owner's own workbench.
 # The signing key lives outside Git in <main checkout>\.local\android-keystore; losing it
 # means the app can no longer be updated in place (uninstall + reinstall).
-param([Parameter(Mandatory=$true)][Uri]$ServerOrigin, [switch]$Publish, [string]$StateRoot)
+param(
+    [Parameter(Mandatory=$true)][Uri]$ServerOrigin,
+    [switch]$Publish,
+    [string]$StateRoot,
+    [string]$OutputDirectory,
+    [switch]$Unsigned
+)
 $ErrorActionPreference = 'Stop'
+if ($Publish -and $Unsigned) { throw '未簽章的 APK 不能提供更新。' }
 if (-not $ServerOrigin.IsAbsoluteUri -or $ServerOrigin.Scheme -ne 'https' -or
     $ServerOrigin.Host -notmatch '^[A-Za-z0-9.-]+\.ts\.net$' -or $ServerOrigin.UserInfo -or
     $ServerOrigin.AbsolutePath -ne '/' -or $ServerOrigin.Query -or $ServerOrigin.Fragment) {
@@ -26,18 +33,34 @@ $version = (Get-Content (Join-Path $root 'version.txt') -Raw).Trim()   # e.g. 1.
 $parts = $version.Split('.')
 $versionCode = [int]$parts[0] * 10000 + [int]$parts[1] * 100 + [int]$parts[2]
 
-$out = Join-Path $root 'build'
-# The previous build output goes to the Recycle Bin (project rule: no permanent deletes).
-if (Test-Path $out) {
-    Add-Type -AssemblyName Microsoft.VisualBasic
-    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($out, 'OnlyErrorDialogs', 'SendToRecycleBin')
-}
-New-Item -ItemType Directory -Force "$out\gen", "$out\classes", "$out\dex" | Out-Null
+$out = if ($OutputDirectory) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory) } else { Join-Path $root 'build' }
+if ($OutputDirectory -and (Test-Path -LiteralPath $out)) { throw '指定的輸出目錄已存在；請選用新的空位置。' }
 
 function Run($exe, [string[]]$argv) {
     & $exe @argv
     if ($LASTEXITCODE -ne 0) { throw "$exe 失敗（$LASTEXITCODE）" }
 }
+
+$repoRoot = Split-Path $root
+$vite = Join-Path $repoRoot 'node_modules\vite\bin\vite.js'
+if (-not (Test-Path -LiteralPath $vite -PathType Leaf)) { throw '找不到 Vite；請先依專案安裝相依套件。' }
+Push-Location -LiteralPath $repoRoot
+try { Run (Get-Command node).Source @($vite, 'build', '--config', (Join-Path $repoRoot 'vite.phone.config.mjs')) }
+finally { Pop-Location }
+$assetFiles = @('phone/index.html', 'phone/phone.js', 'phone/phone.css',
+    'remote/layout.js', 'remote/layout.css', 'termux/phone-core.cjs', 'termux/phone-screen.cjs')
+foreach ($asset in $assetFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $root "assets/$asset") -PathType Leaf)) {
+        throw "找不到手機資源 $asset。"
+    }
+}
+if (Test-Path -LiteralPath $out) {
+    if ($OutputDirectory) { throw '指定的輸出目錄已存在；請選用新的空位置。' }
+    # The previous build output goes to the Recycle Bin (project rule: no permanent deletes).
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($out, 'OnlyErrorDialogs', 'SendToRecycleBin')
+}
+New-Item -ItemType Directory -Force "$out\gen", "$out\classes", "$out\dex" | Out-Null
 
 Write-Host '1/6 編譯資源'
 Run "$bt\aapt2.exe" @('compile', '--dir', "$root\res", '-o', "$out\res.zip")
@@ -60,33 +83,63 @@ Run "$jdkBin\javac.exe" (@('-encoding', 'UTF-8', '-source', '17', '-target', '17
     '-classpath', $androidJar, '-d', "$out\classes") + $sources)
 
 Write-Host '4/6 轉成 Android 執行檔'
-$classes = @(Get-ChildItem "$out\classes" -Recurse -Filter *.class | ForEach-Object FullName)
-Run "$bt\d8.bat" (@('--release', '--min-api', '29', '--lib', $androidJar, '--output', "$out\dex") + $classes)
+Push-Location -LiteralPath "$out\classes"
+try {
+    $classes = @(Get-ChildItem -File -Recurse -Filter *.class -Name)
+    Run "$bt\d8.bat" (@('--release', '--min-api', '29', '--lib', $androidJar, '--output', "$out\dex") + $classes)
+} finally { Pop-Location }
 
 Write-Host '5/6 打包'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::Open("$out\base.apk", 'Update')
 try {
     [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$out\dex\classes.dex", 'classes.dex') | Out-Null
+    foreach ($asset in $assetFiles) {
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $root "assets/$asset"), "assets/$asset") | Out-Null
+    }
 } finally { $zip.Dispose() }
 Run "$bt\zipalign.exe" @('-f', '4', "$out\base.apk", "$out\aligned.apk")
+
+if ($Unsigned) {
+    $apk = Join-Path $out "K-$version-unsigned.apk"
+    Copy-Item -LiteralPath "$out\aligned.apk" -Destination $apk
+    Write-Host "已產生未簽章的測試 APK：$apk"
+    return
+}
 
 Write-Host '6/6 簽章'
 $ksDir = Join-Path $mainRoot '.local\android-keystore'
 $ks = Join-Path $ksDir 'release.jks'
 $ksProps = Join-Path $ksDir 'keystore.properties'
-if (-not (Test-Path $ks)) {
-    New-Item -ItemType Directory -Force $ksDir | Out-Null
-    $pw = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 24 | ForEach-Object { [char]$_ })
-    Run "$jdkBin\keytool.exe" @('-genkeypair', '-keystore', $ks, '-alias', 'k', '-keyalg', 'RSA',
-        '-keysize', '2048', '-validity', '36500', '-storepass', $pw, '-keypass', $pw,
-        '-dname', 'CN=K')
-    "storePassword=$pw" | Set-Content $ksProps -Encoding ascii
+$hasKeystore = Test-Path -LiteralPath $ks
+$hasProperties = Test-Path -LiteralPath $ksProps
+if ($hasKeystore -ne $hasProperties) { throw '簽章金鑰與設定檔必須同時存在；請先核對原有檔案。' }
+if ($hasKeystore -and (-not (Test-Path -LiteralPath $ks -PathType Leaf) -or -not (Test-Path -LiteralPath $ksProps -PathType Leaf))) {
+    throw '簽章金鑰或設定不是檔案，請先核對。'
 }
-$pw = ((Get-Content $ksProps -Raw) -replace '(?s).*storePassword=(\S+).*', '$1').Trim()
 $apk = Join-Path $out "K-$version.apk"
-Run "$bt\apksigner.bat" @('sign', '--ks', $ks, '--ks-key-alias', 'k', '--ks-pass', "pass:$pw",
-    '--key-pass', "pass:$pw", '--out', $apk, "$out\aligned.apk")
+try {
+    if (-not $hasKeystore) {
+        New-Item -ItemType Directory -Force $ksDir | Out-Null
+        $pw = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+        $env:K_PUBLIC_ANDROID_SIGNING_PASSWORD = $pw
+        Run "$jdkBin\keytool.exe" @('-genkeypair', '-keystore', $ks, '-alias', 'k', '-keyalg', 'RSA',
+            '-keysize', '2048', '-validity', '36500', '-storepass:env', 'K_PUBLIC_ANDROID_SIGNING_PASSWORD',
+            '-keypass:env', 'K_PUBLIC_ANDROID_SIGNING_PASSWORD', '-dname', 'CN=K')
+        "storePassword=$pw" | Set-Content -LiteralPath $ksProps -Encoding ascii
+    } else {
+        $propsText = Get-Content -LiteralPath $ksProps -Raw
+        if ($propsText -notmatch '(?m)^storePassword=(\S+)\s*$') { throw '簽章設定檔格式不符，請先核對。' }
+        $pw = $Matches[1]
+    }
+    $env:K_PUBLIC_ANDROID_SIGNING_PASSWORD = $pw
+    Run "$bt\apksigner.bat" @('sign', '--ks', $ks, '--ks-key-alias', 'k', '--ks-pass', 'env:K_PUBLIC_ANDROID_SIGNING_PASSWORD',
+        '--key-pass', 'env:K_PUBLIC_ANDROID_SIGNING_PASSWORD', '--out', $apk, "$out\aligned.apk")
+} finally {
+    Remove-Item -LiteralPath Env:K_PUBLIC_ANDROID_SIGNING_PASSWORD -ErrorAction SilentlyContinue
+    $pw = $null
+    $propsText = $null
+}
 Run "$bt\apksigner.bat" @('verify', $apk)
 Write-Host "完成：$apk"
 

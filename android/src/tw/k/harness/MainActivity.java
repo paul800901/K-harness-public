@@ -3,22 +3,26 @@ package tw.k.harness;
 import android.Manifest;
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.ActionMode;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
@@ -27,10 +31,13 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -45,7 +52,19 @@ public class MainActivity extends Activity {
     private static final int REQUEST_MICROPHONE = 3;
 
     private WebView web;
+    private PhoneShell phone;
+    private PhonePage phonePage;
+    private PhoneModeSwitch modeSwitch;
+    private RemoteLayout remoteLayout;
+    private long backGeneration;
+    private boolean computer;
+    private boolean remoteLoaded;
+    private boolean resumed;
+    private boolean selectionInitialized;
+    private ActionMode remoteSelection;
     private ValueCallback<Uri[]> fileCallback;
+    /** Where the camera app writes the current 相機／錄影 capture (CameraFiles). */
+    private Uri cameraTarget;
     private PermissionRequest pendingMicrophone;
     /** The room a notification asked for, until the K page takes it (it may still be loading or logging in). */
     private final AtomicReference<String> pendingThread = new AtomicReference<>();
@@ -60,7 +79,6 @@ public class MainActivity extends Activity {
                         type == ActionMode.TYPE_FLOATING ? new QuoteMenu(callback) : callback, type);
             }
         };
-        setContentView(web);
         CookieManager.getInstance().setAcceptCookie(true);
 
         WebSettings settings = web.getSettings();
@@ -71,9 +89,16 @@ public class MainActivity extends Activity {
         settings.setAllowContentAccess(false);
         settings.setTextZoom(100); // the same text size as the K page in Chrome
 
+        remoteLayout = new RemoteLayout(web, this::updateModeSwitch);
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (RemoteLayout.BACK_URL.equals(request.getUrl().toString())) {
+                    if (request.isForMainFrame() && request.hasGesture() && !request.isRedirect()
+                            && "GET".equals(request.getMethod()) && resumed && computer && view.isShown()
+                            && remoteLayout.activeHome()) selectComputer(false);
+                    return true;
+                }
                 if (Shell.isK(request.getUrl())) return false;
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, request.getUrl()));
@@ -83,14 +108,44 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                return remoteLayout.stylesheet(request);
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                backGeneration++;
+                remoteLayout.reset(false);
+            }
+
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                backGeneration++;
+                remoteLayout.historyChanged(url);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush(); // the notification connection reads the same login
                 KService.wakeIfRunning(); // e.g. just logged in; never switches it back on after 結束
+                remoteLayout.finished(url);
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+                if (request.isForMainFrame()) {
+                    backGeneration++;
+                    remoteLayout.reset(true);
+                }
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request.isForMainFrame()) showOffline();
+                if (request.isForMainFrame()) {
+                    backGeneration++;
+                    remoteLayout.reset(true);
+                    showOffline();
+                }
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -98,12 +153,31 @@ public class MainActivity extends Activity {
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (fileCallback != null) fileCallback.onReceiveValue(null);
                 fileCallback = callback;
-                Intent intent = params.createIntent()
-                        .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+                cameraTarget = null;
+                boolean multiple = params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
+                String accept = String.join(",", params.getAcceptTypes());
+                Intent intent;
+                // The K page's 相機／錄影 entries ask for capture: open the camera app straight away.
+                if (params.isCaptureEnabled() && (accept.equals("image/*") || accept.equals("video/*"))) {
+                    boolean video = accept.equals("video/*");
+                    cameraTarget = CameraFiles.create(MainActivity.this, video);
+                    intent = new Intent(video ? MediaStore.ACTION_VIDEO_CAPTURE : MediaStore.ACTION_IMAGE_CAPTURE)
+                            .putExtra(MediaStore.EXTRA_OUTPUT, cameraTarget)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                } else if (Build.VERSION.SDK_INT >= 33 && accept.matches("(image/\\*|video/\\*)(,(image/\\*|video/\\*))*")) {
+                    // 照片: the system photo picker instead of a file list.
+                    intent = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                    if (!accept.contains("video")) intent.setType("image/*");
+                    else if (!accept.contains("image")) intent.setType("video/*");
+                    if (multiple) intent.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit());
+                } else {
+                    intent = Intent.createChooser(params.createIntent().putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple), null);
+                }
                 try {
-                    startActivityForResult(Intent.createChooser(intent, null), REQUEST_FILE);
+                    startActivityForResult(intent, REQUEST_FILE);
                 } catch (ActivityNotFoundException e) {
                     fileCallback = null;
+                    cameraTarget = null;
                     return false;
                 }
                 return true;
@@ -151,41 +225,123 @@ public class MainActivity extends Activity {
             }
         }, "KApp");
 
-        pendingThread.set(getIntent().getStringExtra(KService.EXTRA_THREAD));
-        web.loadUrl(Shell.ORIGIN + "/");
-        askNotificationsThenBattery();
+        phone = new PhoneShell(this, savedInstanceState, () -> selectComputer(true));
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        modeSwitch = new PhoneModeSwitch(this, () -> selectComputer(false));
+        int barHeight = Math.round(48 * getResources().getDisplayMetrics().density);
+        layout.addView(modeSwitch, new LinearLayout.LayoutParams(-1, barHeight));
+        FrameLayout pages = new FrameLayout(this);
+        pages.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        phonePage = new PhonePage(this);
+        phonePage.addView(phone.view(), new FrameLayout.LayoutParams(-1, -1));
+        pages.addView(phonePage, new FrameLayout.LayoutParams(-1, -1));
+        layout.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
+        setContentView(layout);
+        boolean fromHistory = savedInstanceState != null
+                || (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        pendingThread.set(fromHistory ? null : getIntent().getStringExtra(KService.EXTRA_THREAD));
+        boolean fromStatus = !fromHistory && KService.ACTION_STATUS.equals(getIntent().getAction());
+        boolean previous = getSharedPreferences("k", MODE_PRIVATE).getBoolean("computerSide", false);
+        selectComputer(pendingThread.get() != null || fromStatus || previous);
+        askNotifications();
         ShellUpdater.check(this, false);
+    }
+
+    /** Native marker for the screen tool. Its WebView children stay individually accessible. */
+    static final class PhonePage extends FrameLayout {
+        PhonePage(Activity activity) {
+            super(activity);
+            setId(R.id.phone_local_page);
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        }
+
+        @Override public CharSequence getAccessibilityClassName() { return PhonePage.class.getName(); }
+    }
+
+    private void selectComputer(boolean selected) {
+        if (selectionInitialized && computer == selected) return;
+        backGeneration++;
+        selectionInitialized = true;
+        if (resumed) {
+            if (computer) web.onPause(); else phone.pause();
+        }
+        View focused = getCurrentFocus();
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(
+                focused != null ? focused.getWindowToken() : getWindow().getDecorView().getWindowToken(), 0);
+        if (focused != null) {
+            focused.clearFocus();
+        }
+        if (!selected && remoteSelection != null) remoteSelection.finish();
+        web.clearFocus();
+        phone.view().clearFocus();
+        computer = selected;
+        updateModeSwitch();
+        web.setVisibility(selected ? View.VISIBLE : View.GONE);
+        phonePage.setVisibility(selected ? View.GONE : View.VISIBLE);
+        if (selected && !remoteLoaded) {
+            remoteLoaded = true;
+            web.loadUrl(Shell.ORIGIN + "/");
+        }
+        getSharedPreferences("k", MODE_PRIVATE).edit().putBoolean("computerSide", selected).apply();
+        if (resumed) resumeSelected();
+    }
+
+    private void updateModeSwitch() {
+        boolean visible = computer && !remoteLayout.isCompact();
+        modeSwitch.setVisibility(visible ? View.VISIBLE : View.GONE);
+    }
+
+    private void resumeSelected() {
+        if (computer) {
+            web.onResume();
+            web.requestFocus();
+        } else {
+            phone.resume();
+            phone.view().requestFocus();
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         String thread = intent.getStringExtra(KService.EXTRA_THREAD);
-        if (thread == null) return;
+        if (thread == null) {
+            if (KService.ACTION_STATUS.equals(intent.getAction())) selectComputer(true);
+            return;
+        }
         pendingThread.set(thread);
+        selectComputer(true);
         web.evaluateJavascript("window.dispatchEvent(new Event('k-open-thread'))", null);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        web.onResume();
-        // The page counts a room as read only while it has focus, as in a browser tab.
-        web.requestFocus();
-        KService.start(this);
+        resumed = true;
+        resumeSelected();
+        // Monitor the PC even when the local phone page is selected.
+        startNotificationsIfAllowed();
         ShellUpdater.resumed(this);
     }
 
     @Override
     protected void onPause() {
+        backGeneration++;
         web.onPause();
+        phone.pause();
+        resumed = false;
         CookieManager.getInstance().flush();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        backGeneration++;
+        remoteLayout.reset(true);
         ShellUpdater.destroyed(this);
+        phone.destroy();
         web.destroy();
         super.onDestroy();
     }
@@ -194,8 +350,22 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
         // The K page uses browser history for its panels; leave K only from the chat itself.
+        if (!computer) {
+            phone.back(() -> { if (!computer) moveTaskToBack(true); });
+        } else if (remoteLayout.isCompact()) {
+            long pending = ++backGeneration;
+            web.evaluateJavascript("typeof window.__kRemoteClose === 'function' && window.__kRemoteClose() === true", closed -> {
+                if (pending == backGeneration && resumed && computer && !"true".equals(closed))
+                    backFromComputer();
+            });
+        } else {
+            backFromComputer();
+        }
+    }
+
+    private void backFromComputer() {
         if (web.canGoBack()) web.goBack();
-        else moveTaskToBack(true);
+        else selectComputer(false);
     }
 
     /**
@@ -268,6 +438,7 @@ public class MainActivity extends Activity {
         @Override
         public boolean onCreateActionMode(ActionMode mode, Menu menu) {
             boolean show = inner.onCreateActionMode(mode, menu);
+            if (show) remoteSelection = mode;
             trim(menu);
             return show;
         }
@@ -325,6 +496,7 @@ public class MainActivity extends Activity {
         @Override
         public void onDestroyActionMode(ActionMode mode) {
             finished = true;
+            if (remoteSelection == mode) remoteSelection = null;
             inner.onDestroyActionMode(mode);
         }
 
@@ -340,6 +512,7 @@ public class MainActivity extends Activity {
                 + "<body style='margin:0;min-height:100vh;display:grid;place-items:center;background:#fbf7f0;color:#2b241d;font:16px system-ui'>"
                 + "<main style='padding:24px;max-width:360px'><h2>連不到電腦上的 K</h2>"
                 + "<p style='color:#71665a;line-height:1.7'>請確認手機的 Tailscale 已連線，而且電腦的 K 開著。</p>"
+                + "<p>也可以按「回手機」，使用手機上的專案與對話。</p>"
                 + "<button onclick=\"location.href='" + Shell.ORIGIN + "/'\" style='font:inherit;min-height:48px;width:100%;"
                 + "border-radius:14px;border:1px solid #2b241d;background:#2b241d;color:#fffdf9'>重新連線</button></main></body></html>";
         web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
@@ -380,13 +553,26 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        phone.saveDocumentState(state);
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (phone.documentResult(requestCode, resultCode, data)) return;
         if (requestCode != REQUEST_FILE) {
             super.onActivityResult(requestCode, resultCode, data);
             return;
         }
         Uri[] result = null;
-        if (resultCode == RESULT_OK && data != null) {
+        if (cameraTarget != null) {
+            // The camera writes into cameraTarget; cancelled or empty captures are dropped.
+            java.io.File shot = CameraFiles.file(this, cameraTarget);
+            if (resultCode == RESULT_OK && shot != null && shot.length() > 0) result = new Uri[] {cameraTarget};
+            else if (shot != null) shot.delete();
+            cameraTarget = null;
+        } else if (resultCode == RESULT_OK && data != null) {
             ClipData clip = data.getClipData();
             if (clip != null) {
                 result = new Uri[clip.getItemCount()];
@@ -399,11 +585,19 @@ public class MainActivity extends Activity {
 
     // ---- first-run permissions ------------------------------------------------------
 
-    private void askNotificationsThenBattery() {
+    private void askNotifications() {
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
-        else askBatteryOnce();
+    }
+
+    private void startNotificationsIfAllowed() {
+        if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) {
+            stopService(new Intent(this, KService.class));
+            return;
+        }
+        KService.start(this);
+        askBatteryOnce();
     }
 
     /** Samsung stops background apps to save power; without this the notification would go stale. */
@@ -422,7 +616,7 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
-        if (requestCode == REQUEST_NOTIFICATIONS) askBatteryOnce();
+        if (requestCode == REQUEST_NOTIFICATIONS && granted && resumed) startNotificationsIfAllowed();
         if (requestCode == REQUEST_MICROPHONE && pendingMicrophone != null) {
             if (granted) pendingMicrophone.grant(pendingMicrophone.getResources());
             else pendingMicrophone.deny();

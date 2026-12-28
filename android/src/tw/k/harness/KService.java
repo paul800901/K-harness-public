@@ -43,6 +43,7 @@ import java.util.Set;
  */
 public class KService extends Service {
     static final String ACTION_STOP = "tw.k.harness.STOP";
+    static final String ACTION_STATUS = "tw.k.harness.STATUS";
     private static final String ACTION_REPOST = "tw.k.harness.REPOST";
     static final String EXTRA_THREAD = "threadId";
 
@@ -107,7 +108,7 @@ public class KService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
-        if (ACTION_STOP.equals(action)) {
+        if (ACTION_STOP.equals(action) || !notifications.areNotificationsEnabled()) {
             shutDown();
             return START_NOT_STICKY;
         }
@@ -391,7 +392,7 @@ public class KService extends Service {
             // The room in the data keeps each room's notification a distinct PendingIntent.
             intent.setData(new Uri.Builder().scheme("k-room").opaquePart(threadId).build());
             intent.putExtra(EXTRA_THREAD, threadId);
-        }
+        } else intent.setAction(ACTION_STATUS);
         return PendingIntent.getActivity(this, 0, intent,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }

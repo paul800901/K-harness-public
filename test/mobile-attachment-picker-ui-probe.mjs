@@ -183,13 +183,21 @@ try {
     try {
       await page.goto('http://127.0.0.1:5218/');
       const composer = page.getByRole('textbox', {name: '工作訊息', exact: true}),
-        fileInput = () => page.locator('input[type=file]');
+        fileInput = () => page.locator('input[type=file]:not([accept])');
       await composer.fill('保留原草稿，不送出工作。');
       await page.getByRole('button', {name: '加入檔案', exact: true}).waitFor();
       // Keep the original browser chooser, even if switching rooms detaches its input.
-      const chooserPromise = page.waitForEvent('filechooser');
+      // On a phone the paperclip opens 相機／照片／檔案 (錄影 only in Gemini rooms; this is a GPT room).
       await page.getByRole('button', {name: '加入檔案', exact: true}).click();
+      assert.deepEqual(await page.locator('.attach-menu [role=menuitem]').allInnerTexts(), ['相機', '照片', '檔案']);
+      if (scenario === 'picker-return') {
+        await page.screenshot({path: path.join(out, 'attach-menu-360.png')});
+        assert.equal(await page.locator('input[capture][accept="image/*"]').count(), 1);
+      }
+      const chooserPromise = page.waitForEvent('filechooser');
+      await page.getByRole('menuitem', {name: '檔案', exact: true}).click();
       const chooser = await chooserPromise;
+      assert.equal(await page.locator('.attach-menu:popover-open').count(), 0, 'choosing an entry closes the menu');
       await page.evaluate(() => {
         window.pausePickerSnapshot = true;
         window.pickerVisibility('hidden');

@@ -44,7 +44,10 @@ import {
   ArrowDown,
   Mic,
   Clock,
-  Headphones
+  Headphones,
+  Camera,
+  Video,
+  Image as ImageIcon
 } from 'lucide-react';
 import {SchedulePage} from './schedule-page.jsx';
 import {SecretaryPage} from './secretary-page.jsx';
@@ -170,7 +173,16 @@ const ChatView = React.memo(function ChatView({
   loginRequired,
   onComponents
 }) {
-  const fileInput = useRef();
+  const fileInput = useRef(),
+    cameraInput = useRef(),
+    videoInput = useRef(),
+    photoInput = useRef(),
+    attachMenu = useAnchoredPopover({width: 220});
+  const pickFiles = e => {
+    upload([...e.target.files]);
+    e.target.value = '';
+  };
+  const videoRoom = providerOf(state.model) === 'gemini' && /^gemini-/.test(state.model ?? '');
   const threadId = state.threadId;
   const threadApi = (route, data = {}) => api(route, {...data, threadId});
   // Notes alone may be sent only when the backend would hand them over now, not queue them.
@@ -470,6 +482,7 @@ const ChatView = React.memo(function ChatView({
     if (draftInput.current?.value.trim() === text.trim()) replaceDraft('');
   };
   const enabled = useComponentEnabled();
+  const phoneAttachments = mobile && enabled('remote');
   const discussionEnabled = ['codex','claude','gemini','api'].some(enabled);
   const voice = useVoiceComposer({
     disabled: blocked || !state.threadId || ['connecting', 'offline', 'error', 'uncertain'].includes(state.status),
@@ -852,20 +865,46 @@ const ChatView = React.memo(function ChatView({
                           blocked ||
                           ['connecting', 'offline', 'error', 'uncertain', 'stopping'].includes(state.status)
                         }
-                        onClick={() => fileInput.current.click()}
+                        ref={attachMenu.trigger}
+                        {...(phoneAttachments
+                          ? {popoverTarget: attachMenu.id, 'aria-controls': attachMenu.id, 'aria-expanded': attachMenu.open}
+                          : {onClick: () => fileInput.current.click()})}
                       >
                         <Paperclip size={19} />
                       </IconButton>
+                      {phoneAttachments && <div
+                        ref={attachMenu.popup}
+                        id={attachMenu.id}
+                        popover="auto"
+                        onToggle={attachMenu.onToggle}
+                        className="attach-menu anchored-popover"
+                        role="menu"
+                      >
+                        {[
+                          ['相機', Camera, cameraInput],
+                          ...(videoRoom ? [['錄影', Video, videoInput]] : []),
+                          ['照片', ImageIcon, photoInput],
+                          ['檔案', Paperclip, fileInput]
+                        ].map(([label, Icon, input]) => (
+                          <button key={label} type="button" role="menuitem" onClick={() => {
+                            attachMenu.close(false);
+                            input.current.click();
+                          }}>
+                            <span className="attach-menu-icon"><Icon size={20} /></span>
+                            {label}
+                          </button>
+                        ))}
+                      </div>}
                       <input
                         type="file"
                         ref={fileInput}
                         multiple
                         hidden
-                        onChange={e => {
-                          upload([...e.target.files]);
-                          e.target.value = '';
-                        }}
+                        onChange={pickFiles}
                       />
+                      <input type="file" ref={cameraInput} accept="image/*" capture="environment" hidden onChange={pickFiles} />
+                      <input type="file" ref={videoInput} accept="video/*" capture="environment" hidden onChange={pickFiles} />
+                      <input type="file" ref={photoInput} accept={videoRoom ? 'image/*,video/*' : 'image/*'} multiple hidden onChange={pickFiles} />
                       {mobile && (
                         <button
                           type="button"

@@ -68,7 +68,7 @@ try {
     });
     await page.goto('http://127.0.0.1:5197');
     await page.getByRole('button', {name: '加入檔案', exact: true}).waitFor();
-    const input = page.locator('input[type=file]'),
+    const input = page.locator('input[type=file]:not([accept])'),
       accept = await input.getAttribute('accept');
     assert.equal(accept, null, 'K must not block file selection by provider or extension');
     {

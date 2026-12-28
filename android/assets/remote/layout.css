@@ -1,0 +1,103 @@
+/* K 手機 App「電腦模式」: same look as the phone mode (V3). Loaded last in the WebView; only html.kr-compact. */
+html.kr-compact{--kr-place-bg:#e4edf7;--kr-place-ink:#2f5277;--kr-place-line:rgba(47,82,119,.18)}
+html.kr-compact[data-theme="dark"]{--kr-place-bg:rgba(126,166,214,.18);--kr-place-ink:#b4cdea;--kr-place-line:rgba(180,205,234,.22)}
+
+/* Header: 選單、房名（對話設定）、更多、電腦. 56px; extra rows only for 更多 or live warnings. */
+html.kr-compact .app>main>header{display:grid;grid-template-columns:48px minmax(0,1fr) 48px auto;grid-template-rows:56px;grid-auto-rows:auto;align-items:center;gap:0 2px;height:auto;min-height:56px;padding:0 6px 0 4px;border-bottom:1px solid var(--k-line)}
+html.kr-compact .app>main>header .header-title{display:contents}
+html.kr-compact .app>main>header .header-title>.icon-button{grid-area:1/1;width:48px;height:48px;border-radius:var(--k-radius-md)}
+html.kr-compact .app>main>header>.kr-room{grid-area:1/2;display:flex;flex-direction:column;align-items:stretch;justify-content:center;gap:1px;min-width:0;min-height:48px;padding:3px 6px;border:0;border-radius:var(--k-radius-md);background:none;color:var(--k-ink);text-align:left}
+html.kr-compact .app>main>header .header-title>.icon-button svg{display:none}
+html.kr-compact .app>main>header .header-title>.icon-button::after{content:"";display:block;width:17px;height:2px;margin:auto;border-radius:2px;background:currentColor;box-shadow:0 6px currentColor,0 -6px currentColor}
+html.kr-compact .kr-room:active,html.kr-compact .kr-more:active{background:var(--k-hover)}
+html.kr-compact .kr-title{position:relative;display:block;width:fit-content;max-width:100%;padding-right:14px;font-size:16px;font-weight:600;line-height:1.375;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+html.kr-compact .kr-title::after{content:"";position:absolute;right:3px;top:50%;width:5px;height:5px;border:solid var(--k-ink-3);border-width:0 1.5px 1.5px 0;transform:translateY(-70%) rotate(45deg)}
+html.kr-compact .kr-meta{display:flex;align-items:center;gap:4px;min-width:0;height:1.5em;overflow:hidden;font-size:13.5px;line-height:1.5;color:var(--k-ink-3);white-space:nowrap}
+html.kr-compact .kr-model{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+html.kr-compact .kr-effort{flex:none;color:var(--k-ink-2);font-weight:500}
+html.kr-compact .kr-shield{flex:none;width:14px;height:14px;color:var(--k-danger)}
+html.kr-compact .app>main>header>.kr-more{grid-area:1/3;display:inline-flex;align-items:center;justify-content:center;width:48px;height:48px;min-width:48px;padding:0;border:0;border-radius:var(--k-radius-md);background:none;color:var(--k-ink-2)}
+html.kr-compact.kr-expanded .app>main>header>.kr-more{background:var(--k-hover);color:var(--k-ink)}
+html.kr-compact .app>main>header>.kr-place{grid-area:1/4;display:inline-flex;align-items:center;justify-content:center;min-width:48px;min-height:48px;padding:0 2px;border:0;background:none}
+html.kr-compact .kr-place>span{display:inline-flex;align-items:center;gap:4px;min-height:32px;padding:0 9px 0 12px;border-radius:16px;background:var(--kr-place-bg);box-shadow:inset 0 0 0 1px var(--kr-place-line);color:var(--kr-place-ink);font-size:14px;font-weight:600;line-height:1.25;white-space:nowrap}
+html.kr-compact .kr-place svg{flex:none;width:14px;height:14px}
+html.kr-compact .kr-place:active>span{filter:brightness(.95)}
+
+/* Project and branch: own row, only with 更多 (the room name is already in .kr-room). */
+html.kr-compact .app>main>header .header-title>div{grid-area:2/1/3/-1;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;min-width:0;padding:0 10px 6px;overflow-wrap:anywhere}
+html.kr-compact .app>main>header .header-breadcrumb{display:contents}
+html.kr-compact .app>main>header .header-breadcrumb>h1,html.kr-compact .app>main>header .header-breadcrumb>span[aria-hidden]{display:none}
+html.kr-compact .app>main>header .header-title>div:not(:has(.header-breadcrumb>span,.branch-parent)),
+html.kr-compact:not(.kr-expanded) .app>main>header .header-title>div{display:none}
+
+/* 通話、狀態、工具與成果: one wrapping row under the header. */
+html.kr-compact .app>main>header .header-actions{grid-area:3/1/4/-1;display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:0 12px;min-width:0;padding:0 10px 4px;max-height:30dvh;overflow:auto}
+html.kr-compact.kr-expanded .app>main>header .header-actions>.icon-button{order:-1;display:inline-flex;justify-content:center;align-items:center;gap:7px;width:auto;padding:0 14px;border-radius:22px;background:var(--k-raised);border:1px solid var(--k-line);font-size:14px}
+html.kr-compact.kr-expanded .header-actions>.icon-button::after{content:'工具與成果'}
+html.kr-compact.kr-expanded .header-actions>.voice-call-button{order:-2}
+html.kr-compact .header-status .colab-balance{max-width:100%;overflow-wrap:anywhere;white-space:normal}
+html.kr-compact .app>main>header .header-title>div{max-height:10dvh;overflow:auto}
+html.kr-compact .app>main>header .header-status{display:contents}
+html.kr-compact .app>main>header .header-actions>*,html.kr-compact .app>main>header .header-status>*{flex:0 1 auto;min-width:0;max-width:100%}
+html.kr-compact .app>main>header .header-status .colab-balance-anchor{margin:0}
+html.kr-compact .app>main>header .header-status .worker-activity-zero{white-space:normal}
+html.kr-compact .app>main>header .header-title .branch-parent{white-space:normal;overflow-wrap:anywhere}
+html.kr-compact .app>main>header .header-title .header-breadcrumb>span:first-child{white-space:normal;overflow-wrap:anywhere}
+html.kr-compact .app>main>header .header-status .goal-header,html.kr-compact .app>main>header .header-status .worker-activity{white-space:normal;text-align:left;overflow-wrap:anywhere}
+/* Collapsed: keep only live goals, running workers, an unconfirmed connection and an active call. */
+html.kr-compact:not(.kr-expanded) .app>main>header .header-actions>:not(.header-status,.voice-call-button.active),
+html.kr-compact:not(.kr-expanded) .app>main>header .header-status>:not(.goal-header.active,.goal-header.warning,.remote-connection:not(.connected),.worker-activity-popover-anchor:has(>button.worker-activity)),
+html.kr-compact:not(.kr-expanded) .app>main>header .header-actions:not(:has(.voice-call-button.active,.goal-header.active,.goal-header.warning,.remote-connection:not(.connected),button.worker-activity)){display:none}
+
+/* 多模型討論: collapsed hides only the idle 一般對話 picker (no status, alert or settings). */
+html.kr-compact:not(.kr-expanded) .discussion-controls:has(select[aria-label="對話模式"]>option[value="normal"]:checked):not(:has([role="status"],[role="alert"],.discussion-settings)){display:none}
+
+/* Composer: one capsule (加入檔案、輸入、聽寫、送出／停止); attachments and quotes full width above.
+   Applies only while .composer-options exists, so dictation keeps the regular layout. */
+html.kr-compact .composer-options>.mobile-composer-options{display:none}
+html.kr-compact .composer-card:has(>.composer-controls>.composer-options){display:grid;grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:"att att att" "quo quo quo" "opt in send";align-items:end;padding:1px;border-radius:26px}
+html.kr-compact .composer-card:has(>.composer-controls>.composer-options)>.attachment-row{grid-area:att;margin:8px 10px 2px}
+html.kr-compact .composer-card:has(>.composer-controls>.composer-options)>.response-quotes{grid-area:quo;margin:6px 10px 2px}
+html.kr-compact .composer-card:has(>.composer-controls>.composer-options)>.composer-input{grid-area:in;min-width:0;min-height:48px;padding:12px 2px;font-size:16px;line-height:1.5}
+html.kr-compact .composer-card:has(>.composer-controls>.composer-options)>.composer-controls{display:contents}
+html.kr-compact .composer-card>.composer-controls>.composer-options{grid-area:opt;flex:none;gap:0}
+html.kr-compact .composer-card:has(>.composer-controls>.composer-options) .composer-send-actions{grid-area:send;gap:0;margin:0}
+html.kr-compact .composer-card>.composer-controls>.composer-options>.icon-button,
+html.kr-compact .composer-card:has(>.composer-controls>.composer-options) .composer-send-actions>button{width:48px;height:48px;min-width:48px;border-radius:50%}
+html.kr-compact .composer-card:has(>.composer-controls>.composer-options) .send-button{box-shadow:inset 0 0 0 3px var(--k-raised)}
+
+/* Same order and touch targets as the phone-mode 工作位置 sheet. */
+html.kr-compact dialog.kr-places {
+  color: var(--k-ink);
+  background: var(--k-sheet);
+  padding: 12px 16px max(16px, env(safe-area-inset-bottom));
+  overflow: auto;
+}
+html.kr-compact .kr-places .modal-head { margin: 0 0 12px; display: flex; align-items: center; justify-content: space-between; }
+html.kr-compact .kr-places h2 { font-size: 17px; margin: 0; }
+html.kr-compact .kr-places .modal-head button { width: 48px; min-height: 48px; padding: 0; }
+html.kr-compact .kr-places > a, html.kr-compact .kr-places > button {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 64px;
+  padding: 10px 16px;
+  margin-top: 10px;
+  border: 1px solid var(--k-line);
+  border-radius: var(--k-radius-lg);
+  color: var(--k-ink);
+  background: var(--k-raised);
+  text-decoration: none;
+  text-align: left;
+}
+html.kr-compact .kr-places > button[aria-current] {
+  background: var(--kr-place-bg);
+  border-color: var(--kr-place-line);
+  color: var(--kr-place-ink);
+}
+html.kr-compact .kr-places > a:active, html.kr-compact .kr-places > button:active { background: var(--k-hover); }
+html.kr-compact .kr-places span { display: grid; flex: 1; min-width: 0; line-height: 1.5; }
+html.kr-compact .kr-places strong { font-size: 16px; font-weight: 600; }
+html.kr-compact .kr-places small, html.kr-compact .kr-places p { font-size: 13.5px; color: var(--k-ink-3); }
+html.kr-compact .kr-places p { line-height: 1.6; margin: 14px 2px 0; }

@@ -186,7 +186,7 @@ try {
   const composer = page.locator('textarea[aria-label="工作訊息"]');
   await composer.fill('A 草稿保留');
   await page
-    .locator('input[type="file"]')
+    .locator('input[type="file"]:not([accept])')
     .setInputFiles({name: '假附件.txt', mimeType: 'text/plain', buffer: Buffer.from('abc')});
   await page.locator('.file-chip').filter({hasText: '假附件.txt'}).waitFor();
   await selectRoom('對話 B');

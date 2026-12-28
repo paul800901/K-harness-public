@@ -134,6 +134,7 @@ main>header{height:auto;min-height:52px;padding-block:12px;flex-wrap:wrap}.heade
 
 .native-message-image{display:block;max-width:100%;height:auto}.native-destination{display:inline-block;overflow-wrap:anywhere;margin-left:.4em}
 .goal-objective{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 12px;padding:10px 12px;border:1px solid var(--k-line);border-radius:var(--k-radius-md);background:var(--k-sunken)}
+.attach-menu{z-index:30;padding:8px;background:var(--k-raised);border:1px solid var(--k-line);border-radius:22px;box-shadow:var(--k-shadow-3)}.attach-menu button{display:flex;align-items:center;justify-content:flex-start;gap:14px;width:100%;padding:6px 10px 6px 6px;border:0;border-radius:16px;background:transparent;color:var(--k-ink);font-size:var(--k-text-md)}.attach-menu button:hover,.attach-menu button:active{background:var(--k-hover)}.attach-menu-icon{flex:none;display:grid;place-items:center;width:46px;height:46px;border-radius:50%;background:var(--k-sunken);color:var(--k-ink)}
 .feature-reference {font-size:var(--k-text-sm);line-height:1.65;overflow-wrap:anywhere}
 .feature-reference > summary {cursor:pointer;padding:8px 0;color:var(--k-ink-2)}
 .feature-reference table {width:100%;border-collapse:collapse}

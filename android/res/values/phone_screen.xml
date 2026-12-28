@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_screen_label">K 手機畫面工具</string>
+    <string name="phone_screen_description">讓手機 K 在對話期間確認手機模式、導覽顯示設定，以及開啟三星計算機並操作普通鍵盤。計算機已有的算式會保留。</string>
+    <item name="phone_local_page" type="id" />
+</resources>

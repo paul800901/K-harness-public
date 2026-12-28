@@ -641,7 +641,7 @@ try {
   assert(!calls.some(c => c.op === 'send'), 'mobile Enter must only insert a newline');
   await composer().fill('附件與工作');
   await page
-    .locator('input[type=file]')
+    .locator('input[type=file]:not([accept])')
     .setInputFiles({name: '手機附件.txt', mimeType: 'text/plain', buffer: Buffer.from('MOBILE_FILE')});
   await page.locator('.composer-card .attachment-chip').waitFor();
   await page.getByRole('button', {name: '送出訊息', exact: true}).click();

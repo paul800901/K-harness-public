@@ -1,0 +1,1429 @@
+/* K 手機端. Uses the shared K palette; system fonts only (the page CSP loads no fonts). */
+@import '../tokens.css';
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+body {
+  background: var(--k-sheet);
+  color: var(--k-ink);
+  font-family: var(--k-font);
+  font-size: 16px;
+  line-height: 1.55;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.kp-app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden auto;
+}
+
+/* Header: menu, the room button (對話設定) and 工作位置. 56px; grows only with large text. */
+.kp-header {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 56px;
+  padding: 0 6px 0 4px;
+  border-bottom: 1px solid var(--k-line);
+  background: var(--k-sheet);
+  flex: none;
+}
+.kp-heading {
+  flex: 1;
+  min-width: 0;
+}
+.kp-heading-static {
+  padding: 0 6px;
+}
+.kp-heading-alone {
+  padding-left: 12px;
+}
+.kp-room-trigger {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: stretch;
+  gap: 1px;
+  min-height: 48px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: var(--k-radius-md);
+  background: none;
+  text-align: left;
+}
+.kp-room-trigger:active {
+  background: var(--k-hover);
+}
+.kp-title-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.kp-title-line svg {
+  flex: none;
+  color: var(--k-ink-3);
+}
+.kp-title {
+  min-width: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.375;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* One visible line. The project wraps onto the hidden second line when it does not fit beside the model;
+   the model and effort stay whole as long as they fit, and only the model name is cut when they do not. */
+.kp-head-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  height: 1.5em;
+  overflow: hidden;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--k-ink-3);
+}
+.kp-head-setting {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.kp-head-model {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kp-head-effort {
+  flex: none;
+  margin-left: 4px;
+  color: var(--k-ink-2);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.kp-head-project {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 10em;
+  margin-left: 8px;
+  padding-left: 8px;
+  border-left: 1px solid var(--k-line-strong);
+  line-height: 1.1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kp-subtitle {
+  font-size: 12.5px;
+  color: var(--k-ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 工作位置: a sage pill, 32px to see and at least 48px to touch. */
+.kp-place {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+}
+.kp-place-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 0 9px 0 12px;
+  border-radius: 16px;
+  background: #e7efe4;
+  box-shadow: inset 0 0 0 1px rgba(73, 98, 72, 0.18);
+  color: #34533b;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.kp-place:active .kp-place-pill {
+  background: #d9e6d5;
+}
+
+/* Buttons */
+.kp-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--k-radius-md);
+  background: transparent;
+  color: var(--k-ink-2);
+}
+.kp-icon:active:not(:disabled) {
+  background: var(--k-hover);
+}
+.kp-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  min-height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--k-line-strong);
+  border-radius: var(--k-radius-md);
+  background: var(--k-raised);
+  font-size: 14.5px;
+  white-space: nowrap;
+}
+.kp-button:active:not(:disabled) {
+  background: var(--k-hover);
+}
+.kp-primary {
+  border-color: var(--k-ink);
+  background: var(--k-ink);
+  color: var(--k-raised);
+}
+.kp-primary:active:not(:disabled) {
+  background: var(--k-ink-2);
+}
+.kp-danger {
+  border-color: var(--k-danger-strong);
+  background: var(--k-danger-strong);
+  color: var(--k-raised);
+}
+.kp-danger-line {
+  border-color: var(--k-danger);
+  color: var(--k-danger-strong);
+}
+.kp-wide {
+  width: 100%;
+  justify-content: flex-start;
+}
+.kp-link {
+  margin-left: 8px;
+  padding: 2px 4px;
+  border: 0;
+  background: none;
+  color: var(--k-brass);
+  font-size: 14px;
+  text-decoration: underline;
+}
+
+/* Banners and notices */
+.kp-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--k-danger-wash);
+  color: var(--k-danger-strong);
+  font-size: 14px;
+  flex: none;
+}
+.kp-banner > :last-child {
+  margin-left: auto;
+}
+.kp-read-result {
+  background: var(--k-sunken);
+  color: var(--k-ink);
+}
+.kp-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-radius: var(--k-radius-sm);
+  background: var(--k-sunken);
+  color: var(--k-ink-2);
+  font-size: 14px;
+}
+.kp-notice-error {
+  background: var(--k-danger-wash);
+  color: var(--k-danger-strong);
+}
+.kp-notice-warn {
+  background: var(--k-warn-wash);
+  color: var(--k-warn);
+}
+.kp-quote {
+  margin-top: 2px;
+  color: var(--k-ink-3);
+  font-size: 13px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
+}
+.kp-faint {
+  color: var(--k-ink-3);
+  font-size: 14px;
+}
+.kp-pad {
+  padding: 6px 12px;
+  margin: 0;
+}
+.kp-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  justify-content: space-between;
+}
+.kp-end {
+  justify-content: flex-end;
+}
+.kp-mono {
+  font-family: var(--k-font-mono);
+  font-size: 13px;
+  word-break: break-all;
+}
+
+/* Conversation */
+.kp-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px 16px;
+}
+.kp-turn {
+  margin-bottom: 18px;
+}
+.kp-user {
+  width: fit-content;
+  max-width: 86%;
+  margin: 0 0 10px auto;
+  padding: 8px 12px;
+  border: 1px solid var(--k-line);
+  border-radius: var(--k-radius-lg);
+  background: var(--k-sunken);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.kp-reply {
+  font-size: 16.5px;
+  word-break: break-word;
+}
+.kp-reply > :first-child {
+  margin-top: 0;
+}
+.kp-reply > :last-child {
+  margin-bottom: 0;
+}
+.kp-reply pre {
+  overflow-x: auto;
+  padding: 10px 12px;
+  border-radius: var(--k-radius-sm);
+  background: var(--k-sunken);
+  font-family: var(--k-font-mono);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.kp-reply code {
+  font-family: var(--k-font-mono);
+  font-size: 0.88em;
+}
+.kp-reply :not(pre) > code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--k-sunken);
+}
+.kp-reply table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.kp-reply th,
+.kp-reply td {
+  padding: 4px 8px;
+  border: 1px solid var(--k-line);
+}
+.kp-reply blockquote {
+  margin: 8px 0;
+  padding-left: 12px;
+  border-left: 3px solid var(--k-line-strong);
+  color: var(--k-ink-2);
+}
+.kp-linktext {
+  text-decoration: underline;
+  text-decoration-color: var(--k-line-strong);
+}
+.kp-status {
+  margin-top: 6px;
+  color: var(--k-ink-3);
+  font-size: 14px;
+}
+.kp-status-failed,
+.kp-status-unknown {
+  color: var(--k-danger);
+}
+
+/* Tool cards */
+.kp-tool {
+  margin-bottom: 14px;
+  border: 1px solid var(--k-line);
+  border-radius: var(--k-radius-md);
+  background: var(--k-raised);
+  overflow: hidden;
+}
+.kp-tool-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  background: none;
+  text-align: left;
+  font-size: 14.5px;
+  color: var(--k-ink-2);
+}
+.kp-tool-verdict,
+.kp-tool-error {
+  padding: 0 12px 8px 34px;
+  font-size: 14px;
+}
+.kp-tool-error {
+  color: var(--k-danger);
+}
+.kp-output {
+  margin: 0;
+  max-height: 50vh;
+  overflow: auto;
+  padding: 10px 12px;
+  border-top: 1px solid var(--k-line);
+  background: var(--k-sunken);
+  font-family: var(--k-font-mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+/* Bottom: notices and the composer. The composer row is 64px: a 52px capsule with 6px above and below. */
+.kp-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--k-sheet);
+  flex: none;
+}
+.kp-login {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 14px;
+}
+.kp-code-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--k-brass-line);
+  border-radius: var(--k-radius-md);
+  background: var(--k-brass-wash);
+}
+.kp-code {
+  font-family: var(--k-font-mono);
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  user-select: all;
+}
+.kp-url {
+  color: var(--k-ink-3);
+  font-size: 13px;
+  word-break: break-all;
+  user-select: all;
+}
+/* One capsule: tools, the text and send or stop, all 48px to touch. The text grows to about four lines. */
+.kp-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 1px;
+  border: 1px solid var(--k-line-strong);
+  border-radius: 26px;
+  background: var(--k-raised);
+  box-shadow: var(--k-shadow-1);
+}
+.kp-composer .kp-icon {
+  border-radius: 50%;
+}
+.kp-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 48px;
+  max-height: 6em;
+  padding: 12px 2px;
+  border: 0;
+  outline: 0;
+  resize: none;
+  overflow-y: auto;
+  background: transparent;
+  font-size: 16px;
+  line-height: 1.5;
+}
+.kp-send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 48px;
+  height: 48px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--k-ink);
+  box-shadow: inset 0 0 0 3px var(--k-raised);
+  color: var(--k-raised);
+}
+.kp-stop {
+  background: var(--k-danger-strong);
+}
+.kp-tools-anchor {
+  position: relative;
+  flex: none;
+}
+.kp-scrim-clear {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+}
+.kp-menu {
+  position: absolute;
+  left: 0;
+  bottom: 56px;
+  z-index: 11;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  padding: 4px;
+  border: 1px solid var(--k-line);
+  border-radius: var(--k-radius-md);
+  background: var(--k-raised);
+  box-shadow: var(--k-shadow-2);
+}
+.kp-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--k-radius-sm);
+  background: none;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.kp-menu button:active {
+  background: var(--k-hover);
+}
+
+/* Empty states */
+.kp-empty,
+.kp-fatal {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  color: var(--k-ink-2);
+}
+.kp-fatal {
+  height: 100%;
+}
+
+/* Layers: sidebar, status sheet, dialogs */
+.kp-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  background: var(--k-dialog-backdrop);
+}
+.kp-layer-bottom {
+  align-items: flex-end;
+}
+.kp-layer-center {
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.kp-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(84vw, 340px);
+  height: 100%;
+  overflow-y: auto;
+  padding: 10px 10px 24px;
+  background: var(--k-desk);
+  box-shadow: var(--k-shadow-3);
+}
+.kp-side-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 4px 2px 4px 6px;
+}
+.kp-brand {
+  font-size: 17px;
+  font-weight: 600;
+}
+.kp-side-section {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 2px 0 6px;
+  color: var(--k-ink-3);
+  font-size: var(--k-text-section);
+}
+.kp-tree,
+.kp-tree ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.kp-tree ul {
+  padding: 6px 0 0 18px;
+}
+.kp-project {
+  display: flex;
+  align-items: center;
+}
+.kp-project-name {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0 6px;
+  border: 0;
+  background: none;
+  text-align: left;
+  font-weight: 600;
+}
+.kp-project-name span,
+.kp-room-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kp-room-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 2px;
+}
+.kp-room svg {
+  flex: none;
+  color: var(--k-ink-3);
+}
+.kp-room {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--k-radius-sm);
+  background: none;
+  text-align: left;
+  font-size: 15px;
+}
+.kp-room.kp-selected {
+  background: var(--k-selected);
+}
+/* 已封存 and 手機端狀態與權限 sit together at the foot of the sidebar. */
+.kp-side-foot {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--k-line);
+}
+.kp-side-link {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--k-radius-sm);
+  background: none;
+  text-align: left;
+  font-size: 15px;
+}
+.kp-side-link:active {
+  background: var(--k-hover);
+}
+.kp-side-link svg {
+  flex: none;
+  color: var(--k-ink-2);
+}
+.kp-side-link span:not(.kp-side-count) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.kp-side-count {
+  margin-left: auto;
+  flex: none;
+  color: var(--k-ink-3);
+  font-size: 13.5px;
+}
+.kp-busy {
+  margin-left: auto;
+  flex: none;
+  color: var(--k-ink-3);
+  font-size: 12.5px;
+}
+.kp-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-height: 85%;
+  overflow-y: auto;
+  padding: 12px 16px 20px;
+  border-radius: var(--k-radius-xl) var(--k-radius-xl) 0 0;
+  background: var(--k-sheet);
+  box-shadow: var(--k-shadow-3);
+}
+.kp-sheet > .kp-button {
+  align-self: flex-start;
+}
+.kp-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+/* Project files: a fixed-height sheet whose list or text scrolls between the head and the action.
+   On a low screen (landscape, split screen) the whole sheet scrolls instead, see the media query below. */
+.kp-files {
+  height: 85%;
+  overflow: hidden;
+}
+.kp-files h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kp-file-list,
+.kp-file-text {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.kp-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0;
+  list-style: none;
+}
+.kp-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 10px;
+  border: 1px solid var(--k-line);
+  border-radius: var(--k-radius-md);
+  background: var(--k-raised);
+  text-align: left;
+  font-size: 15px;
+}
+.kp-file:active {
+  background: var(--k-hover);
+}
+.kp-file svg {
+  flex: none;
+  color: var(--k-ink-3);
+}
+.kp-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.kp-file-size {
+  flex: none;
+  color: var(--k-ink-3);
+  font-size: 12.5px;
+}
+.kp-file-text {
+  padding: 10px 12px;
+  border: 1px solid var(--k-line);
+  border-radius: var(--k-radius-md);
+  background: var(--k-sunken);
+  font-family: var(--k-font-mono);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.kp-file-note {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: none;
+  margin-top: auto;
+}
+.kp-file-note p {
+  margin: 0;
+  font-size: 14px;
+  color: var(--k-ink-2);
+}
+.kp-file-note .kp-faint {
+  font-size: 13px;
+  color: var(--k-ink-3);
+}
+.kp-file-actions {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  margin-top: -4px; /* 8px below the note */
+}
+/* Too low for the list and the notes together: full height, one scroll for everything, with the title row
+   and the action button always in view. */
+@media (max-height: 520px) {
+  .kp-files {
+    height: 100%;
+    max-height: none;
+    padding-top: 0;
+    padding-bottom: 0;
+    border-radius: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .kp-files .kp-sheet-head,
+  .kp-file-actions {
+    position: sticky;
+    z-index: 1;
+    flex: none;
+    background: var(--k-sheet);
+  }
+  .kp-files .kp-sheet-head {
+    top: 0;
+    padding: 4px 0;
+  }
+  .kp-file-actions {
+    bottom: 0;
+    padding: 8px 0;
+  }
+  .kp-file-list,
+  .kp-file-text {
+    flex: none;
+    overflow: visible;
+  }
+}
+.kp-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 8px 14px;
+  margin: 0;
+  font-size: 14.5px;
+}
+.kp-facts dt {
+  color: var(--k-ink-3);
+}
+.kp-facts dd {
+  margin: 0;
+  min-width: 0;
+  word-break: break-word;
+}
+.kp-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(100%, 420px);
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 18px 16px 14px;
+  border-radius: var(--k-radius-lg);
+  background: var(--k-sheet);
+  box-shadow: var(--k-shadow-3);
+}
+.kp-dialog > * {
+  flex: none;
+}
+.kp-dialog p {
+  margin: 0;
+  font-size: 14.5px;
+  color: var(--k-ink-2);
+}
+.kp-dialog h2 {
+  overflow-wrap: anywhere;
+}
+.kp-dialog > .kp-delete-scroll {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: grid;
+  gap: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+#kp-delete-body {
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.kp-dialog input,
+.kp-fields input,
+.kp-select select {
+  width: 100%;
+  min-width: 0;
+  min-height: 46px;
+  padding: 8px 12px;
+  border: 1px solid var(--k-line-strong);
+  border-radius: var(--k-radius-sm);
+  background: var(--k-raised);
+  font-size: 16px;
+  color: var(--k-ink);
+}
+
+/* Room menu, archive, new room and model settings: the computer page's form look on a bottom sheet. */
+.kp-room-sheet {
+  max-height: 94%;
+  background: var(--k-raised);
+}
+/* The sticky action row owns the bottom inset. Keep focused fields above it. */
+form.kp-room-sheet {
+  padding-bottom: 0;
+  scroll-padding-bottom: 92px;
+}
+.kp-sheet-contents {
+  display: contents;
+}
+.kp-room-sheet > *, .kp-sheet-contents > * {
+  flex: none;
+}
+.kp-room-sheet h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kp-hint {
+  margin: 0;
+  color: var(--k-ink-3);
+  font-size: 13.5px;
+}
+.kp-fields {
+  display: grid;
+  gap: 12px;
+}
+.kp-setting-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  font-size: 14.5px;
+}
+.kp-setting-row > span:first-child {
+  color: var(--k-ink-3);
+}
+.kp-select {
+  position: relative;
+  display: block;
+  min-width: 0;
+}
+.kp-select select {
+  appearance: none;
+  padding-right: 38px;
+  text-overflow: ellipsis;
+}
+.kp-select select:disabled {
+  background: var(--k-sunken);
+  color: var(--k-ink-2);
+  opacity: 1;
+}
+.kp-select svg {
+  position: absolute;
+  top: calc(50% - 9px);
+  right: 12px;
+  color: var(--k-ink-3);
+  pointer-events: none;
+}
+.kp-segments {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--k-radius-md);
+  background: var(--k-desk);
+}
+.kp-segments button {
+  min-height: 44px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--k-ink-3);
+}
+.kp-segments button[aria-pressed='true'] {
+  background: var(--k-raised);
+  color: var(--k-ink);
+  box-shadow: var(--k-shadow-1);
+}
+.kp-fixed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  font-size: 16px;
+}
+.kp-fixed small {
+  color: var(--k-ink-3);
+  font-size: 13px;
+}
+.kp-sheet-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 1fr 1.4fr;
+  gap: 10px;
+  margin: 0 -16px;
+  padding: 12px 16px 20px;
+  border-top: 1px solid var(--k-line);
+  background: var(--k-raised);
+}
+@media (max-height: 380px) {
+  form.kp-room-sheet {
+    max-height: 100%;
+    padding-top: 4px;
+    gap: 8px;
+  }
+  .kp-sheet-actions {
+    padding: 8px 16px;
+  }
+}
+.kp-sheet-actions .kp-button {
+  min-height: 48px;
+  font-size: 16px;
+}
+.kp-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.kp-actions .kp-button,
+.kp-sheet-contents > .kp-button {
+  justify-content: flex-start;
+  min-width: 0;
+  min-height: 48px;
+  font-size: 15px;
+}
+.kp-archive {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.kp-archive li {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: 12px;
+  border: 1px solid var(--k-line);
+  border-radius: var(--k-radius-md);
+  background: var(--k-sheet);
+}
+.kp-archive strong {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.kp-archive .kp-actions {
+  margin-top: 6px;
+}
+
+/* 對話設定: the full project and room name above the fields. */
+.kp-path {
+  margin: 0;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--k-line);
+  color: var(--k-ink-2);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.kp-path-sep {
+  color: var(--k-ink-3);
+}
+@media (max-height: 380px) {
+  .kp-path {
+    padding-bottom: 2px;
+  }
+  .kp-path + .kp-fields {
+    gap: 6px;
+  }
+}
+.kp-manage {
+  min-height: 48px;
+}
+.kp-manage .kp-push {
+  margin-left: auto;
+  color: var(--k-ink-3);
+}
+.kp-sheet-actions-single {
+  grid-template-columns: 1fr;
+}
+
+/* 工作位置 sheet */
+.kp-places {
+  display: grid;
+  gap: 10px;
+}
+.kp-place-option {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 64px;
+  padding: 10px 16px;
+  border: 1px solid var(--k-line);
+  border-radius: var(--k-radius-lg);
+  background: var(--k-sheet);
+  text-align: left;
+}
+.kp-place-option:active {
+  background: var(--k-hover);
+}
+.kp-place-option[aria-current='true'] {
+  border-color: rgba(73, 98, 72, 0.3);
+  background: #eef4eb;
+}
+.kp-place-option svg {
+  flex: none;
+  color: var(--k-ink-2);
+}
+.kp-place-option[aria-current='true'] svg:last-child {
+  color: #34533b;
+}
+.kp-place-text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.kp-place-text strong {
+  font-size: 16px;
+  font-weight: 600;
+}
+.kp-place-text small {
+  color: var(--k-ink-3);
+  font-size: 13.5px;
+}
+
+/* Project management and the archive manager (management.jsx). */
+.kp-path strong {
+  color: var(--k-ink);
+  font-size: 16px;
+  font-weight: 600;
+}
+.kp-move-row select {
+  min-height: 48px;
+}
+.kp-confirm-text {
+  display: grid;
+  gap: 8px;
+  color: var(--k-ink-2);
+  font-size: 14.5px;
+  overflow-wrap: anywhere;
+}
+.kp-confirm-text p {
+  margin: 0;
+}
+.kp-confirm-text strong {
+  color: var(--k-ink);
+  font-size: 16px;
+  font-weight: 600;
+}
+/* Keep the action bar outside the scrolling content. Its actual height reserves the space. */
+.kp-split-sheet {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.kp-split-sheet > .kp-sheet-scroll {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px 20px;
+}
+.kp-sheet-scroll > * {
+  flex: none;
+}
+.kp-sheet-foot {
+  display: flex;
+  position: static;
+  margin: 0;
+  max-height: 45vh;
+  overflow-y: auto;
+}
+.kp-sheet-foot .kp-button, .kp-confirm-actions .kp-button {
+  flex: 1 1 0;
+  padding-block: 6px;
+}
+/* A repeated tap on the right-hand action must never land on confirm. */
+.kp-confirm-actions {
+  flex-direction: row-reverse;
+}
+.kp-room-sheet:focus {
+  outline: none;
+}
+.kp-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.kp-archive-views {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--k-radius-md);
+  background: var(--k-desk);
+}
+.kp-archive-views button {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 48px;
+  padding: 4px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  color: var(--k-ink-2);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.kp-archive-views button[aria-pressed='true'] {
+  background: var(--k-raised);
+  color: var(--k-ink);
+  box-shadow: var(--k-shadow-1);
+  font-weight: 600;
+}
+.kp-archive-views button span {
+  color: var(--k-ink-3);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.kp-project-summary {
+  display: grid;
+  min-width: 0;
+}
+.kp-recycle .kp-archive {
+  gap: 0;
+}
+.kp-recycle .kp-archive li {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 9px 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+}
+.kp-recycle .kp-archive li + li {
+  border-top: 1px solid var(--k-line);
+}
+.kp-recycle .kp-actions {
+  display: flex;
+  margin: 0;
+}
+.kp-recycle .kp-button {
+  border-color: transparent;
+  background: none;
+  color: var(--k-ink-2);
+}
+.kp-search {
+  position: relative;
+}
+.kp-search input {
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 50px 8px 12px;
+  border: 1px solid var(--k-line-strong);
+  border-radius: var(--k-radius-sm);
+  background: var(--k-raised);
+  font-size: 16px;
+  text-overflow: ellipsis;
+}
+.kp-search .kp-icon {
+  position: absolute;
+  top: calc(50% - 24px);
+  right: 0;
+}
+.kp-pick-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  color: var(--k-ink-2);
+  font-size: 14.5px;
+}
+.kp-pick-head .kp-button {
+  min-height: 48px;
+}
+/* The whole upper part of a card ticks it. */
+.kp-pick {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  margin: -12px -12px 0;
+  padding: 0 12px 4px 0;
+}
+.kp-pick > span {
+  display: grid;
+  gap: 4px;
+  padding-top: 12px;
+  align-content: start;
+}
+/* 48px to touch; the box and its tick are drawn inside. */
+.kp-pick input {
+  appearance: none;
+  position: relative;
+  width: 48px;
+  height: 48px;
+  margin: 0;
+  border-radius: var(--k-radius-md);
+}
+.kp-pick input::before {
+  content: '';
+  position: absolute;
+  inset: 13px;
+  border: 2px solid var(--k-ink-3);
+  border-radius: 6px;
+  background: var(--k-raised);
+}
+.kp-pick input:checked::before {
+  border-color: var(--k-ink);
+  background: var(--k-ink);
+}
+.kp-pick input:checked::after {
+  content: '';
+  position: absolute;
+  top: 17px;
+  left: 21px;
+  width: 6px;
+  height: 11px;
+  border: solid var(--k-raised);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.kp-pick input:disabled {
+  opacity: 0.45;
+}
+.kp-archive li.kp-picked {
+  border-color: var(--k-ink-2);
+  background: var(--k-sunken);
+}
+.kp-batch {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--k-line);
+  border-radius: var(--k-radius-md);
+  background: var(--k-sheet);
+  list-style: none;
+}
+.kp-batch li {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+}
+.kp-batch li + li {
+  border-top: 1px solid var(--k-line);
+}
+.kp-batch strong {
+  font-size: 15px;
+  font-weight: 600;
+}
+.kp-batch-note {
+  color: var(--k-warn);
+}
+
+/* Give touch controls the same minimum hit area as the toolbar, including in short dialogs. */
+.kp-project-name, .kp-room, .kp-button, .kp-dialog input, .kp-fields input, .kp-select select,
+.kp-link, .kp-icon.kp-small {
+  min-height: 48px;
+}
+.kp-icon.kp-small, .kp-link {
+  min-width: 48px;
+}
+.kp-actions {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.kp-actions .kp-button, .kp-sheet-actions .kp-button, .kp-dialog .kp-button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  padding-inline: 10px;
+}
+.kp-project-name svg, .kp-actions svg {
+  flex: none;
+}

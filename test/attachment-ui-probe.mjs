@@ -155,7 +155,7 @@ try {
       live = true;
       await emit();
       const composer = page.getByRole('textbox', {name: '工作訊息', exact: true}),
-        fileInput = page.locator('input[type=file]');
+        fileInput = page.locator('input[type=file]:not([accept])');
       await composer.fill('請整理這十二份假附件');
       await fileInput.setInputFiles(
         Array.from({length: 12}, (_, n) => ({

@@ -3,6 +3,7 @@ node_modules/
 dist/
 dist-ui/
 android/build/
+android/assets/phone/
 coverage/
 
 # Local secrets and authentication
