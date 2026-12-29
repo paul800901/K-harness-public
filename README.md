@@ -1,20 +1,55 @@
-# K HARNESS
+# K HARNESS｜五核心開源 AI 通用工作台
 
-K 是 Windows 上的 AI 工作台。你可以在同一個視窗管理專案、聊天室與背景工作。可連接 Codex、Claude Code、Antigravity、Grok 和 DeepSeek Harness。核心由各供應商提供，每個人使用自己的帳號。一般聊天沒有 NVIDIA 顯示卡的需求。
+**繁體中文** · [English guide](README.en.md) · [功能對照表](docs/features.md) · [更新紀錄](docs/release-20261229.md)
 
-[12 月 28 日更新說明](docs/release-20261228.md)涵蓋手機雙模式、圖片標示、聽寫、語音更正及各核心的變更。已有安裝的人可以先看[更新步驟](docs/windows-install.md#更新已安裝的工作台)。
+想做一套自己的 AI 工作台，可以從 K 開始。K 已經把五種 AI 核心接到同一個 Windows 視窗，也做好了專案、對話、附件、排程和背景工作的管理。你可以直接用，也可以複製原始碼，**換掉 K 的名稱和圖示，保留需要的功能，再加上自己的工作流程**。
+
+這裡的「核心」是各家提供的 AI 執行程式。「Harness」則是把這些程式、你選的工作資料夾和工具接在一起的工作台。各核心仍使用自己的帳號、模型、對話紀錄和權限。
+
+**只有 Gemini 也能用。** 第一次只勾 Gemini，用自己的 Google 帳號登入 Antigravity，就能在專案裡開對話。日後想請別家 AI 複查，再開啟另一個核心。也可以一直只用 Gemini。一般聊天不需要 NVIDIA 顯示卡。
+
+| 想使用的 AI | K 連接的核心 | 你要準備的項目 |
+| --- | --- | --- |
+| GPT | Codex CLI | 可使用 Codex 的 ChatGPT 帳號 |
+| Claude | Claude Code | 可使用 Claude Code 的帳號 |
+| Gemini | Antigravity CLI | 可使用 Antigravity 的 Google 帳號 |
+| Grok | Grok Build | 支援該核心的 Grok 帳號 |
+| DeepSeek | DeepSeek Harness | Windows x64、7-Zip 和自己的 DeepSeek API 金鑰，依用量計費 |
+
+K 沒有附贈模型訂閱或額度。可以先看[第一次使用](#第一次使用)，或直接看[改成自己的工作台](#改成自己的工作台)、[聽寫與語言](#聽寫與語言)、[手機 K](#手機-k)。已經安裝的人請看[更新步驟](docs/windows-install.md#更新已安裝的工作台)。
+
+## 改成自己的工作台
+
+例如你想做一套「採訪工作台」，可以沿用 K 的專案和搜尋，把每次訪談放在不同對話，加入錄音附件，再加上自己習慣的整理格式。原本的排程、背景工作和進度通知都可以繼續用。
+
+名稱和圖示可以在自己的版本中自由更換。以下是直接修改原始碼的位置，沒有內建一鍵換品牌的按鈕。
+
+| 想改的地方 | 從這裡開始 |
+| --- | --- |
+| 桌面側欄、視窗名稱和圖示 | [主畫面](frontend/main.jsx)、[網頁標題](frontend/index.html)、[桌面視窗](src/electron-workbench.mjs)，以及 [k-logo.jpg](frontend/assets/k-logo.jpg) 和 [k-logo.ico](frontend/assets/k-logo.ico) |
+| 安裝到瀏覽器的名稱與圖示 | [網頁應用程式設定](frontend/public/manifest.webmanifest) 和 [圖示資料夾](frontend/public/icons) |
+| Android 名稱與圖示 | [手機頁面](frontend/phone/main.jsx)、[App 名稱](android/res/values/strings.xml) 和 [啟動圖示](android/res/drawable-nodpi/k_icon.png) |
+
+只改外觀時，請保留內部識別碼、資料路徑和授權聲明。安裝程式會讀取指定的 Git 版本，所以請先在自己的分支提交變更，再用 `.\Setup-K.ps1 -Ref HEAD` 建置。Android 需另行建置。分享修改版前請看[授權](#授權)。
 
 ## 第一次使用
 
-第一次開啟 K 時，先選要用的功能。K 只顯示你選的項目，之後可開啟「設定」，在「資料」上方按「更改元件」。取消選取會保留登入、設定和聊天室。新對話、工作區、排程與搜尋都會保留。
+在 Windows 安裝 Git for Windows 和 Node.js 22.19 以上版本（含 npm），開啟 PowerShell 依序執行。安裝程式需要 Git 版本紀錄，直接下載 ZIP 無法安裝。
 
-選好後，依畫面下載核心並登入自己的帳號。選 DeepSeek Harness、艾瑪或 API 諮詢模型時，費用由你的 API 帳戶支付。
+```powershell
+git clone https://github.com/paul800901/K-harness-public.git
+cd K-harness-public
+.\Setup-K.ps1
+.\Start-K-Desktop.ps1
+```
+
+第一次開啟 K 時，先勾選想用的元件，再到「設定 → 帳號與核心」按所選核心的「更新」，取得官方程式。完全離開 K 再重新啟動，依官方畫面完成登入。選一個工作資料夾、開新對話，先送一句測試訊息，收到回覆就確認這個核心能用了。完整步驟和版本相容性見 [Windows 安裝說明](docs/windows-install.md)。
+
+K 只顯示你選用的元件。日後可以開啟「設定」，在「資料」上方按「更改元件」。取消選取會保留登入、設定和聊天室。新對話、工作區、排程與搜尋都會保留。
+
+DeepSeek Harness、艾瑪和 API 諮詢模型都會使用你的 API 帳戶，按用量計費。
 
 想先知道原型有哪些功能、公開版附了什麼、艾瑪怎麼設定，可在工作台開啟「設定 → 功能清單與設定條件」。GitHub 上也能閱讀同一份[原型與公開版功能對照表](docs/features.md)。
-
-第一次安裝可依照[Windows 安裝步驟](docs/windows-install.md)操作。
-
-準備一台 Windows 電腦、Git 和 Node.js 22.19 以上。先用 Git 複製本儲存庫，安裝程式會從你選定的 Git 版本建置桌面程式。工作台可以先開啟，想聊天時再選擇、安裝第一個核心。登入與手機驗證請在供應商的登入畫面自行完成。
 
 | 想做的事 | 需要準備 |
 | --- | --- |
@@ -39,16 +74,16 @@ K 是 Windows 上的 AI 工作台。你可以在同一個視窗管理專案、�
 
 ### 建置與安裝
 
-在 Windows 原始碼目錄安裝相依套件，準備 JDK 17、Android SDK Platform 36 和 Build Tools 36.0.0，以及 PowerShell 7。依[Windows 安裝說明](docs/windows-install.md)設定自己的遠端入口。執行下方指令前，請把範例換成自己的 Tailscale HTTPS 根網址和該次 Windows K 安裝的私有狀態目錄。
+在 Windows 原始碼目錄安裝相依套件，準備 JDK 17、Android SDK Platform 36 和 Build Tools 36.0.0，以及 PowerShell 7。建置需要自己的 Tailscale HTTPS 根網址。要連回電腦，請依[手機遠端連線](docs/windows-install.md#手機遠端連線)設定入口。執行下方指令前，請把範例網址換成自己的網址。
 
 ```powershell
 npm ci
-pwsh -NoProfile -File android\build.ps1 -ServerOrigin 'https://your-host.tailnet-name.ts.net' -StateRoot 'C:\path\to\your-state'
+pwsh -NoProfile -File android\build.ps1 -ServerOrigin 'https://your-host.tailnet-name.ts.net'
 ```
 
 建置會先重新產生手機頁，再建立 `android/build/K-<版本>.apk`。第一次簽章會在本儲存庫主工作樹的 `.local/android-keystore` 建立金鑰。請妥善保存整個簽章資料夾，之後的更新必須使用同一金鑰。將 APK 傳到自己的手機，在 Android 系統確認安裝。
 
-透過 Windows K 提供後續更新時，先提高 `android/version.txt` 的版號，再以相同網址、狀態目錄與簽章執行上述建置指令，並加上 `-Publish`。同版號的檔案不能換成不同內容。App 開啟時會檢查更新，也可以在電腦模式按「App 更新」。下載後會核對檔案，若手機端仍有工作執行中或等候結果，會暫停安裝。
+透過 Windows K 提供後續更新時，先提高 `android/version.txt` 的版號，再用相同網址與簽章執行上述建置指令，並加上 `-Publish`。如果 Windows K 使用自訂的私有狀態目錄，請一併用 `-StateRoot` 指定該目錄。同版號的檔案不能換成不同內容。App 開啟時會檢查更新，也可以在電腦模式按「App 更新」。下載後會核對檔案，若手機端仍有工作執行中或等候結果，會暫停安裝。
 
 ### 手機本機核心設定
 
@@ -81,7 +116,16 @@ pwsh -NoProfile -File android\build.ps1 -ServerOrigin 'https://your-host.tailnet
 
 4. 開啟 K 的手機模式，建立專案及 GPT 或 Gemini 對話，讀取該核心實際提供的模型並選擇，再送一則測試訊息。模型、登入、網路或 Termux 權限不可用時，依畫面提示處理。結果未確認時先查看原對話，K 不會自動重送。
 
-一般訊息預設只聊天。按輸入框旁的「＋」，可針對下一則訊息分別允許 AI 讀取及新建目前手機專案的文字檔，或使用手機畫面工具。送出後選項會清除。檔案工具限專案內的單層文字檔，不覆寫同名檔。畫面工具另需你在 Android 無障礙設定開啟 K，僅提供 K 手機頁、顯示設定導覽和支援的三星計算機操作。畫面及讀到的檔案內容可能送給本次使用的模型。關閉無障礙服務可撤銷畫面存取。
+### 手機聽寫與工具權限
+
+按輸入框旁的「＋」切換聽寫方式。預設的手機離線聽寫需要 Android 13 以上、相容的裝置端語音引擎及已下載的臺灣華語語音包。若手機不支援，K 會說明原因。改選 GPT 訂閱聽寫需要在 Termux 登入 Codex，語音會傳給 OpenAI。按停止可先看草稿，按送出才交給聊天室。
+
+一般訊息預設只聊天。按「＋」可為**下一則訊息**選擇下列工具。選項會在送出或切換聊天室後清除。請先移開敏感資料，工具讀到的文字、圖片或指令輸出可能交給所選模型。
+
+- **專案文字檔**可讀取及新建目前手機專案內的單層文字檔，不覆寫同名檔案。
+- **手機畫面**需另在 Android 開啟 K 無障礙服務，可讀取及操作一般 App、開啟快捷設定。關閉服務可撤銷畫面存取。銀行、登入和身分驗證請自行操作。
+- **單一 App 截圖**另行勾選，需先開啟本次畫面工具，並使用 Android 14 以上。只允許擷取支援的單一視窗。
+- **手機指令**開啟後，可直接執行少數固定診斷。其他指令要在 K 前景逐次核准，可能使用 Termux 權限讀寫或刪除檔案、連上網路。看不懂的指令請拒絕。
 
 拍照、麥克風、安裝更新及電池最佳化等系統權限各自依 Android 提示由你選擇。背景執行可能受手機系統限制。
 
@@ -90,6 +134,8 @@ pwsh -NoProfile -File android\build.ps1 -ServerOrigin 'https://your-host.tailnet
 只選一位秘書時，首次通話就用這位。兩位都選時，先到「秘書室 → 語音設定」指定下一通要用誰。通話中可以靜音、調音量。更改聲音、說話偏好或供應商從下一通生效。聽寫和秘書通話各自選擇，連線失敗不會自動改用另一家。
 
 兩位秘書共用這台電腦上的通話紀錄和筆記，都能查房、讀已登記工作區的文字檔、轉達及開房。公開版會要求秘書在轉達和開房前覆誦，等你當下口頭確認。語音模型有可能聽錯，送出後請到目標房核對。
+
+轉達後可以問「剛才那件事進度如何？」秘書會按這次轉達的短碼核對原對話，分清楚排隊、處理中、已有回覆和無法確認。查進度不需要開啟語音控制。
 
 **語音更正與喊停預設關閉。** 先選至少一位語音秘書，再到「設定 → 更改元件」勾選「語音更正與喊停」。通話時說出房名、正在做的事和要怎麼改，聽完秘書複述再口頭確認。K 會核對當次工作。工作已換就不執行，無法即時更正也不會改排下一輪。Grok 可要求停止，不能用語音插話。停止無法撤回已經執行的動作。這項功能不會開放給外接助理。
 
@@ -102,6 +148,23 @@ pwsh -NoProfile -File android\build.ps1 -ServerOrigin 'https://your-host.tailnet
 想請 GPT 聽原音，可在 Codex 聊天室附上 WAV、MP3 或 M4A。送出前先看附件卡片。模型目錄列出聲音輸入時，送出或插話會把原始錄音傳給 OpenAI。其他 GPT 模型只會收到附件路徑，不能據此認定模型聽過內容。遇到錄音過長的提示，可試著分成每段約 10 分鐘，逐段傳送。
 
 經你授權後，使用 K 派工工具的主代理可把同一聊天室、目前工作區上傳的錄音交給支援聲音輸入的 GPT。派工工具須提供 `audioFiles` 欄位，單在任務文字寫路徑不會直接附上聲音。錄音附件不需要開啟麥克風或聽寫。
+
+## 聽寫與語言
+
+我平常用臺灣華語工作，希望說完就能得到繁體中文草稿，所以 K 的聽寫範例、提示詞和文字整理都以臺灣用語為主。**這是這一版的設計選擇。** 你可以依自己的語言、電腦效能和隱私需求，選擇其他開源語音辨識模型，或請自己的 AI 協助修改。
+
+| 你的需求 | 做法 |
+| --- | --- |
+| 用電腦離線聽寫臺灣華語 | 選 [Qwen3-ASR 臺灣版](#qwen3-asr-臺灣版)。只有主動要求才會下載約 2.19 GB 的模型。安裝程式會核對指定版本，不能直接換成其他 GGUF 檔。 |
+| 自己挑選本機模型 | 自行下載授權合適、相容於 faster-whisper 且支援中文的多語模型，用 [Whisper 設定](#windows-語音辨識和-whisper)指定完整資料夾。CPU 就能用，速度和辨識效果請用自己的錄音比較。 |
+| 不想裝 Python | 可用已安裝的 Windows 臺灣華語辨識引擎，或選 [GPT 聽寫](#gpt-聽寫)。選 GPT 時錄音會傳到 OpenAI。 |
+| 不開電腦，直接在 Android 聽寫 | 在[手機模式](#手機-k)使用手機自己的離線語音包，或自行選擇 GPT 訂閱聽寫。電腦上的模型不會複製到手機。 |
+
+**想用英文或其他語言聽寫？** 目前沒有切換語言的選單。電腦版的 [本機辨識程式](scripts/local-dictation.py) 指定中文（`language="zh"`），還會套用中文提示詞、詞彙和繁體字處理。換模型前要先確認格式與語言支援，並一併調整這些設定。換用不同引擎還要修改[安裝檢查](scripts/dictation-settings.mjs)和[本機連接程式](src/local-dictation.mjs)。手機離線辨識的[語言設定](android/src/tw/k/harness/PhoneDictation.java)是獨立的。
+
+例如，你可以這樣請自己的 AI 幫忙。
+
+> 請在我的分支把電腦版 Whisper 聽寫改成英文。先看我的電腦能跑哪些相容的開源模型，列出授權、下載大小和硬體需求，等我選好再下載。調整辨識語言、提示詞和文字整理，保留原本的中文用法。用一句含人名和數字的英文試錄，確認停止後文字留在原聊天室的草稿，沒有自動送出。
 
 ## GPT 聽寫
 
@@ -137,7 +200,15 @@ py -3.11 -m venv .local\asr
 
 ### Windows 語音辨識和 Whisper
 
-設定 Windows 辨識時，安裝參數是 `-DictationProvider windows`。請先安裝 Windows 繁體中文（臺灣）的語音辨識引擎。選擇 Whisper 時，使用 `-DictationProvider whisper`、`-DictationPython` 與 `-DictationModel` 指定自己的 Python 和本機模型資料夾。Python 環境需可載入 faster-whisper、NumPy 與 OpenCC；目前已驗證 faster-whisper 1.2.1，舊環境須先核對語音分段介面相容性，詳見[核心與聽寫相容性](docs/windows-install.md#核心相容性與更新)。若要用顯卡加速，請在同一個標準 Windows Python venv 裡準備與模型執行套件相容的 NVIDIA cuBLAS、cuDNN 及 CUDA 執行程式庫。K 會檢查顯卡的使用率及可用記憶體。低於 2,500 MiB、三次取樣中至少兩次使用率達 70%，或無法載入 GPU 時，會改用 CPU。4,500 MiB 以上可選用 float16。重新開啟 K 後，先說一句話，停止並查看草稿，即可檢查辨識是否正常。
+設定 Windows 辨識時，安裝參數是 `-DictationProvider windows`。請先安裝 Windows 繁體中文（臺灣）的語音辨識引擎。選擇 Whisper 時，使用 `-DictationProvider whisper`、`-DictationPython` 與 `-DictationModel` 指定自己的 Python 和本機模型資料夾。Python 環境需可載入 faster-whisper、NumPy 與 OpenCC；目前已驗證 faster-whisper 1.2.1，舊環境須先核對語音分段介面相容性，詳見[核心與聽寫相容性](docs/windows-install.md#核心相容性與更新)。
+
+想先試較小的開源模型，可參考 [Systran 的多語版 faster-whisper-small](https://huggingface.co/Systran/faster-whisper-small)。從[模型檔案頁](https://huggingface.co/Systran/faster-whisper-small/tree/main)下載 `config.json`、`model.bin`、`tokenizer.json` 和 `vocabulary.txt`，合計約 486 MB，放在同一個資料夾。下例沿用上方前兩行建立的 Python 環境，請把路徑改成自己的模型資料夾。選 Whisper 就不用執行下載 Qwen 的那一行。這個範例沿用中文辨識，改聽其他語言請看[聽寫與語言](#聽寫與語言)。
+
+```powershell
+.\Setup-K.ps1 -DictationProvider whisper -DictationPython .\.local\asr\Scripts\python.exe -DictationModel "C:\Models\my-whisper-model"
+```
+
+若要用顯卡加速，請在同一個標準 Windows Python venv 裡準備與模型執行套件相容的 NVIDIA cuBLAS、cuDNN 及 CUDA 執行程式庫。K 會檢查顯卡的使用率及可用記憶體。低於 2,500 MiB、三次取樣中至少兩次使用率達 70%，或無法載入 GPU 時，會改用 CPU。4,500 MiB 以上可選用 float16。重新開啟 K 後，先說一句話，停止並查看草稿，即可檢查辨識是否正常。
 
 ## 請自己的 AI 協助
 
@@ -149,7 +220,7 @@ py -3.11 -m venv .local\asr
 
 ## Gemini 額度
 
-公開版透過 Antigravity 官方命令 `/usage` 顯示目前登入帳號的模型額度。畫面會列出官方回報的數字與查詢時間。官方未提供的數字顯示為未知。私人原型另有查詢方式。[Antigravity 官方命令說明](https://antigravity.google/docs/cli-getting-started)
+公開版透過 Antigravity 官方命令 `/usage` 顯示目前登入帳號的模型額度。畫面會列出官方回報的數字與查詢時間。官方未提供的數字顯示為未知。官方回報額度為零且有未來重設時間時，執行中的 Gemini 子代理會顯示額度提醒。K 不會因此重送或切換帳號。私人原型另有查詢方式。[Antigravity 官方命令說明](https://antigravity.google/docs/cli-getting-started)
 
 ## 授權
 

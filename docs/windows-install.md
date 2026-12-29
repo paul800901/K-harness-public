@@ -46,7 +46,16 @@
 
 K 桌面啟動器使用的 `K_CANDIDATE_ROOT` 是本次安裝的執行目錄；表中的「K 私有狀態」位於其中的 `vault/private-state`。設定是否存在可以檢查，完整金鑰或權杖不需要貼給 AI。
 
-元件選擇與手機遠端授權分開保存。要撤銷已設定的遠端入口，可在安裝目錄執行 `node scripts/configure-remote.mjs --root "私有狀態完整路徑" --revoke`。
+### 手機遠端連線
+
+兩台裝置須加入自己的 Tailscale 私人網路，使用 Tailscale Serve 將專用 HTTPS 網址連到 `http://127.0.0.1:47832`。請勿使用 Funnel。以下以預設安裝位置為例，將網址和登入名稱換成自己的資料，網址結尾不加斜線。只需在第一次開啟遠端入口時執行。
+
+```powershell
+$state = (Resolve-Path .\.runtime\workbench\vault\private-state).Path
+node scripts/configure-remote.mjs --root "$state" --origin "https://your-host.tailnet-name.ts.net" --login "you@example.com"
+```
+
+請妥善保存只顯示一次的存取金鑰，不要貼進聊天室或提交到 Git。完全離開再重新啟動 K 後，用手機登入。元件選擇與手機遠端授權分開保存。要撤銷已設定的遠端入口，可在安裝目錄執行 `node scripts/configure-remote.mjs --root "私有狀態完整路徑" --revoke`。
 
 ## 本機聽寫進階設定
 
