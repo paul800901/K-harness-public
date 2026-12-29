@@ -177,9 +177,9 @@ export function createAcpController(
     browserServer = null;
     state.browserAccess = {enabled: false, networkAccess: false};
   }
-  const changed = () => {
+  const changed = scope => {
     try {
-      onChange(state);
+      onChange(state, scope);
     } catch {}
   };
   const file = id => {
@@ -199,18 +199,21 @@ export function createAcpController(
       accessMode: state.accessMode,
       workerPolicy: state.workerPolicy,
       workerNotifications,
-      messages: state.messages,
-      tools: state.tools,
+      messages: undefined,
+      tools: undefined,
       artifacts: state.artifacts,
       lastUsedModel: state.lastUsedModel,
       modelChanges: state.modelChanges,
       lastOpenedAt: now()
     });
-    record = snapshot;
+    // Freeze the history at enqueue time without retaining a second object graph.
+    // Later native updates may still mutate state while a previous save is in flight.
+    const contents = JSON.stringify({...snapshot, messages: state.messages, tools: state.tools});
+    record = {...snapshot};
     const next = persist
       .catch(() => {})
       .then(async () => {
-        await atomicWrite(file(snapshot.threadId), JSON.stringify(snapshot, null, 2));
+        await atomicWrite(file(snapshot.threadId), contents);
         await saveMainSession(root, snapshot, {activityAt});
       });
     persist = next;
@@ -1020,7 +1023,8 @@ export function createAcpController(
           status: e.status ?? 'pending'
         }));
       else return;
-      changed();
+      if (kind === 'usage_update' || kind === 'plan') changed('fields');
+      else changed(kind === 'agent_message_chunk' || kind === 'agent_thought_chunk' ? 'messages' : undefined);
     };
     current.notification = (method, update) => {
       if (profile.notification?.(method, update, state)) changed();

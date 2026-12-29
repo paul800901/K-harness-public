@@ -3,7 +3,7 @@ import {ActionBarPrimitive, MessagePrimitive, SelectionToolbarPrimitive, useAuiS
 import {Check, Copy, FileText} from 'lucide-react';
 import {CopyFeedback, NativeReasoning, ThoughtStream} from './native-ui.jsx';
 import {MarkdownTextPrimitive} from '@assistant-ui/react-markdown';
-import React, {useContext, useEffect, useId, useLayoutEffect, useRef, useState} from 'react';
+import React, {useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {RemoteRecord} from './remote-record.jsx';
 import {effortName} from './model-picker.jsx';
 import {modelProvider as providerOf} from '../shared/model-provider.mjs';
@@ -20,6 +20,7 @@ import {parseMarks} from './screen-marks.mjs';
 import {IllustratedReply, PictureEditor} from './screen-marks.jsx';
 import remarkGfm from 'remark-gfm';
 import {TranscriptContext, api, toolStatusName} from './app-common.jsx';
+import {isCompletedReply, isQuoteableReply, isTranscriptReply} from './transcript-window.mjs';
 
 export function CodeHeader({language, code}) {
   const [copied, setCopied] = useState(false);
@@ -442,19 +443,39 @@ export function UserMessage() {
     </MessagePrimitive.Root>
   );
 }
-const isQuoteableReply = record =>
-  record?.role === 'assistant' && !!record.text?.trim() && !record.partial && !record.streaming;
-// Older projections used the native message UUID as their only proof of a public text snapshot.
-const hasNativeReplySnapshot = record =>
-  record?.role === 'assistant' && !!record.text?.trim() && !!(record.nativeSnapshot || record.nativeUuid);
-const isCompletedReply = record =>
-  isQuoteableReply(record) && !!(record.completedAt || hasNativeReplySnapshot(record));
-const isTranscriptReply = (record, group) =>
-  record?.role === 'assistant' &&
-  (record.id === group.latestAssistant?.id ||
-    record.id === group.conclusion?.id ||
-    isCompletedReply(record) ||
-    hasNativeReplySnapshot(record));
+
+// The detail scroller grows on demand instead of mounting thousands of records at once.
+const detailPageSize = 96;
+
+function toolText(tool) {
+  return tool.output ?? (typeof tool.details === 'string' ? tool.details : JSON.stringify(tool.details)) ?? tool.status;
+}
+
+const ToolDetail = React.memo(function ToolDetail({threadId, tool}) {
+  // Keep a tool open when its live desktop output becomes a completed record.
+  const wasLive = useRef(false);
+  if (!tool.detailsDeferred) {
+    wasLive.current = true;
+    return (
+      <>
+        <strong>工具：{tool.name}</strong>
+        <pre>{toolText(tool)}</pre>
+      </>
+    );
+  }
+  return (
+    <RemoteRecord
+      threadId={threadId}
+      kind="tool"
+      id={tool.id}
+      initiallyOpen={wasLive.current}
+      version={tool.status}
+      summary={`工具：${tool.name} · ${toolStatusName[tool.status] ?? tool.status}`}
+    >
+      {({tool}) => <pre>{toolText(tool)}</pre>}
+    </RemoteRecord>
+  );
+});
 
 export function TurnProcess({group, state}) {
   const [now, setNow] = useState(Date.now()),
@@ -478,33 +499,38 @@ export function TurnProcess({group, state}) {
     summaryRef.current?.focus({preventScroll: true});
     summaryRef.current?.scrollIntoView({block: 'nearest', behavior: 'instant'});
   }, [expanded]);
+  const [limit, setLimit] = useState(detailPageSize);
+  // Open ongoing work at its newest step. Keep the same order if it finishes while being read.
+  const newestFirst = expanded === 'latest';
+  const tools = useMemo(() => expanded && group
+    ? (state.tools ?? []).filter(t => t.groupId && t.groupId === group.id)
+        .map(item => ({id: `tool-${item.id}`, time: Date.parse(item.createdAt ?? ''), kind: 'tool', item}))
+    : [], [expanded, group?.id, state.tools]);
+  const timeline = useMemo(() => {
+    if (!expanded || !group) return [];
+    const items = group.messages.filter(m => m.role !== 'user' && !isTranscriptReply(m, group));
+    const ordered = [
+      ...items.map(item => ({id: item.id, time: Date.parse(item.createdAt ?? ''), kind: 'message', item})),
+      ...tools
+    ].sort((a, b) => a.time - b.time);
+    return newestFirst ? ordered.reverse() : ordered;
+  }, [expanded, group, tools, newestFirst]);
   if (!group) return null;
   const close = () => {
     restoreFocus.current = true;
     setExpanded(false);
+    setLimit(detailPageSize);
   };
-  const elapsed = elapsedConversationMs(active || unfinished ? {...group, completedAt: null} : group, now),
-    items = expanded && group.messages.filter(m => m.role !== 'user' && !isTranscriptReply(m, group)),
-    tools = expanded && (state.tools ?? []).filter(t => t.groupId && t.groupId === group.id);
-  const timeline = expanded
-    ? [
-        ...items.map(item => ({id: item.id, createdAt: item.createdAt, kind: 'message', item})),
-        ...tools.map(item => ({id: `tool-${item.id}`, createdAt: item.createdAt, kind: 'tool', item}))
-      ].sort((a, b) => {
-        const aa = Date.parse(a.createdAt ?? ''),
-          bb = Date.parse(b.createdAt ?? '');
-        return Number.isFinite(aa) && Number.isFinite(bb) ? aa - bb : 0;
-      })
-    : [];
+  const elapsed = elapsedConversationMs(active || unfinished ? {...group, completedAt: null} : group, now);
   return (
     <>
-    <details className="turn-process" open={expanded}>
+    <details className="turn-process" open={!!expanded}>
       <summary
         ref={summaryRef}
         onClick={event => {
           event.preventDefault();
           if (expanded) close();
-          else setExpanded(true);
+          else setExpanded(active ? 'latest' : 'oldest');
         }}
       >
         <span>
@@ -529,6 +555,11 @@ export function TurnProcess({group, state}) {
           tabIndex={0}
           role="region"
           aria-label="處理細節"
+          onScroll={event => {
+            const el = event.currentTarget;
+            if (limit < timeline.length && el.scrollHeight - el.scrollTop - el.clientHeight < el.clientHeight)
+              setLimit(limit + detailPageSize);
+          }}
           onKeyDown={event => {
             if (event.key === 'Escape') {
               event.preventDefault();
@@ -538,7 +569,8 @@ export function TurnProcess({group, state}) {
           }}
         >
           <NativeReasoning state={state} group={group} />
-          {timeline.map(entry =>
+          {newestFirst && timeline.length > 1 && <small>最新步驟在上方</small>}
+          {timeline.slice(0, limit).map(entry =>
             entry.kind === 'message' ? (
               <section key={entry.id}>
                 <strong>
@@ -552,33 +584,7 @@ export function TurnProcess({group, state}) {
               </section>
             ) : (
               <section key={entry.id}>
-                {entry.item.detailsDeferred ? (
-                  <RemoteRecord
-                    threadId={state.threadId}
-                    kind="tool"
-                    id={entry.item.id}
-                    summary={`工具：${entry.item.name} · ${toolStatusName[entry.item.status] ?? entry.item.status}`}
-                  >
-                    {({tool}) => (
-                      <pre>
-                        {tool.output ??
-                          (typeof tool.details === 'string' ? tool.details : JSON.stringify(tool.details)) ??
-                          tool.status}
-                      </pre>
-                    )}
-                  </RemoteRecord>
-                ) : (
-                  <>
-                    <strong>工具：{entry.item.name}</strong>
-                    <pre>
-                      {entry.item.output ??
-                        (typeof entry.item.details === 'string'
-                          ? entry.item.details
-                          : JSON.stringify(entry.item.details)) ??
-                        entry.item.status}
-                    </pre>
-                  </>
-                )}
+                <ToolDetail threadId={state.threadId} tool={entry.item} />
               </section>
             )
           )}

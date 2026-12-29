@@ -62,10 +62,13 @@ try {
       },
       {state, scale, theme}
     );
+    let fullDiff = '當時差異甲';
     await page.route('**/api/**', async route => {
       const request = route.request(),
         endpoint = new URL(request.url()).pathname;
       requests.push({method: request.method(), endpoint});
+      if (endpoint === '/api/tool') return route.fulfill({json: {tool: change('final', 'completed')}});
+      if (endpoint === '/api/turn-diff') return route.fulfill({json: {diff: {diff: fullDiff}}});
       const json =
         endpoint === '/api/state'
           ? state
@@ -114,6 +117,18 @@ try {
     await page.screenshot({path: path.join(output, `states-${width}.png`), fullPage: true});
     await update({turnDiffs: [{turnId: 'past-turn', diff: '-turn old\n+turn new'}], tools: []});
     await diffs.getByText('回合 past-turn', {exact: true}).waitFor();
+    await update({tools: [change('live', 'running')]});
+    await diffs.getByText('檔案變更 · 進行中', {exact: true}).click();
+    await diffs.getByText('live.txt', {exact: true}).waitFor();
+    await update({tools: [{id: 'live', status: 'completed', detailsDeferred: true, hasPatchChanges: true}]});
+    await diffs.getByText('final.txt', {exact: true}).waitFor();
+    const deferred = version => update({tools: [], turnDiffs: [{turnId: 'past-turn', diffDeferred: true, version}]});
+    await deferred(1);
+    await diffs.getByText('回合 past-turn', {exact: true}).click();
+    await diffs.getByText(fullDiff, {exact: true}).waitFor();
+    fullDiff = '當時差異乙';
+    await deferred(2);
+    await diffs.getByText(fullDiff, {exact: true}).waitFor();
     await update({tools: [], turnDiffs: [], capabilities: {review: true}});
     assert.equal(await diffs.count(), 0);
     assert.equal(await page.getByText('檔案變更與檢視', {exact: true}).count(), 1, 'native review stays available');

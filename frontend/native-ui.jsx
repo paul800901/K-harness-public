@@ -150,54 +150,39 @@ export function NativeDiffs({state}) {
             : '尚未收到原生檔案差異；不代表檔案沒有改動。'}
         </p>
       )}
-      {turns.map(diff =>
-        diff.diffDeferred ? (
-          <RemoteRecord
-            key={diff.turnId}
-            threadId={state.threadId}
-            kind="turn-diff"
-            id={diff.turnId}
-            summary={`回合 ${diff.turnId}`}
-          >
-            {({diff}) => <pre>{diff.diff}</pre>}
-          </RemoteRecord>
-        ) : (
-          <details key={diff.turnId}>
-            <summary>回合 {diff.turnId}</summary>
-            <pre>{diff.diff}</pre>
-          </details>
-        )
-      )}
-      {patches.map(tool =>
-        tool.detailsDeferred ? (
-          <RemoteRecord
-            key={tool.id}
-            threadId={state.threadId}
-            kind="tool"
-            id={tool.id}
-            summary={`檔案變更 · ${patchStatusLabel(tool.status)}`}
-          >
-            {({tool}) =>
-              (tool.patchChanges ?? []).map((change, index) => (
-                <section key={index}>
-                  <strong>{change.path}</strong>
-                  <pre>{change.diff}</pre>
-                </section>
-              ))
-            }
-          </RemoteRecord>
-        ) : (
-          <details key={tool.id}>
-            <summary>檔案變更 · {patchStatusLabel(tool.status)}</summary>
-            {tool.patchChanges.map((change, index) => (
+      {turns.map(diff => (
+        <RemoteRecord
+          key={`${state.threadId}:turn:${diff.turnId}`}
+          threadId={state.threadId}
+          kind="turn-diff"
+          id={diff.turnId}
+          version={diff.version}
+          live={diff.diffDeferred ? null : {diff}}
+          summary={`回合 ${diff.turnId}`}
+        >
+          {({diff}) => <pre>{diff.diff}</pre>}
+        </RemoteRecord>
+      ))}
+      {patches.map(tool => (
+        <RemoteRecord
+          key={`${state.threadId}:tool:${tool.id}`}
+          threadId={state.threadId}
+          kind="tool"
+          id={tool.id}
+          version={tool.status}
+          live={tool.detailsDeferred ? null : {tool}}
+          summary={`檔案變更 · ${patchStatusLabel(tool.status)}`}
+        >
+          {({tool}) =>
+            (tool.patchChanges ?? []).map((change, index) => (
               <section key={index}>
                 <strong>{change.path}</strong>
                 <pre>{change.diff}</pre>
               </section>
-            ))}
-          </details>
-        )
-      )}
+            ))
+          }
+        </RemoteRecord>
+      ))}
       <small>狀態依原生紀錄顯示，不代表目前檔案內容；唯讀檢視，不會還原檔案或回溯對話。</small>
     </section>
   );

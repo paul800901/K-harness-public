@@ -98,6 +98,12 @@ try {
       const request = route.request(),
         p = new URL(request.url()).pathname;
       if (request.method() === 'POST') posts.push(p);
+      if (p === '/api/tool') {
+        const params = new URL(request.url()).searchParams;
+        assert.equal(params.get('threadId'), current.threadId);
+        assert.equal(params.get('id'), 'stream-new');
+        return route.fulfill({json: {tool: {output: '工具完成後的精確輸出'}}});
+      }
       return route.fulfill({
         json:
           p === '/api/state'
@@ -116,7 +122,7 @@ try {
     await page.goto('http://127.0.0.1:5207');
     const message = page.locator('.assistant-message').filter({hasText: '本次目標回覆：'}),
       details = message.locator('.turn-process'),
-      summary = details.locator('summary'),
+      summary = details.locator(':scope > summary'),
       body = details.getByRole('region', {name: '處理細節'}),
       viewport = page.locator('.viewport');
     await summary.waitFor();
@@ -194,7 +200,7 @@ try {
       ...current,
       tools: [
         ...current.tools,
-        {id: 'stream-new', groupId: 'target', name: 'read_file', createdAt: time(100), output: '追加原生工具內容'}
+        {id: 'stream-new', groupId: 'target', name: 'read_file', createdAt: time(100), status: 'running', output: '追加原生工具內容'}
       ]
     };
     await page.evaluate(s => window.testState(s), current);
@@ -205,6 +211,12 @@ try {
     );
     await checkHeader();
     await page.screenshot({path: path.join(out, `${width}-${scale}-expanded.png`)});
+    // A completed record leaves the live stream. An open view must keep showing its final output.
+    const {output, ...live} = current.tools.at(-1);
+    current = {...current, tools: [...current.tools.slice(0, -1), {...live, status: 'completed', detailsDeferred: true}]};
+    await page.evaluate(s => window.testState(s), current);
+    await body.getByText('工具完成後的精確輸出', {exact: true}).waitFor();
+    assert.equal(await body.getByText('追加原生工具內容', {exact: true}).count(), 0);
     await summary.click();
     await body.waitFor({state: 'detached'});
     await page.waitForTimeout(150);
@@ -249,6 +261,22 @@ try {
     };
     await page.evaluate(s => window.testState(s), current);
     await body.getByText('工作進行中的追加摘要', {exact: true}).waitFor({state: 'attached'});
+    // A long active turn opens on its latest tool, even if that tool resumes and settles again.
+    const earlier = Array.from({length: 2600}, (_, i) => ({
+      id: 'earlier-' + i, groupId: 'target', name: 'older', status: 'completed', detailsDeferred: true, createdAt: time(2)
+    }));
+    const completed = current.tools.at(-1);
+    const showLatest = async tool => {
+      current = {...current, tools: [...earlier, tool]};
+      await page.evaluate(s => window.testState(s), current);
+    };
+    await showLatest(completed);
+    await body.getByText(/工具：read_file/).waitFor();
+    assert((await body.locator('section').count()) < 200);
+    await showLatest({...live, output: '繼續執行'});
+    await body.getByText('繼續執行', {exact: true}).waitFor();
+    await showLatest(completed);
+    await body.getByText('工具完成後的精確輸出', {exact: true}).waitFor();
     await summary.click();
     await body.waitFor({state: 'detached'});
     await checkHeader();

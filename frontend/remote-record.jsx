@@ -2,12 +2,13 @@ import React, {useEffect, useState} from 'react';
 
 // No background history cache or replay. The detail belongs to the exact room
 // and record, and closing/switching it discards an unfinished read.
-export function RemoteRecord({threadId, kind, id, summary, children}) {
-  const [open, setOpen] = useState(false),
-    [result, setResult] = useState(null);
+export function RemoteRecord({threadId, kind, id, summary, children, version, live, initiallyOpen = false}) {
+  const [open, setOpen] = useState(initiallyOpen),
+    [result, setResult] = useState(null),
+    isLive = Boolean(live);
   useEffect(() => {
     setResult(null);
-    if (!open) return;
+    if (!open || isLive) return;
     const abort = new AbortController();
     fetch(`/api/${kind}?threadId=${encodeURIComponent(threadId)}&id=${encodeURIComponent(id)}`, {signal: abort.signal})
       .then(async response => {
@@ -22,7 +23,7 @@ export function RemoteRecord({threadId, kind, id, summary, children}) {
         if (!abort.signal.aborted) setResult({error: error.message});
       });
     return () => abort.abort();
-  }, [open, threadId, kind, id]);
+  }, [open, threadId, kind, id, version, isLive]);
   return (
     <details
       open={open}
@@ -33,14 +34,14 @@ export function RemoteRecord({threadId, kind, id, summary, children}) {
       <summary>{summary}</summary>
       {open && (
         <>
-          {!result ? (
+          {live ? children(live) : !result ? (
             <p role="status">正在讀取這筆紀錄…</p>
           ) : result.error ? (
             <p role="alert">{result.error}</p>
           ) : (
             children(result.data)
           )}
-          <small>展開時的紀錄；收合再展開可重新讀取。不會執行或重送工作。</small>
+          {!live && kind === 'tool' && <small>展開時的紀錄，可收合再展開重新讀取。不會執行或重送工作。</small>}
         </>
       )}
     </details>

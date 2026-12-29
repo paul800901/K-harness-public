@@ -1,11 +1,15 @@
 // The phone needs live conversation/control state, not every historical tool
 // output on each reconnect. Full records stay in the same controller and are
 // read explicitly when their existing detail view is expanded.
-const toolSummary = ({output, details, patchChanges, ...tool}) => ({
-  ...tool,
-  detailsDeferred: true,
-  hasPatchChanges: !!patchChanges?.length
-});
+function toolSummary({output, details, patchChanges, ...tool}) {
+  const hasPatchChanges = !!patchChanges?.length || (tool.detailsDeferred === true && tool.hasPatchChanges === true);
+  return {...tool, detailsDeferred: true, hasPatchChanges};
+}
+
+// Running tools continue streaming on the desktop. Unknown states stay live too.
+const settled = new Set(['completed', 'failed', 'declined', 'cancelled', 'canceled', 'interrupted']);
+export const deferTool = tool => settled.has(tool.status) && !!tool.id;
+export const desktopTool = tool => deferTool(tool) ? toolSummary(tool) : tool;
 const diffSummary = ({diff, ...record}) => ({...record, diffDeferred: true});
 
 export function remoteStateEvent(event) {

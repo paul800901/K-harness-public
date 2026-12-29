@@ -89,9 +89,10 @@ try {
       return set.call(this, k, v);
     };
     const time = Date.prototype.toLocaleTimeString,
-      first = Date.parse(initial.messages[0].createdAt);
+      // The finished reply just above the streaming one: on screen, so a needless redraw would show.
+      settled = Date.parse(initial.messages.at(-3).createdAt);
     Date.prototype.toLocaleTimeString = function (...args) {
-      if (this.getTime() === first) stats.times++;
+      if (this.getTime() === settled) stats.times++;
       return time.apply(this, args);
     };
     new PerformanceObserver(list => {
@@ -121,7 +122,9 @@ try {
   const field = page.locator('.composer-input'),
     cdp = await page.context().newCDPSession(page);
   await field.click();
-  await page.locator('.assistant-message').nth(history).waitFor({state: 'attached'});
+  // A long room mounts only the messages near the reading position.
+  for (const id of [history - 1, history])
+    await page.locator('.transcript-row[data-row="a' + id + '"] .assistant-message').waitFor({state: 'attached'});
   assert.ok(await page.evaluate(() => stats.times > 0));
   await page.evaluate(() => {
     stats.times = 0;

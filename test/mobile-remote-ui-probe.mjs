@@ -423,6 +423,12 @@ try {
   await page.locator('.turn-process>summary').first().click();
   await page.getByText('工具：延後讀取測試 · 已完成', {exact: true}).click();
   await page.getByText('EXACT_LAZY_OUTPUT', {exact: true}).waitFor();
+  const timeline = page.getByRole('region', {name: '處理細節'});
+  const firstBatch = await timeline.locator('section').count();
+  assert(firstBatch > 0 && firstBatch < 200, 'opening details must not mount all 5000 records');
+  await timeline.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await timeline.getByText(`工具：shell-${firstBatch} · 已完成`, {exact: true}).waitFor();
+  await page.getByText('EXACT_LAZY_OUTPUT', {exact: true}).waitFor();
   await page.locator('.turn-process>summary').first().click();
   await page.getByRole('button', {name: '切換工具與成果面板', exact: true}).click();
   await page.getByText('檔案變更與檢視', {exact: true}).click();

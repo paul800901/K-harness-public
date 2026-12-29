@@ -47,7 +47,7 @@ async function fixture({
         accessMode: provider === 'claude' ? 'claude-manual' : 'workspace-write'
       };
       const calls = [];
-      const notify = () => onChange(state);
+      const notify = scope => onChange(state, scope);
       const persist = async () => {
         saved.set(state.threadId, structuredClone(state));
         await saveMainSession(root, {...state, model: state.model ?? codexModel});
@@ -325,9 +325,30 @@ test('history invalidation follows the selected room, not background activity or
     await c.usage();
     assert.equal(c.historyVersion, version);
     f.room(b.threadId).state.messages.push({id: 'selected', text: 'new'});
+    f.room(b.threadId).notify('messages');
+    const textUpdate = c.historyVersion;
+    assert.notEqual(textUpdate.messages, version.messages);
+    assert.equal(textUpdate.tools, version.tools);
+    f.room(b.threadId).notify('output');
+    const output = c.historyVersion;
+    assert.equal(output.toolMetadata, textUpdate.toolMetadata);
+    assert.notEqual(output.tools, textUpdate.tools);
+    assert.equal(output.messages, textUpdate.messages);
+    f.room(b.threadId).notify('tools');
+    assert.notEqual(c.historyVersion.toolMetadata, output.toolMetadata);
+    const both = c.historyVersion;
+    assert.notEqual(both.tools, version.tools);
+    assert.equal(both.messages, textUpdate.messages);
+    f.room(b.threadId).notify('fields');
+    assert.equal(c.historyVersion.tools, both.tools);
+    assert.equal(c.historyVersion.messages, both.messages);
     f.room(b.threadId).notify();
-    assert.notEqual(c.historyVersion, version);
     const next = c.historyVersion;
+    assert.notEqual(next.tools, both.tools);
+    assert.notEqual(next.messages, both.messages);
+    f.room(b.threadId).notify('tools');
+    f.room(b.threadId).notify('messages');
+    for (const key of ['tools', 'toolMetadata', 'messages']) assert.notEqual(c.historyVersion[key], next[key]);
     await c.open({model: codexModel, threadId: a.threadId});
     assert.notEqual(c.historyVersion, next);
     assert.equal(c.state.messages.at(-1).id, 'background');
@@ -967,6 +988,30 @@ test('shutdown cancels an opening room and closes a late-created runtime', async
   }
   assert.ok(f.native.every(controller => controller.closed > 0));
   assert.equal(c.state.conversationActivity.length, 0);
+});
+
+test('a failed same-room reconnect can change history without a native notification', async () => {
+  let room;
+  const f = await fixture({
+    beforeOpen: async () => {
+      if (!room) return;
+      room.state.messages.push({id: 'partial-history', role: 'assistant', text: 'restored'});
+      throw Error('reconnect failed');
+    }
+  });
+  const c = f.controller;
+  try {
+    const a = await c.open({model: codexModel});
+    room = f.room(a.threadId);
+    room.state.workerConnection = 'failed';
+    room.notify();
+    const before = c.historyVersion;
+    await assert.rejects(c.open({...a, model: codexModel}), /reconnect failed/);
+    assert.equal(c.state.messages.at(-1).id, 'partial-history');
+    assert.notEqual(c.historyVersion.messages, before.messages);
+  } finally {
+    await c.close();
+  }
 });
 
 test('opening an idle room can still reconnect its failed worker connection without touching a busy neighbour', async () => {

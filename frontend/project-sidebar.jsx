@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {useAnchoredPopover} from './anchored-popover.jsx';
 import {
   Folder,
@@ -345,7 +345,37 @@ function SessionRows({
   });
 }
 
-export function ProjectSidebar({
+// The sidebar is handed the whole state, which changes with every streamed word. Its lists are rebuilt only
+// when something they show changed; the callbacks keep their identity and still run the latest version.
+const sidebarActions = [
+  'onOpen',
+  'onCreate',
+  'onRename',
+  'onMetadata',
+  'onMove',
+  'onPosition',
+  'onMoveProject',
+  'onMoveWorkspace',
+  'onChooseWorkspace',
+  'onRenameProject',
+  'onProjectDetails',
+  'onProjectMetadata'
+];
+export function ProjectSidebar(props) {
+  const latest = useRef(props);
+  latest.current = props;
+  const actions = useMemo(
+    () => Object.fromEntries(sidebarActions.map(name => [name, (...args) => latest.current[name](...args)])),
+    []
+  );
+  const {threadId, workspace, completionAttention} = props.state;
+  const state = useMemo(
+    () => ({threadId, workspace, completionAttention}),
+    [threadId, workspace, completionAttention]
+  );
+  return <SidebarLists {...props} {...actions} state={state} />;
+}
+const SidebarLists = React.memo(function SidebarLists({
   projects,
   sessions,
   state,
@@ -534,4 +564,4 @@ export function ProjectSidebar({
       {!groups.length && <p className="empty-list">尚無工作區</p>}
     </nav>
   );
-}
+});

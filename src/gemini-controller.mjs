@@ -366,9 +366,9 @@ export function createGeminiController({
     browserServer = null;
     state.browserAccess = {enabled: false, networkAccess: false};
   }
-  const changed = () => {
+  const changed = scope => {
     try {
-      onChange(state);
+      onChange(state, scope);
     } catch {}
   };
   const file = id => {
@@ -395,18 +395,21 @@ export function createGeminiController({
       workerPolicy: state.workerPolicy,
       workerNotifications,
       goal: state.goal,
-      messages: state.messages,
-      tools: state.tools,
+      messages: undefined,
+      tools: undefined,
       artifacts: state.artifacts,
       lastUsedModel: state.lastUsedModel,
       modelChanges: state.modelChanges,
       lastOpenedAt: now()
     });
-    record = snapshot;
+    // Freeze the history at enqueue time without retaining a second object graph.
+    // Later native updates may still mutate state while a previous save is in flight.
+    const contents = JSON.stringify({...snapshot, messages: state.messages, tools: state.tools});
+    record = {...snapshot};
     const history = file(snapshot.threadId);
     const key = roomKey(history);
     const write = async () => {
-      await atomicWrite(history, JSON.stringify(snapshot, null, 2));
+      await atomicWrite(history, contents);
       await saveMainSession(root, snapshot, {activityAt});
       pendingRollbackSaves.delete(key);
     };
@@ -1761,7 +1764,7 @@ export function createGeminiController({
               if (activeTurn && held !== proc && !beforePrompt && current.inFlight.size > 0 &&
                   typeof delta === 'string' && delta.trim()) {
                 activity.record();
-                changed();
+                changed('fields');
               }
               return;
             }
@@ -1790,7 +1793,7 @@ export function createGeminiController({
                 proc.wake.text += delta;
                 if (beforePrompt) proc.wake.streaming = true;
                 if (activeTurn) activity.record();
-                changed();
+                changed('messages');
                 return;
               }
               const target =
@@ -1801,7 +1804,7 @@ export function createGeminiController({
               if (!target) return;
               appendReply(target, delta);
               if (activeTurn) activity.record();
-              changed();
+              changed('messages');
               return;
             }
             if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {

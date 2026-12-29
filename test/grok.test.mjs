@@ -182,6 +182,41 @@ const commandCall = command => ({
   _meta: {'x.ai/tool': {name: 'run_terminal_command', label: 'Run Command'}}
 });
 
+test('ACP freezes messages and nested tool details when a save is queued', async () => {
+  const f = await fixture([]), c = f.controller;
+  try {
+    const options = {model: 'grok-4.7', effort: 'low'};
+    const {threadId} = await c.open(options);
+    const message = {id: 'm', role: 'user', text: '排入時'};
+    const tool = {id: 't', status: 'completed', details: {text: '原始內容'}};
+    c.state.messages.push(message);
+    c.state.tools.push(tool);
+    const expected = structuredClone({messages: [message], tools: [tool]});
+    // Model selection queues its save synchronously after setting effort.
+    Object.defineProperty(c.state, 'effort', {
+      configurable: true,
+      set(value) {
+        Object.defineProperty(this, 'effort', {value, writable: true});
+        queueMicrotask(() => {
+          message.text = '稍後';
+          tool.details.text = '改過';
+        });
+      }
+    });
+    await c.selectModel({...options, threadId});
+    assert.equal(message.text, '稍後');
+    const file = path.join(f.root, '.runtime/grok-sessions', threadId + '.json');
+    const saved = JSON.parse(await readFile(file, 'utf8'));
+    assert.deepEqual(saved.messages, expected.messages);
+    assert.deepEqual(saved.tools, expected.tools);
+    await c.open({...options, threadId});
+    assert.deepEqual(c.state.messages, expected.messages);
+    assert.deepEqual(c.state.tools, expected.tools);
+  } finally {
+    await c.close();
+  }
+});
+
 test('Grok relocation keeps a persisted room usable when its native session cannot load from another cwd', async () => {
   const f = await fixture([]), c = f.controller;
   try {

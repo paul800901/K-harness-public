@@ -17,11 +17,13 @@ test('selection toolbar reuses assistant-ui Root and does not wrap or hide messa
   const button = main.slice(start, end);
   assert.match(button, /<SelectionToolbarPrimitive\.Root/);
   assert.match(button, /aria-label="加入聊天"/);
-  assert.doesNotMatch(button, /ThreadPrimitive\.Messages/);
+  assert.doesNotMatch(button, /TranscriptRows|ThreadPrimitive\.(?:Messages|Unstable_MessageById)/);
+  const rows = readSourceSync(new URL('../frontend/transcript-rows.jsx', import.meta.url));
+  assert.match(rows, /<ThreadPrimitive\.Unstable_MessageById messageId=\{id\}/);
   assert.match(
     main,
     // The phone app (NATIVE_QUOTE_MENU) skips the web toolbar, hence the optional `)}`.
-    /<AddResponseSelectionButton[^>]*\/>\)?\}?<div className="viewport-region"><ThreadPrimitive\.Viewport[\s\S]*?<ThreadPrimitive\.Messages/
+    /<AddResponseSelectionButton[^>]*\/>\)?\}?<div className="viewport-region"><ThreadPrimitive\.Viewport[\s\S]*?<TranscriptRows/
   );
 });
 

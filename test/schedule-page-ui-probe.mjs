@@ -159,9 +159,20 @@ ${'這段只用來撐出捲動高度。'.repeat(8)}`
   await page.locator('button[title="切換工具與成果面板"]').click();
   await page.locator('.app:not(.inspector-hidden)').waitFor();
   const viewport = page.locator('main .viewport');
-  await viewport.evaluate(n => (n.scrollTop = 300));
-  await page.waitForTimeout(100);
-  const readingAt = await viewport.evaluate(n => n.scrollTop);
+  // Let the new width settle before leaving the newest message.
+  const readAt = async top => {
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+    await viewport.evaluate((n, y) => { n.scrollTop = y; }, top);
+    await page.waitForFunction(y => {
+      const n = document.querySelector('main .viewport');
+      return Math.abs(n.scrollTop - y) < 2 && [...n.querySelectorAll('[data-row]')].some(row => {
+        const r = row.getBoundingClientRect(), v = n.getBoundingClientRect();
+        return r.bottom > v.top && r.top < v.bottom;
+      });
+    }, top);
+    return viewport.evaluate(n => n.scrollTop);
+  };
+  const readingAt = await readAt(300);
 
   // 2. Click schedule button to show schedule page in main area (not a dialog)
   await scheduleBtn.click();
@@ -237,9 +248,56 @@ ${'這段只用來撐出捲動高度。'.repeat(8)}`
     'Sidebar schedule button should lose selected class after returning to chat'
   );
 
+  // A temporary change of width also used to reset the estimated space above the middle of a long chat.
+  const middle = await readAt(4000);
+  const readingPoint = () => viewport.evaluate(n => {
+    const {top, bottom} = n.getBoundingClientRect();
+    const first = [...n.querySelectorAll('[data-row]')].find(row => {
+      const r = row.getBoundingClientRect();
+      return r.bottom > top && r.top < bottom;
+    });
+    if (!first) return null;
+    return {id: first.dataset.row, offset: first.getBoundingClientRect().top - top};
+  });
+  const before = await readingPoint();
+  assert(before);
+  const column = page.locator('.transcript-rows');
+  const width = await column.evaluate(n => n.clientWidth);
+  await scheduleBtn.click();
+  await schedulePage.waitFor({state: 'visible'});
+  assert.equal(await column.evaluate(n => n.clientWidth), width, 'the covered messages must not rewrap');
+  for (let i = 0; i < 3; i++) {
+    state.messages.push({id: 'next' + i, role: i === 1 ? 'user' : 'assistant', text: i === 2 ? '背景更新' : '新訊息'.repeat(50)});
+    await page.evaluate(state => {
+      window.testStream.onmessage({data: JSON.stringify({type: 'snapshot', state})});
+    }, state);
+    await page.locator('[data-row="next' + i + '"]').waitFor({state: 'attached'});
+  }
+  await firstItemHeader.click();
+  await openRoomBtn.click();
+  await schedulePage.waitFor({state: 'detached'});
+  await page.locator('.app:not(.inspector-hidden)').waitFor();
+  await page.waitForTimeout(100);
+  assert(Math.abs((await viewport.evaluate(n => n.scrollTop)) - middle) < 2, 'middle reading position must survive');
+
+  const after = await readingPoint();
+  assert(after && after.id === before.id && Math.abs(after.offset - before.offset) < 2, 'same text must stay in view');
+
   // 8. Mobile scenario (e.g. 390px width), starting like a phone: the side panel closed.
   await page.locator('button[title="切換工具與成果面板"]').click();
   await page.locator('.app.inspector-hidden').waitFor();
+  await scheduleBtn.click();
+  await schedulePage.waitFor({state: 'visible'});
+  await page.setViewportSize({width: 908, height: 580});
+  await firstItemHeader.click();
+  await openRoomBtn.click();
+  await schedulePage.waitFor({state: 'detached'});
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+  assert(await readingPoint(), 'resized chat must show messages before scrolling');
+  await viewport.evaluate(n => { n.scrollTop = n.scrollHeight; });
+  await page.getByText('背景更新', {exact: true}).first().waitFor();
+  await viewport.evaluate(n => { n.scrollTop = 0; });
+  await page.locator('[data-row="m0"]').waitFor();
   await page.setViewportSize({width: 390, height: 844});
   await page.waitForTimeout(100);
 

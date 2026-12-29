@@ -6,6 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {startDesktop} from '../src/desktop-server.mjs';
 import {createStateStream, applyStateEvent} from '../shared/state-stream.mjs';
+import {remoteStateEvent} from '../shared/remote-state.mjs';
 import {scratchBase} from './scratch.mjs';
 import {pathToFileURL} from 'node:url';
 
@@ -53,6 +54,87 @@ test('background revisions skip selected history while source revisions preserve
   state.messages[0].text += ' fallback';
   client = applyStateEvent(client, stream.update(state));
   assert.deepEqual(client, state);
+});
+
+test('desktop defers settled records, keeps live output, and skips unchanged tools during text updates', () => {
+  const stream = createStateStream({deferDetails: true});
+  let reads = 0;
+  const tool = {
+    id: 't', status: 'running', output: 'live',
+    get details() { reads++; return {input: 'payload'}; }
+  };
+  const state = stateWith([{id: 'm', text: 'first'}], [tool]);
+  state.turnDiffs = [{turnId: 'turn', diff: 'a'.repeat(100000)}];
+  let version = {messages: {}, tools: {}, toolMetadata: {}};
+  let client = applyStateEvent(null, stream.snapshot(state, version));
+  assert.equal(client.tools[0].output, 'live');
+  assert.equal(client.turnDiffs[0].diff, undefined);
+  const initial = client.turnDiffs[0].version;
+  reads = 0;
+  state.messages[0].text += ' delta';
+  version = {...version, messages: {}};
+  client = applyStateEvent(client, stream.update(state, version));
+  assert.equal(reads, 0);
+  assert.equal(client.messages[0].text, 'first delta');
+  tool.output += ' line';
+  version = {...version, tools: {}};
+  client = applyStateEvent(client, stream.update(state, version));
+  assert.equal(client.tools[0].output, 'live line');
+  assert.equal(reads, 0, 'an output-only change must not reserialize tool metadata');
+  tool.status = 'completed';
+  tool.patchChanges = [{diff: 'private patch'}];
+  state.turnDiffs[0].diff = 'b'.repeat(100000);
+  const update = stream.update(state, {});
+  assert(JSON.stringify(update).length < 1000);
+  client = applyStateEvent(client, update);
+  assert.notEqual(client.turnDiffs[0].version, initial);
+  assert.deepEqual(client.tools[0], {id: 't', status: 'completed', detailsDeferred: true, hasPatchChanges: true});
+  assert.equal(tool.output, 'live line');
+  assert.deepEqual(client, stream.snapshot(state, {}).state);
+  tool.status = 'running';
+  tool.output = 'next';
+  client = applyStateEvent(client, stream.update(state, {}));
+  assert.equal(client.tools[0].output, 'next');
+  assert.deepEqual(client, stream.snapshot(state, {}).state);
+});
+
+test('desktop and phone preserve patch availability without sending the patch twice', () => {
+  const stream = createStateStream({deferDetails: true});
+  const tool = {id: 't', status: 'completed', patchChanges: [{diff: 'sensitive'}]};
+  const state = stateWith([], [tool]);
+  const phone = event => JSON.parse(JSON.stringify(remoteStateEvent(event)));
+  let view = applyStateEvent(null, phone(stream.snapshot(state)));
+  assert.equal(view.tools[0].hasPatchChanges, true);
+  assert.equal(view.tools[0].patchChanges, undefined);
+  tool.status = 'failed';
+  state.tools.push({...tool, id: 't2'});
+  view = applyStateEvent(view, phone(stream.update(state)));
+  assert.deepEqual(view.tools.map(t => t.hasPatchChanges), [true, true]);
+  assert(!JSON.stringify(view).includes('sensitive'));
+});
+
+test('room switch uses fresh JSON records directly and never mutates them during later deltas', () => {
+  const stream = createStateStream({deferDetails: true});
+  const token = {messages: {}, tools: {}, toolMetadata: {}};
+  const state = {...stateWith([{id: 'm', text: 'old'}]), threadId: 'a'};
+  const wire = e => JSON.parse(JSON.stringify(e));
+  const previous = applyStateEvent(null, wire(stream.snapshot(state, token)));
+  state.threadId = 'b';
+  state.messages = [{id: 'b', text: 'new'}];
+  state.tools = [{id: 't', output: 'live', status: 'running'}];
+  const event = wire(stream.update(state, token));
+  const display = applyStateEvent(previous, event);
+  const first = event.changes.messages.upsert[0].message;
+  assert.equal(display.messages[0], first);
+  assert.equal(display.tools[0], event.changes.tools.upsert[0].tool);
+  state.messages[0].text += ' text';
+  state.tools[0].output += ' output';
+  const next = applyStateEvent(display, wire(stream.update(state)));
+  assert.equal(next.messages[0].text, 'new text');
+  assert.equal(next.tools[0].output, 'live output');
+  assert.equal(first.text, 'new');
+  assert.equal(display.tools[0].output, 'live');
+  assert.equal(previous.messages[0].text, 'old');
 });
 
 test('snapshots on connect/reconnect resynchronize state', () => {
@@ -153,7 +235,7 @@ test('a second SSE client receives a snapshot only after pending changes reach t
     port: 0,
     controllerFactory: ({onChange}) => {
       notify = onChange;
-      return {state, close: async () => {}};
+      return {state, historyVersion: {}, close: async () => {}};
     }
   });
   const streams = [];
@@ -198,6 +280,14 @@ test('a second SSE client receives a snapshot only after pending changes reach t
       patch
     );
     assert.equal(restored.messages[0].text, 'before after');
+    // A silent in-place edit must reach both existing views before a new baseline is captured.
+    state.messages[0].text += '!';
+    const third = await connect();
+    const latest = await third.read();
+    for (const [view, previous] of [[first, restored], [second, snapshot.state]]) {
+      const delta = await view.read();
+      assert.equal(applyStateEvent(previous, delta).messages[0].text, latest.state.messages[0].text);
+    }
   } finally {
     for (const reader of streams) await reader.cancel().catch(() => {});
     await app.close();

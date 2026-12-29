@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {api, readSidebarOrder, readSidebarPreference, remoteClient} from './app-common.jsx';
 import {completeProjectOrder, completeSessionOrder} from './project-groups.mjs';
 
@@ -16,8 +16,11 @@ export function useSidebarPreferences(state, sessions, projects, onError) {
     appended = useRef('');
   const shared = state.sidebarPreferences;
   const value = shared ?? legacy;
-  const order = completeSessionOrder(value.order, sessions);
-  const projectOrder = completeProjectOrder(value.projectOrder ?? [], projects);
+  const order = useMemo(() => completeSessionOrder(value.order, sessions), [value.order, sessions]);
+  const projectOrder = useMemo(
+    () => completeProjectOrder(value.projectOrder ?? [], projects),
+    [value.projectOrder, projects]
+  );
   useEffect(() => {
     if (state.sidebarPreferencesError) onError(state.sidebarPreferencesError);
   }, [state.sidebarPreferencesError]);

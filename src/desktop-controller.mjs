@@ -378,14 +378,14 @@ export function createDesktopController({
     terminalRead = 0,
     nativeCompletionVersion = 0,
     lastCompletedTurnId;
-  const changed = () => {
+  const changed = scope => {
     state.completionPending =
       settlingWorkers > 0 ||
       flashQueue.size > 0 ||
       flashNotifying ||
       [...nativeTerminals.values()].some(terminal => !terminal.unconfirmed) ||
       state.goalPending === true;
-    onChange(state);
+    onChange(state, scope);
   };
   const persistFlashNotifications = async () => {
     if (!state.threadId) return;
@@ -754,7 +754,7 @@ export function createDesktopController({
         const removed = state.reasoning.splice(0, state.reasoning.length - 200);
         for (const old of removed) reasoningParts.delete(old.id);
       }
-      changed();
+      changed('fields');
       return;
     }
     if (e.method === 'turn/diff/updated') {
@@ -762,7 +762,7 @@ export function createDesktopController({
       if (prior) prior.diff = p.diff;
       else state.turnDiffs.push({turnId: p.turnId, diff: p.diff});
       if (state.turnDiffs.length > 100) state.turnDiffs.splice(0, state.turnDiffs.length - 100);
-      changed();
+      changed('fields');
       return;
     }
     if (e.method === 'item/fileChange/patchUpdated') {
@@ -785,7 +785,7 @@ export function createDesktopController({
           turnId: p.turnId,
           groupId: turnGroupId(p.turnId)
         });
-      changed();
+      changed('tools');
       return;
     }
     if (e.method === 'thread/goal/updated') {
@@ -1181,7 +1181,8 @@ export function createDesktopController({
         });
       void usage();
     }
-    changed();
+    changed(e.method === 'item/agentMessage/delta' ? 'messages' :
+      e.method === 'item/commandExecution/outputDelta' ? 'output' : undefined);
   }
   async function usage(force = false) {
     if (selfHosted) return state.usage;

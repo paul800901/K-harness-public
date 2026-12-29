@@ -1,3 +1,5 @@
+import {deferTool, desktopTool} from './remote-state.mjs';
+
 const clone = value => structuredClone(value);
 const jsonEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -32,7 +34,9 @@ function buildCollection(previous, current, key) {
     const old = prefix ? previous[i] : oldItems.get(item.id);
     const payloadKey = key === 'text' ? 'message' : 'tool';
     if (!old) {
-      upsert.push({id: item.id, op: 'set', [payloadKey]: {id: item.id, ...JSON.parse(item.rest), [key]: item.value}});
+      const record = JSON.parse(item.rest);
+      if (!record.detailsDeferred) record[key] = item.value;
+      upsert.push({id: item.id, op: 'set', [payloadKey]: record});
       continue;
     }
     if (old.value !== item.value) {
@@ -56,38 +60,68 @@ function buildCollection(previous, current, key) {
  * message/output string, and serialized metadata; bulky message
  * text and tool output are never repeatedly JSON-serialized.
  */
-export function createStateStream() {
+export function createStateStream({deferDetails = false} = {}) {
   let revision = 0;
   let baseline = null;
   let baselineVersion;
-  const split = (state, reuseHistory = false) => {
-    const {messages = [], tools = [], ...fields} = state;
-    return {
-      fields: clone(fields),
-      messages: reuseHistory ? baseline.messages : signatures(messages, 'text'),
-      tools: reuseHistory ? baseline.tools : signatures(tools, 'output')
-    };
+  // Keep only references to the previous immutable strings, never a clone of the diffs.
+  // An open record can then refresh even when a replacement has exactly the same length.
+  let diffs = new Map(), diffVersion = 0;
+  const fieldsForScreen = fields => {
+    if (deferDetails) {
+      const next = new Map();
+      if (fields.turnDiffs) fields.turnDiffs = fields.turnDiffs.map(({turnId, diff}) => {
+        const prior = diffs.get(turnId);
+        const version = prior && prior.diff === diff ? prior.version : ++diffVersion;
+        next.set(turnId, {diff, version});
+        return {turnId, diffDeferred: true, version};
+      });
+      diffs = next;
+    }
+    return clone(fields);
   };
-  const snapshot = (state, historyVersion) => {
-    const captured = split(state);
-    baseline = captured;
+  const toolsForScreen = tools => deferDetails ? tools.map(desktopTool) : tools;
+  const snapshot = ({messages = [], tools = [], ...fields}, historyVersion) => {
+    const visibleTools = toolsForScreen(tools);
+    baseline = {
+      fields: fieldsForScreen(fields),
+      messages: signatures(messages, 'text'),
+      tools: signatures(visibleTools, 'output')
+    };
     baselineVersion = historyVersion;
     return {
       type: 'snapshot',
       revision,
-      state: {...captured.fields, messages: clone(state.messages ?? []), tools: clone(state.tools ?? [])}
+      state: {...baseline.fields, messages: clone(messages), tools: clone(visibleTools)}
     };
   };
   const update = (state, historyVersion) => {
     if (!baseline) return snapshot(state, historyVersion);
-    const reuseHistory = historyVersion !== undefined && historyVersion === baselineVersion;
-    const current = split(state, reuseHistory);
+    const {messages = [], tools = [], ...fields} = state;
+    const current = {...baseline, fields: fieldsForScreen(fields)};
     const changes = {};
-    const messageChanges = reuseHistory ? {remove: []} : buildCollection(baseline.messages, current.messages, 'text');
-    const toolChanges = reuseHistory ? {remove: []} : buildCollection(baseline.tools, current.tools, 'output');
-    if (messageChanges.remove.length || messageChanges.upsert?.length || messageChanges.order)
-      changes.messages = messageChanges;
-    if (toolChanges.remove.length || toolChanges.upsert?.length || toolChanges.order) changes.tools = toolChanges;
+    // A controller without a change hint may have mutated either collection in place.
+    const unchanged = name => fields.threadId === baseline.fields.threadId && historyVersion !== undefined && (
+      historyVersion === baselineVersion ||
+      (historyVersion?.[name] !== undefined && historyVersion[name] === baselineVersion?.[name])
+    );
+    for (const name of ['messages', 'tools']) {
+      if (unchanged(name)) continue;
+      const key = name === 'messages' ? 'text' : 'output';
+      if (name === 'messages') current.messages = signatures(messages, key);
+      else if (unchanged('toolMetadata') && tools.length === baseline.tools.length &&
+               tools.every((tool, i) => tool.id === baseline.tools[i].id)) {
+        // Only command output moved. Keep the metadata strings of thousands of older records.
+        current.tools = tools.map((tool, i) => {
+          const old = baseline.tools[i];
+          if (deferDetails && deferTool(tool)) return old;
+          const value = typeof tool.output === 'string' ? tool.output : '';
+          return old.value === value ? old : {...old, value};
+        });
+      } else current.tools = signatures(toolsForScreen(tools), key);
+      const delta = buildCollection(baseline[name], current[name], key);
+      if (delta.remove.length || delta.upsert?.length || delta.order) changes[name] = delta;
+    }
     for (const key of new Set([...Object.keys(baseline.fields), ...Object.keys(current.fields)])) {
       if (
         !Object.hasOwn(baseline.fields, key) ||
@@ -107,14 +141,17 @@ export function createStateStream() {
   return {snapshot, update};
 }
 
+// EventSource hands us a freshly parsed JSON value. Treat both the event and the
+// previous render as immutable; copy only the arrays and records we edit. In a
+// room switch the old per-record structuredClone duplicated the entire new room.
 export function applyStateEvent(previous, event) {
-  if (event?.type === 'snapshot') return clone(event.state);
+  if (event?.type === 'snapshot') return event.state;
   if (event?.type !== 'patch' || !previous) return previous;
   const next = {...previous};
   const changes = event.changes ?? {};
   for (const [key, value] of Object.entries(changes)) {
     if (key === 'messages' || key === 'tools') continue;
-    next[key] = clone(value);
+    next[key] = value;
   }
   for (const collection of ['messages', 'tools']) {
     const delta = changes[collection];
@@ -131,8 +168,8 @@ export function applyStateEvent(previous, event) {
       if (op.op === 'set' && op[payloadKey]) {
         if (index < 0) {
           indexes?.set(op.id, values.length);
-          values.push(clone(op[payloadKey]));
-        } else values[index] = clone(op[payloadKey]);
+          values.push(op[payloadKey]);
+        } else values[index] = op[payloadKey];
       } else if (op.op === 'append' && index >= 0) {
         const field = collection === 'messages' ? 'text' : 'output';
         values[index] = {...values[index], [field]: (values[index][field] ?? '') + op[field]};
@@ -142,7 +179,7 @@ export function applyStateEvent(previous, event) {
         const fieldValues = op[payloadKey] ?? {};
         if (index < 0) continue;
         const field = collection === 'messages' ? 'text' : 'output';
-        values[index] = {...fieldValues, [field]: values[index][field]};
+        values[index] = fieldValues.detailsDeferred ? fieldValues : {...fieldValues, [field]: values[index][field]};
       } else if (op.op === 'set' && !op[payloadKey]) {
         const field = collection === 'messages' ? 'text' : 'output';
         if (index >= 0) values[index] = {...values[index], [field]: op[field]};

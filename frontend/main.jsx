@@ -88,7 +88,8 @@ import {
   sortSessions
 } from './project-groups.mjs';
 import {applyAppearance, readAppearance, saveAppearance, readTheme, saveTheme} from './appearance.mjs';
-import {groupConversationMessages} from '../shared/conversation-groups.mjs';
+import {createTranscriptIndex} from './transcript-window.mjs';
+import {TranscriptRows, useTranscriptWindow} from './transcript-rows.jsx';
 import {applyStateEvent} from '../shared/state-stream.mjs';
 import {connectState, remoteLoginRequired} from './state-connection.mjs';
 import {sameChatState} from './chat-state.mjs';
@@ -108,8 +109,7 @@ import {
   AttachmentLabel,
   WorkProgress,
   useTouchSelectionGuard,
-  isImageAttachment,
-  messageComponents
+  isImageAttachment
 } from './chat-messages.jsx';
 import {
   AppContext,
@@ -153,6 +153,7 @@ const NATIVE_QUOTE_MENU = Boolean(window.KApp?.nativeQuoteMenu?.());
 
 const ChatView = React.memo(function ChatView({
   mobile,
+  covered,
   onOptions,
   state,
   uploads,
@@ -189,7 +190,7 @@ const ChatView = React.memo(function ChatView({
   // Notes alone may be sent only when the backend would hand them over now, not queue them.
   const notesOnly = state.roomNotes?.length && !state.busy && !state.queuedMessages?.length;
   const [discussionConfig, setDiscussionConfig] = useDiscussionConfig(threadId, state.discussion?.id);
-  const {models: discussionModels, setModels: discussionCatalog} = useContext(TranscriptContext);
+  const {models: discussionModels, setModels: discussionCatalog, index: transcriptIndex} = useContext(TranscriptContext);
   useEffect(() => {
     const target = event => {
       const data = event.detail;
@@ -291,7 +292,7 @@ const ChatView = React.memo(function ChatView({
       messageNode = element?.closest('[data-message-id]'),
       focusMessageNode = focusElement?.closest('[data-message-id]'),
       messageId = messageNode?.getAttribute('data-message-id'),
-      source = state.messages.find(item => item.id === messageId);
+      source = transcriptIndex.byId.get(messageId);
     if (
       !response ||
       !messageNode ||
@@ -363,6 +364,8 @@ const ChatView = React.memo(function ChatView({
     if (uploads.some(item => item.loading)) throw Error('附件仍在上傳，尚未送出；訊息與引用草稿已保留。');
     if (uploads.some(item => item.failed)) throw Error('有附件上傳失敗，請按「重試」或移除後再送出；草稿已保留。');
     if (quoteSendLock.current) return;
+    // Sending is the human's own move to the newest message; a turn that starts by itself does not scroll.
+    if (!state.busy) transcriptColumn.current?.toEnd();
     const text = formatResponseAnnotations(raw, quotes),
       payload = {
         threadId,
@@ -449,9 +452,12 @@ const ChatView = React.memo(function ChatView({
   };
   const isDisabled = !online || !state.threadId || ['connecting', 'offline', 'error'].includes(state.status),
     isSendDisabled = blocked || uploads.some(a => a.loading) || state.status === 'uncertain';
+  // The library converts and tracks every message it is given, so it gets those near the reading position.
+  const transcriptColumn = useRef(null),
+    transcriptList = useTranscriptWindow(transcriptIndex, activeQuote?.sourceMessageId);
   const adapter = useMemo(
     () => ({
-      messages: state.messages ?? [],
+      messages: transcriptList.messages,
       isRunning: !!state.busy,
       isDisabled,
       isSendDisabled,
@@ -465,7 +471,7 @@ const ChatView = React.memo(function ChatView({
         ),
       onCancel: () => callbacks.current.cancel()
     }),
-    [state.messages, state.busy, isDisabled, isSendDisabled]
+    [transcriptList.messages, state.busy, isDisabled, isSendDisabled]
   );
   const runtime = useExternalStoreRuntime(adapter);
   const replaceDraft = text => {
@@ -592,7 +598,7 @@ const ChatView = React.memo(function ChatView({
             <AddResponseSelectionButton onAdd={addSelectedResponseQuote} disabled={quoteDisabled} />
           )}
           <div className="viewport-region">
-            <ThreadPrimitive.Viewport className="viewport">
+            <ThreadPrimitive.Viewport className="viewport" scrollToBottomOnRunStart={false}>
               <div className="message-column">
                 {state.connectionOpening && !state.messages?.length ? (
                   <div className="history-skeleton" role="status" aria-label="正在載入對話內容">
@@ -626,7 +632,7 @@ const ChatView = React.memo(function ChatView({
                     </div>
                   )
                 )}
-                <ThreadPrimitive.Messages components={messageComponents} />
+                <TranscriptRows list={transcriptList} columnRef={transcriptColumn} covered={covered} />
                 {state.threadId && !state.connectionOpening && (
                   <WorkStatus
                     state={state}
@@ -907,25 +913,23 @@ const ChatView = React.memo(function ChatView({
                       <input type="file" ref={cameraInput} accept="image/*" capture="environment" hidden onChange={pickFiles} />
                       <input type="file" ref={videoInput} accept="video/*" capture="environment" hidden onChange={pickFiles} />
                       <input type="file" ref={photoInput} accept={videoRoom ? 'image/*,video/*' : 'image/*'} multiple hidden onChange={pickFiles} />
-                      {mobile && (
-                        <button
-                          type="button"
-                          className="mobile-composer-options"
-                          aria-label="對話設定"
-                          title={modelSummary}
-                          disabled={!state.threadId || blocked}
-                          onClick={onOptions}
-                        >
-                          <span>
-                            <span className="mobile-model-name">{modelButtonLabel}</span>
-                            {effortLabel && <span className="mobile-model-effort">推理：{effortLabel}</span>}
-                          </span>
-                          <SlidersHorizontal size={16} />
-                          {/danger-full-access|bypassPermissions/.test(effectiveAccessMode) && (
-                            <ShieldCheck size={15} className="mobile-access-warning" aria-label="完整存取權" />
-                          )}
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="mobile-composer-options"
+                        aria-label="對話設定"
+                        title={modelSummary}
+                        disabled={!state.threadId || blocked}
+                        onClick={onOptions}
+                      >
+                        <span>
+                          <span className="mobile-model-name">{modelButtonLabel}</span>
+                          {effortLabel && <span className="mobile-model-effort">推理：{effortLabel}</span>}
+                        </span>
+                        <SlidersHorizontal size={16} />
+                        {/danger-full-access|bypassPermissions/.test(effectiveAccessMode) && (
+                          <ShieldCheck size={15} className="mobile-access-warning" aria-label="完整存取權" />
+                        )}
+                      </button>
                       <button
                         type="button"
                         className="composer-model"
@@ -1246,15 +1250,10 @@ function App() {
     api(state.threadId ? `models?threadId=${encodeURIComponent(state.threadId)}` : 'models');
   const chooseComponents = () => setModal({type: 'components', firstRun: receivedState.components === null});
   const roomComponent = state.threadId && !state.connectionOpening ? roomComponentOf(state, enabled) : null;
-  const groups = useMemo(() => {
-    const list = groupConversationMessages(state.messages);
-    return new Map(list.flatMap(group => group.messages.map(message => [message.id, group])));
-  }, [state.messages]);
+  const transcriptIndex = useMemo(createTranscriptIndex, [state.threadId]);
+  transcriptIndex.update(state);
+  const {latestConclusionId} = transcriptIndex;
   useCompletionAttention(state, {online, covered: !!modal || !!state.connectionOpening || page !== 'chat', api});
-  const lastAssistantId = useMemo(
-    () => [...(state.messages ?? [])].reverse().find(message => message.role === 'assistant')?.id,
-    [state.messages]
-  );
   const workspaceDisplayName = path =>
     projects.find(project => sameWorkspace(project.path, path))?.name ?? workspaceName(path);
   const [permissionConfirmed, setPermissionConfirmed] = useState(false);
@@ -1341,7 +1340,7 @@ function App() {
   }, [state.threadId, state.status, hasBrowserPanel, mobile]);
   // The schedule page hides the panel without changing this chat's saved choice; coming back restores it,
   // so the chat returns at the same width and reading position.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (page === 'chat') setInspector(panelByThread.current.get(state.threadId ?? '') ?? false);
   }, [page]);
   const chooseInspector = open => {
@@ -1387,40 +1386,27 @@ function App() {
       return {...previous, [threadId]: next};
     });
   };
-  const resizePanelAt = clientX => {
+  // Report the actual width (including grid constraints) only when the panel changes size.
+  useLayoutEffect(() => {
+    if (!inspector) return;
+    const panel = inspectorRef.current, grip = appRef.current.querySelector('.panel-resizer');
+    const observer = new ResizeObserver(([entry]) => {
+      grip.setAttribute('aria-valuenow', Math.round(entry.borderBoxSize[0].inlineSize));
+    });
+    observer.observe(panel, {box: 'border-box'});
+    return () => observer.disconnect();
+  }, [inspector]);
+  // Pointer coordinates are scaled. Grid tracks, keyboard steps and stored widths are CSS pixels.
+  const resizePanel = (clientX, delta = 0) => {
     const app = appRef.current;
-    if (!app) return;
-    const rect = app.getBoundingClientRect(),
-      sidebarWidth = sidebar ? (app.querySelector('.sidebar')?.getBoundingClientRect().width ?? 0) : 0;
-    const maximum = Math.max(360, rect.width - sidebarWidth - 420 - 42),
-      width = Math.max(360, Math.min(maximum, rect.right - clientX - 10));
-    setPanelWidth(width);
+    if (!app || !inspectorRef.current) return;
+    const rect = app.getBoundingClientRect();
+    const width = clientX == null
+      ? inspectorRef.current.offsetWidth + delta
+      : (rect.right - clientX) * app.offsetWidth / rect.width - 12;
+    const maximum = app.clientWidth - app.querySelector('.sidebar').offsetWidth - 462;
+    setPanelWidth(Math.max(360, Math.min(width, maximum)));
   };
-  const resizePanelBy = delta => {
-    const rect = appRef.current?.getBoundingClientRect(),
-      sidebarWidth = sidebar ? (appRef.current?.querySelector('.sidebar')?.getBoundingClientRect().width ?? 0) : 0,
-      maximum = Math.max(360, (rect?.width ?? 1200) - sidebarWidth - 462),
-      width = inspectorRef.current?.getBoundingClientRect().width ?? Math.round(maximum / 2);
-    setPanelWidth(Math.max(360, Math.min(maximum, width + delta)));
-  };
-  useEffect(() => {
-    if (panelWidth === null) return;
-    const app = appRef.current;
-    if (!app) return;
-    const clamp = () => {
-      const rect = app.getBoundingClientRect(),
-        sidebarWidth = sidebar ? (app.querySelector('.sidebar')?.getBoundingClientRect().width ?? 0) : 0,
-        maximum = Math.max(360, rect.width - sidebarWidth - 462);
-      setPanelWidth(current => (current === null ? null : Math.min(current, maximum)));
-    };
-    const observer = new ResizeObserver(clamp);
-    observer.observe(app);
-    window.addEventListener('resize', clamp);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener('resize', clamp);
-    };
-  }, [panelWidth, sidebar]);
   // Overlapping refreshes can finish out of order; only the latest may update the sidebar, so an older
   // listing never brings back a room that was just archived or renamed.
   const refreshSequence = useRef(0);
@@ -1820,11 +1806,6 @@ function App() {
     }
     setModal({type: 'new', path: selected.path});
   };
-  const latestConclusionId = useMemo(
-    () =>
-      [...(state.messages ?? [])].reverse().find(message => groups.get(message.id)?.conclusion?.id === message.id)?.id,
-    [state.messages, groups]
-  );
   const startBranch = useCallback(
     message => {
       if (state.connectionOpening) return;
@@ -1992,32 +1973,6 @@ function App() {
     mobile,
     openRoundtable
   ]);
-  const messageIndex = useMemo(
-    () => new Map((state.messages ?? []).map(message => [message.id, message])),
-    [state.messages]
-  );
-  const userTurnIndex = useMemo(() => {
-    const index = new Map();
-    for (const message of state.messages ?? [])
-      if (message.role === 'user' && !index.has(message.turnId)) index.set(message.turnId, message);
-    return index;
-  }, [state.messages]);
-  // Which main model wrote each reply, replayed from the recorded switches. Claude keeps no switch record,
-  // so its replies stay without a model here and show only the provider. A branch does not carry the
-  // source room's switches and the view has no fork boundary, so its replies get a model only after a
-  // switch recorded in the branch itself; earlier ones, inherited or not, show only the provider.
-  const replyModels = useMemo(() => {
-    const index = new Map(),
-      changes = state.modelChanges ?? [];
-    let model = state.parentThreadId ? null : (changes[0]?.fromModel ?? state.lastUsedModel ?? null);
-    for (const message of state.messages ?? []) {
-      const change =
-        message.role === 'user' && changes.find(c => c.turnId === message.turnId || c.turnId === message.id);
-      if (change) model = change.toModel;
-      else if (message.role === 'assistant' && model) index.set(message.id, model);
-    }
-    return index;
-  }, [state.messages, state.modelChanges, state.lastUsedModel, state.parentThreadId]);
   // Only transcript inputs invalidate message consumers; background-room activity,
   // quota refresh, draft typing and sidebar updates are not transcript changes.
   const transcriptState = useMemo(
@@ -2048,9 +2003,30 @@ function App() {
       state.discussion
     ]
   );
-  const transcript = useMemo(
+  // What finished messages read. Histories are looked up when drawn, so a new word elsewhere is no change.
+  const settled = useMemo(
     () => ({
-      state: transcriptState,
+      state: {
+        get messages() {
+          return transcriptIndex.messages;
+        },
+        get tools() {
+          return stateRef.current.tools;
+        },
+        get reasoning() {
+          return stateRef.current.reasoning;
+        },
+        get discussion() {
+          return stateRef.current.discussion;
+        },
+        busy: state.busy,
+        threadId: state.threadId,
+        connectionOpening: state.connectionOpening,
+        modelChanges: state.modelChanges,
+        model: state.model,
+        modelDisplayName: state.modelDisplayName,
+        capabilities: state.capabilities
+      },
       upload,
       preview,
       revealFile,
@@ -2058,26 +2034,41 @@ function App() {
       models,
       setModels,
       branch: startBranch,
-      groups,
-      messageIndex,
-      userTurnIndex,
-      replyModels,
+      groups: transcriptIndex.groups,
+      messageIndex: transcriptIndex.byId,
+      userTurnIndex: transcriptIndex.userTurns,
+      replyModels: transcriptIndex.replyModels,
       openRoundtable
     }),
     [
-      transcriptState,
+      state.busy,
+      state.threadId,
+      state.connectionOpening,
+      state.modelChanges,
+      state.lastUsedModel,
+      state.parentThreadId,
+      state.model,
+      state.modelDisplayName,
+      state.capabilities,
+      transcriptIndex,
       upload,
       preview,
       revealFile,
       modelName,
       models,
       startBranch,
-      groups,
-      messageIndex,
-      userTurnIndex,
-      replyModels,
       openRoundtable
     ]
+  );
+  const transcript = useMemo(
+    () => ({...settled, settled, index: transcriptIndex, state: transcriptState}),
+    [settled, transcriptState, transcriptIndex]
+  );
+  // Keep dictation setup changes visible without redrawing dialogs for every streamed word.
+  const {gptDictation, gptVoiceAvailable, dictationConfigured} = state;
+  const appContext = useMemo(
+    () => ({state: {gptDictation, gptVoiceAvailable, dictationConfigured}, error}),
+    [gptDictation, gptVoiceAvailable, dictationConfigured, error]
   );
   // A native error already shown in the conversation is not repeated as a top alert.
   const hasInlineError =
@@ -2095,13 +2086,11 @@ function App() {
   return (
     <ComponentContext.Provider value={enabled}>
     <TranscriptContext.Provider value={transcript}>
-      <AppContext.Provider
-        value={{state, preview, modelName, models, setModels, error, branch: startBranch, groups, lastAssistantId}}
-      >
+      <AppContext.Provider value={appContext}>
         <div
           ref={appRef}
           className={`app ${sidebar ? '' : 'sidebar-hidden'} ${inspector ? '' : 'inspector-hidden'} ${panel.startsWith('browser:') ? 'browser-panel-active' : ''}`}
-          style={panelWidth ? {'--inspector-width': `${panelWidth}px`} : undefined}
+          style={panelWidth ? {'--inspector-width': `min(${panelWidth}px, 100% - var(--sidebar-width) - 446px)`} : undefined}
         >
           {mobile && (sidebar || inspector) && (
             <button
@@ -2226,16 +2215,7 @@ function App() {
                 projectOrder
               }}
               openDisabled={!online}
-              conversationActivity={
-                state.conversationActivity ??
-                sessions.map(session => ({
-                  threadId: session.threadId,
-                  busy: session.busy,
-                  pendingQuestions: session.pendingQuestions,
-                  pendingWorkers: session.pendingWorkers,
-                  backgroundWork: session.backgroundWork
-                }))
-              }
+              conversationActivity={state.conversationActivity ?? undefined}
               layout={sidebarLayout}
               sort={sidebarSort}
               onOpen={open}
@@ -2479,6 +2459,7 @@ function App() {
             )}
             <Chat
               mobile={mobile}
+              covered={page !== 'chat'}
               onOptions={() => setModal({type: 'conversation-options', threadId: state.threadId})}
               online={online}
               connecting={connecting}
@@ -2511,15 +2492,14 @@ function App() {
               role="separator"
               aria-label="調整聊天與工作面板寬度"
               aria-orientation="vertical"
-              aria-valuenow={Math.round(panelWidth ?? inspectorRef.current?.getBoundingClientRect().width ?? 500)}
               tabIndex={0}
               onPointerDown={event => {
                 event.currentTarget.setPointerCapture(event.pointerId);
                 panelDragRef.current = true;
-                resizePanelAt(event.clientX);
+                resizePanel(event.clientX);
               }}
               onPointerMove={event => {
-                if (panelDragRef.current) resizePanelAt(event.clientX);
+                if (panelDragRef.current) resizePanel(event.clientX);
               }}
               onPointerUp={event => {
                 panelDragRef.current = false;
@@ -2532,7 +2512,7 @@ function App() {
               onKeyDown={event => {
                 if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
                   event.preventDefault();
-                  resizePanelBy(event.key === 'ArrowLeft' ? 24 : -24);
+                  resizePanel(null, event.key === 'ArrowLeft' ? 24 : -24);
                 }
               }}
             />

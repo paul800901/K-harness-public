@@ -52,9 +52,9 @@ export function createUnifiedController(options) {
     queue,
     hostRequest = null,
     stopEpoch = 0;
-  const changed = () => {
+  const changed = scope => {
     hostRequest?.check();
-    onChange();
+    onChange(undefined, scope);
     if (!changing) queue?.schedule();
   };
   const componentOf = model => {
@@ -75,8 +75,8 @@ export function createUnifiedController(options) {
   const codex = codexFactory({
     ...options,
     workerCatalog,
-    onChange() {
-      if (active === codex) changed();
+    onChange(_state, scope) {
+      if (active === codex) changed(scope);
     }
   });
   let claude, gemini, grok, deepseek;
@@ -91,8 +91,8 @@ export function createUnifiedController(options) {
         ...options,
         selfHosted: connection,
         workerCatalog,
-        onChange() {
-          if (active === controller) changed();
+        onChange(_state, scope) {
+          if (active === controller) changed(scope);
         }
       });
       gemma.set(slot, controller);
@@ -103,24 +103,24 @@ export function createUnifiedController(options) {
     (gemini ??= geminiFactory({
       ...options,
       workerCatalog,
-      onChange() {
-        if (active === gemini) changed();
+      onChange(_state, scope) {
+        if (active === gemini) changed(scope);
       }
     }));
   const getGrok = () =>
     (grok ??= grokFactory({
       ...options,
       workerCatalog,
-      onChange() {
-        if (active === grok) changed();
+      onChange(_state, scope) {
+        if (active === grok) changed(scope);
       }
     }));
   const getDeepSeek = () =>
     (deepseek ??= deepseekFactory({
       ...options,
       workerCatalog,
-      onChange() {
-        if (active === deepseek) changed();
+      onChange(_state, scope) {
+        if (active === deepseek) changed(scope);
       }
     }));
   active = codex;
@@ -225,8 +225,8 @@ export function createUnifiedController(options) {
       if (componentEnabled('claude')) claude ??= claudeFactory({
         ...options,
         workerCatalog,
-        onChange() {
-          changed();
+        onChange(_state, scope) {
+          changed(scope);
         }
       });
       await Promise.all([
@@ -256,8 +256,8 @@ export function createUnifiedController(options) {
           claude ??= claudeFactory({
             ...options,
             workerCatalog,
-            onChange() {
-              if (active === claude) changed();
+            onChange(_state, scope) {
+              if (active === claude) changed(scope);
             }
           });
           return await claude.metadata(data);
@@ -316,8 +316,8 @@ export function createUnifiedController(options) {
       if (listCore('claude')) claude ??= claudeFactory({
         ...options,
         workerCatalog,
-        onChange() {
-          if (active === claude) changed();
+        onChange(_state, scope) {
+          if (active === claude) changed(scope);
         }
       });
       const [gpt, anthropic, google, xai, dsh, ...selfHosted] = await Promise.allSettled([
@@ -383,8 +383,8 @@ export function createUnifiedController(options) {
           claude ??= claudeFactory({
             ...options,
             workerCatalog,
-            onChange() {
-              if (active === claude) changed();
+            onChange(_state, scope) {
+              if (active === claude) changed(scope);
             }
           });
         }
@@ -595,8 +595,8 @@ export function createUnifiedController(options) {
             claude ??= claudeFactory({
               ...options,
               workerCatalog,
-              onChange() {
-                if (active === claude) changed();
+              onChange(_state, scope) {
+                if (active === claude) changed(scope);
               }
             });
           const target =

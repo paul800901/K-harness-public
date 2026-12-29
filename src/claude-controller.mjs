@@ -352,10 +352,10 @@ export function createClaudeController({
     if (event.status !== 'waiting') scheduleWorkers();
     changed();
   };
-  const changed = () => {
+  const changed = scope => {
     state.completionPending = notifying || workerQueue.size > 0 || state.goalPending === true;
     try {
-      onChange(state);
+      onChange(state, scope);
     } catch {}
   };
   async function goalCommand(args = '') {
@@ -1488,7 +1488,7 @@ export function createClaudeController({
         notifySettled({threadId: state.threadId, turnId: settledTurnId, status: state.status}, host);
     }
     if (geminiHandoff?.status === 'ready') scheduleWorkers();
-    changed();
+    changed(message?.type === 'stream_event' ? 'messages' : undefined);
   }
 
   // A sub-worker's approval names its own bridge parentId and the dispatching worker.

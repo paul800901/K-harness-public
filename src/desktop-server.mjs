@@ -154,7 +154,7 @@ export async function startDesktop({
     clients = new Set(),
     remoteClients = new WeakSet(),
     stateListeners = new Set(),
-    stateStream = createStateStream();
+    stateStream = createStateStream({deferDetails: true});
   let scheduled;
   // Delivery of this one-use URL
   // belongs to the trusted launcher; there is deliberately no HTTP mint route.
@@ -310,14 +310,14 @@ export async function startDesktop({
       );
     }
   };
-  const publish = () => {
+  const publish = (resync = false) => {
     if (scheduled) {
       clearTimeout(scheduled);
       scheduled = null;
     }
     const state = publicState();
     for (const listener of stateListeners) listener(state);
-    broadcast(stateStream.update(state, controller.historyVersion));
+    if (clients.size) broadcast(stateStream.update(state, resync ? undefined : controller.historyVersion));
   };
   const controller = controllerFactory({
     componentEnabled,
@@ -584,7 +584,7 @@ export async function startDesktop({
         // The snapshot below resets the shared diff baseline. Always flush pending differences to existing
         // screens first: a change made in place but not yet announced (no timer scheduled) would otherwise
         // be folded into the new baseline and never reach them.
-        publish();
+        publish(true);
         res.writeHead(200, {'Content-Type': 'text/event-stream', 'Connection': 'keep-alive'});
         const snapshot = stateStream.snapshot(publicState(), controller.historyVersion);
         res.write(`data: ${JSON.stringify(isRemote ? remoteStateEvent(snapshot) : snapshot)}\n\n`);

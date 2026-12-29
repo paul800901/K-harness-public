@@ -220,6 +220,16 @@ export function createConversationController({
   };
   const discussions = new Map();
   const historyVersions = new WeakMap();
+  // A change can arrive between two coalesced publishes. Renew only the affected
+  // tokens, so a later text delta cannot hide an earlier tool change (or vice versa).
+  const markHistory = (controller, scope) => {
+    const previous = historyVersions.get(controller);
+    historyVersions.set(controller, {
+      messages: scope === 'tools' || scope === 'output' || scope === 'fields' ? previous?.messages ?? {} : {},
+      tools: scope === 'messages' || scope === 'fields' ? previous?.tools ?? {} : {},
+      toolMetadata: scope === 'messages' || scope === 'fields' || scope === 'output' ? previous?.toolMetadata ?? {} : {}
+    });
+  };
   const discussion = controller => discussions.get(controller.state.threadId);
   const ownedCommand = w => w.kind === 'command' && w.executionUnowned !== true && !workerEnded(w);
   const projected = controller => {
@@ -263,7 +273,7 @@ export function createConversationController({
       ...(discussionSessionFactory ? {sessionFactory: discussionSessionFactory} : {}),
       onChange() {
         const owner = rooms.get(id) ?? controller;
-        historyVersions.set(owner, {});
+        markHistory(owner);
         attention.observe(projected(owner));
         onChange();
       }
@@ -310,11 +320,11 @@ export function createConversationController({
         continuationTasks.add(task);
         void task.finally(() => continuationTasks.delete(task));
       },
-      onChange: () => {
+      onChange: (_state, scope) => {
         if (!closing) {
           if (controller) {
             if (voiceWork.has(controller) && !controller.state.busy) voiceWork.delete(controller);
-            historyVersions.set(controller, {});
+            markHistory(controller, scope);
             attention.observe(projected(controller));
             if (armedDiscussions.has(controller)) void checkArmedDiscussion(controller);
             // Only a fully opened room is checked: while opening or reconnecting its history and queue are partial.
@@ -1185,6 +1195,8 @@ export function createConversationController({
             await existing.open(data, {signal: abort.signal, onHistory: showHistory});
             abort.signal.throwIfAborted();
           } finally {
+            // A failed reconnect may have restored part of the history without notifying.
+            markHistory(existing);
             locked.delete(existing);
           }
         } else if (configure) throw Error('此聊天室仍在處理，不能同時變更執行設定。');
