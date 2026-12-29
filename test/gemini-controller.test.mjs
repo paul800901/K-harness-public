@@ -160,8 +160,10 @@ test('Gemini work telemetry follows actual stream steps rather than process star
   });
   try {
     await f.controller.open({model: 'gemini-3.8-flash', effort: 'low'});
-    await f.controller.send({text: 'fake'});
+    let receipt;
+    await f.controller.send({text: 'fake', onVoiceTurn: (run, turnId) => { receipt = {run, turnId}; }});
     await promptStarted;
+    assert.deepEqual(receipt, {run: f.controller.runningWorkId, turnId: f.controller.state.messages.find(m => m.role === 'user').turnId});
     assert.equal(f.controller.state.activity.lastEventAt, null);
     emit({sessionUpdate: 'tool_call', toolCallId: 'tool-1', name: 'read_file', kind: 'read', status: 'in_progress'});
     assert.equal(f.controller.state.activity.phase, 'tool');

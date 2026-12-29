@@ -496,6 +496,7 @@ public final class PhoneBackend {
                 if ("stop".equals(op)) {
                     if ("failed".equals(reply.optString("status"))) {
                         db.update("runs",values("status","unknown","error",reply.optString("error","無法送出停止要求。"),"stopRequested","0"),"id=?",new String[]{id});
+                        PhoneProgress.end(id,"unknown");
                     }
                 } else if ("turn".equals(op)) {
                     String state = reply.getString("status");
@@ -520,9 +521,12 @@ public final class PhoneBackend {
                         db.update("runs",fields,"id=?",new String[]{id});
                         db.setTransactionSuccessful();
                     } finally { db.endTransaction(); }
+                    boolean localExit="unknown".equals(state) && !stillAwaiting;
+                    PhoneProgress.end(id,localExit?"localExit":state);
                 }
             }
         } catch (Exception e) {
+            PhoneProgress.end(id,"unknown");
             String why = e instanceof IllegalArgumentException ? e.getMessage() : "Termux 回傳內容無法核對。";
             try {
                 if ("models".equals(op)) catalog.put(provider,PhoneCodex.obj("status","unavailable","detail",why));
@@ -536,6 +540,8 @@ public final class PhoneBackend {
         String text = "message".equals(kind) ? required(p,"text") : "";
         boolean allowFiles = Boolean.TRUE.equals(p.opt("allowFiles"));
         boolean allowScreen = Boolean.TRUE.equals(p.opt("allowScreen"));
+        boolean allowCapture = allowScreen && Boolean.TRUE.equals(p.opt("allowCapture"));
+        boolean allowCommands = Boolean.TRUE.equals(p.opt("allowCommands"));
         if (allowScreen && !PhoneAccessibilityService.available())
             throw new IllegalStateException("請先在 Android 無障礙設定開啟 K 手機畫面工具。");
         if (key.length() > 200 || text.length() > 131072) throw new IllegalArgumentException("工作識別碼或訊息過長。");
@@ -589,8 +595,8 @@ public final class PhoneBackend {
                 db.setTransactionSuccessful();
             } finally { db.endTransaction(); }
             try {
-                if (allowFiles || allowScreen) {
-                    try { request.put("screen",PhoneScreenConnection.open(this,id,allowFiles,allowScreen)); }
+                if (allowFiles || allowScreen || allowCommands) {
+                    try { request.put("screen",PhoneScreenConnection.open(this,id,allowFiles,allowScreen,allowCapture,allowCommands)); }
                     catch (Exception unavailableTools) { request.put("screenUnavailable",true); }
                 }
                 termux.dispatch(request);
@@ -606,6 +612,16 @@ public final class PhoneBackend {
         return PhoneCodex.obj("runId",id);
     }
 
+    synchronized void stopScreenRun(String id) {
+        try {
+            String room=first("SELECT roomId FROM runs WHERE id=? AND awaitingTermux=1 AND stopRequested=0",id);
+            if (room!=null) stop(PhoneCodex.obj("roomId",room,"runId",id));
+        } catch (Exception failure) {
+            PhoneScreenConnection.revoke(id);
+            PhoneProgress.end(id,"unknown");
+        } finally { changed(); }
+    }
+
     private JSONObject stop(JSONObject p) throws Exception {
         String room = required(p,"roomId"), id = required(p,"runId");
         if (!room.equals(first("SELECT roomId FROM runs WHERE id=?",id))) throw new IllegalArgumentException("這項工作不屬於目前對話。");
@@ -613,10 +629,13 @@ public final class PhoneBackend {
         if (first("SELECT id FROM runs WHERE id=? AND awaitingTermux=1 AND stopRequested=0",id) != null) {
             String provider = first("SELECT provider FROM rooms WHERE id=?",room);
             db.update("runs",values("status","stopping","stopRequested","1"),"id=?",new String[]{id});
+            PhoneProgress.end(id,"stopping");
             try { termux.dispatch(PhoneCodex.obj("op","stop","provider",provider,"id",id)); }
             catch (IllegalStateException | IllegalArgumentException refused) {
+                PhoneProgress.end(id,"unknown");
                 db.update("runs",values("status","unknown","error",refused.getMessage(),"stopRequested","0"),"id=?",new String[]{id});
             } catch (Exception lost) {
+                PhoneProgress.end(id,"unknown");
                 db.update("runs",values("status","unknown","error","停止要求的送達狀況未確認。"),"id=?",new String[]{id});
             }
             return PhoneCodex.obj("runId",id);
@@ -639,6 +658,11 @@ public final class PhoneBackend {
         String detail = "已送出強制結束要求，正在等候手機程序的退出結果。";
         db.update("runs",values("status","unknown","error",detail),"id=?",new String[]{id});
         return PhoneCodex.obj("runId",id,"status","unknown","detail",detail);
+    }
+
+
+    String roomForCommand(String id) {
+        return first("SELECT t.title FROM rooms t JOIN runs r ON r.roomId=t.id WHERE r.id=?",id);
     }
 
     String projectForLiveRun(String id) {

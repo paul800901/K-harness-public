@@ -298,6 +298,9 @@ export function createConversationController({
       roomNotes,
       roomTools,
       workerApi: discussionApi,
+      onVoiceQueueTurn: ({run, ...receipt}) => voiceSecretary?.queuedTurn({
+        ...receipt, workId: relayedWorkId(receipt.threadId, run)
+      }),
       prepareHumanSend: data => discussion(controller)?.handoff(data.text ?? '', data.discussionNote ?? ''),
       handoffPending: () => holdingInput(controller),
       onStop: state => endBrowserTurn(state, false),
@@ -431,7 +434,8 @@ export function createConversationController({
             lastToolName: worker.lastToolName ?? worker.activity?.lastToolName,
             error: safeError(worker.error) ?? safeError(activityTool?.error),
             confirmationReason: summary(
-              question?.title ?? question?.text ?? (worker.waitingForApproval ? '原生工具等待核准' : undefined)
+              question?.title ?? question?.text ?? (worker.pendingQuestion ? '等待主代理回答' :
+                worker.waitingForApproval ? '原生工具等待核准' : undefined)
             ),
             workerConnection: s.workerConnection
           };
@@ -1302,7 +1306,7 @@ export function createConversationController({
     return {threadId: controller.state.threadId, title: controller.state.title || ''};
   };
   // A due schedule reaches its room like a person's send: queued while busy, never resent when uncertain.
-  const sendScheduled = async ({threadId, text}, source = 'schedule') => {
+  const sendScheduled = async ({threadId, text, onVoiceTurn}, source = 'schedule') => {
     const notSent = message => Object.assign(Error(message), {notSent: true});
     if (closing) throw notSent('K 正在關閉。');
     const session = (await listMainSessions(root, {threadId})).sessions[0];
@@ -1320,7 +1324,7 @@ export function createConversationController({
     if (locked.has(controller) || d?.busy || d?.held || continuations.has(controller))
       throw notSent('聊天室正在更新、討論中或有未結束的換房交接。');
     // A scheduled or relayed message cannot select a local native command or interject as the user.
-    return api.send({threadId, text, source});
+    return api.send({threadId, text, source, ...(onVoiceTurn ? {onVoiceTurn} : {})});
   };
   const deliverScheduled = async item => {
     try {
@@ -1399,6 +1403,12 @@ export function createConversationController({
       current() && !c.state.questions?.length && !c.state.goalPending);
     return result?.steered === true;
   }
+  function relayedWorkId(threadId, run) {
+    try {
+      const work = currentVoiceWork(threadId);
+      if (work && work.run === run) return work.id;
+    } catch { /* A failed status read cannot undo an accepted send. */ }
+  }
   voiceSecretary = createVoiceSecretary({
     enabled: (source = 'emma') => options.componentEnabled?.(source === 'gpt' ? 'gptSecretary' : 'emma') !== false,
     root,
@@ -1406,6 +1416,15 @@ export function createConversationController({
     allowControl: () => options.componentEnabled?.('voiceControl') === true,
     rooms: {
       ...secretaryRooms('k-voice-secretary', 'K 語音秘書'),
+      async sendRelay(item) {
+        let receipt;
+        const result = await sendScheduled({...item, onVoiceTurn(run, turnId) {
+          receipt = {run, turnId};
+        }}, 'voice');
+        if (result?.queued) return {queued: true, id: result.id};
+        if (result?.sent !== true || !receipt?.turnId) return {sent: result?.sent};
+        return {sent: true, turnId: receipt.turnId, workId: relayedWorkId(item.threadId, receipt.run)};
+      },
       workId: id => currentVoiceWork(id)?.id,
       control: controlVoiceWork
     },

@@ -673,7 +673,9 @@ test('Claude work identity follows native starts, not the display group or an in
       f.hostOptions.onMessage({type: 'result', is_error: false});
       assert.equal(c.runningWorkId, null);
     };
-    await c.send({text: 'original work'});
+    let receipt;
+    await c.send({text: 'original work', onVoiceTurn: (run, turnId) => { receipt = {run, turnId}; }});
+    assert.deepEqual(receipt, {run: c.runningWorkId, turnId: c.state.messages.find(m => m.role === 'user').turnId});
     finish();
     f.hostOptions.onMessage({type: 'system', subtype: 'status', status: 'requesting'});
     finish();
@@ -5713,6 +5715,57 @@ test('Claude onConversationSettled suppresses result during close', async () => 
     assert.equal(settled.length, 0);
   } finally {
     releaseClose?.();
+    await f.controller.close();
+  }
+});
+
+test('a delivered quota warning wakes wait once, leaves no queued copy and preserves completion', async () => {
+  const {createLunaBridge} = await import('../src/luna-bridge.mjs');
+  const {createLunaGateway} = await import('../src/luna-gateway.mjs');
+  const {createOfficialGeminiAccount} = await import('../src/gemini-official-account.mjs');
+  const ready = Promise.withResolvers(), finish = Promise.withResolvers();
+  const account = createOfficialGeminiAccount({status: async () => ({quota: {
+    status: 'ready', checkedAt: new Date().toISOString(),
+    windows: [{remainingPercent: 0, resetsAt: Date.now() / 1000 + 60}]
+  }})});
+  const f = await fixture({bridgeFactory: options => createLunaBridge({
+    ...options, geminiOnly: true, geminiOptions: {officialGeminiAccount: account},
+    geminiFactory: () => ({
+      models: async () => [{model: 'gemini-4-neon', supportedReasoningEfforts: [{reasoningEffort: 'high'}]}],
+      run: async ({onStart}) => { onStart(123); ready.resolve(); return finish.promise; }
+    })
+  })});
+  let gateway;
+  try {
+    await f.controller.open({});
+    await f.controller.send({text: 'work'});
+    const bridge = f.gatewayOptions.bridge, requestId = 'quota-wait';
+    gateway = await createLunaGateway({bridge});
+    const {url, headers} = gateway.mcpConfig.mcpServers.k_luna;
+    await bridge.start({requestId, task: 'bounded', model: 'gemini-4-neon', effort: 'high'});
+    await ready.promise;
+    await account.usage(true);
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {...headers, 'content-type': 'application/json', accept: 'application/json, text/event-stream'},
+      body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: {name: 'luna_wait', arguments: {requestId, timeoutMs: 2000}}})
+    });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /"kind"\s*:\s*"quota"/);
+    const second = bridge.wait({requestId, timeoutMs: 5000});
+    await account.usage(true);
+    f.hostOptions.onMessage({type: 'result', is_error: false});
+    await tick();
+    assert.equal(f.host.startCalls.length, 1, 'the gateway receipt removes the queued warning');
+    finish.resolve({status: 'completed', settled: true, output: 'done', outputFiles: []});
+    assert.equal((await second).settled, true, 'a second wait stays pending until completion');
+    await waitFor(() => f.host.startCalls.length === 2);
+    assert.match(f.host.startCalls[1][0].text, /K 工人完成通知/);
+    f.hostOptions.onMessage({type: 'result', is_error: false});
+  } finally {
+    finish.resolve({status: 'completed', settled: true});
+    await gateway?.close();
     await f.controller.close();
   }
 });

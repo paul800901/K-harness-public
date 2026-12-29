@@ -3,6 +3,15 @@ import assert from 'node:assert/strict';
 import {readFileSync, readdirSync} from 'node:fs';
 import path from 'node:path';
 import {buildPhoneForTest} from './phone-build.mjs';
+import {normalize} from '../frontend/phone/dictation.mjs';
+
+test('phone keeps Taiwanese names and converts only Simplified GPT clauses', () => {
+  const original='余先生准許了，不要干擾他。范先生、里長、游標、皇后';
+  assert.equal(normalize(original).text,original);
+  assert.equal(normalize(original+'，手机听写',true).text,original+'，手機聽寫');
+  assert.equal(normalize('這裡沒有干擾，软體設定等等再看。',true).text,'這裡沒有干擾，軟體設定等等再看。');
+  assert.equal(normalize('Deep Seek 與 K Harness').text,'DeepSeek 與 K Harness');
+});
 import {
   FORCE_UNKNOWN,
   MISSING_BRIDGE,
@@ -187,6 +196,9 @@ test('an unknown run the backend can still stop keeps the stop button; without c
   assert.deepEqual(stopControl(live), {disabled: false, label: '停止這項工作'});
   assert.match(runStatusText(live), /^狀態未知：等待手機原生核心回覆逾時。（原工作仍可停止）$/);
   assert.equal(activeRun([lost], 'b'), null);
+  const closed = {...lost, kind:'message', awaitingTermux:false, error:'手機程序已結束，先前操作仍需核對。'};
+  assert.equal(runStatusText(closed),'結果待確認。手機程序已結束，先前操作仍需核對。');
+  assert.match(runStatusText({...closed,awaitingTermux:true}),/^狀態未知/);
   assert.equal(runStatusText(lost), '狀態未知：App 程序曾中斷，原有工作結果待確認。');
   assert.doesNotMatch(runStatusText({status: 'unknown', canStop: false}), /完成|已停止/);
 });

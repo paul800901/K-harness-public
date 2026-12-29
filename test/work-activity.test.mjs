@@ -171,7 +171,7 @@ test('unowned Gemini history is visible but never counted as current work or rep
   );
   assert.deepEqual(
     pendingWorkerSummary([reviewed, ownedWithNote], true, 1000),
-    {count: 1, unknown: 1, quiet: 0, confirmation: 0, healthy: 0, working: 0, waiting: 0, historicalUnconfirmed: 0},
+    {count: 1, unknown: 1, quiet: 0, quota: 0, confirmation: 0, healthy: 0, working: 0, waiting: 0, historicalUnconfirmed: 0},
     'a note does not hide or settle a worker that is still owned'
   );
   const oldHealth = workerHealth(old, true, 1000);
@@ -183,6 +183,7 @@ test('unowned Gemini history is visible but never counted as current work or rep
     count: 0,
     unknown: 0,
     quiet: 0,
+    quota: 0,
     confirmation: 0,
     healthy: 0,
     working: 0,
@@ -219,7 +220,7 @@ test('an idle main waits visibly for its own children without changing native bu
     before = structuredClone(state);
   assert.equal(workStatus(state, true, 1000).text, '主代理待命 · 子代理 · 工作中 1 · 待確認 2');
   const quiet = workStatus(state, true, 1000 + QUIET_WORK_MS);
-  assert.equal(quiet.text, '主代理待命 · 子代理 · 待確認 3');
+  assert.equal(quiet.text, '主代理待命 · 子代理 · 暫無新活動 1 · 待確認 2');
   assert.equal(quiet.kind, 'warning');
   assert.deepEqual(state, before, 'display clock cannot launch a turn, settle, stop or retry');
   assert.equal(workStatus({...state, status: 'interrupted'}, true, 1000).text, '已停止 · 子代理 · 工作中 1 · 待確認 2');
@@ -253,13 +254,13 @@ test('idle healthy children are not confused with approval, unknown, or quiet wo
     ]
   };
   const mixedStatus = workStatus(mixed, true, 1001);
-  assert.equal(mixedStatus.text, '主代理待命 · 子代理 · 工作中 1 · 等待 1 · 待確認 1');
+  assert.equal(mixedStatus.text, '主代理待命 · 子代理 · 工作中 1 · 待核准／回答 1 · 待確認 1');
   const quiet = workStatus(
     {...healthy, workerDetails: [{conversationId: 'a', status: 'running', settled: false, lastActivityAt: 1000}]},
     true,
     1000 + QUIET_WORK_MS
   );
-  assert.equal(quiet.text, '主代理待命 · 子代理 · 待確認 1');
+  assert.equal(quiet.text, '主代理待命 · 子代理 · 暫無新活動 1');
   assert.doesNotMatch(quiet.text, /工作中/);
 });
 
@@ -296,10 +297,11 @@ test('worker summary separates native execution, waits, approval, and uncertaint
     count: 9,
     unknown: 2,
     quiet: 1,
+    quota: 0,
     confirmation: 1,
     healthy: 5,
     working: 1,
-    waiting: 5,
+    waiting: 4,
     historicalUnconfirmed: 0
   });
   const state = {
@@ -308,7 +310,7 @@ test('worker summary separates native execution, waits, approval, and uncertaint
     status: 'completed',
     workerDetails: rows.map(row => ({...row, conversationId: 'a'}))
   };
-  assert.equal(workStatus(state, true, QUIET_WORK_MS).text, '主代理待命 · 子代理 · 工作中 1 · 等待 5 · 待確認 3');
+  assert.equal(workStatus(state, true, QUIET_WORK_MS).text, '主代理待命 · 子代理 · 工作中 1 · 等待 4 · 待核准／回答 1 · 暫無新活動 1 · 待確認 2');
   const disconnected = pendingWorkerSummary(rows, false, QUIET_WORK_MS);
   assert.equal(disconnected.count, 9);
   assert.equal(disconnected.unknown, 9);
@@ -332,7 +334,7 @@ test('quick and main summaries share wording without changing per-row detail or 
   );
   assert.equal(
     workerPreviewStatus({...rows[0], confirmationReason: '回答'}, true, 1000),
-    '待確認',
+    '等待核准／回答',
     'existing approval/answer detail remains distinct from execution'
   );
   assert.equal(workerSummaryText(pendingWorkerSummary(rows, false, 1000)), '子代理 · 待確認 3');
@@ -681,4 +683,18 @@ test('Gemini activity clears failed/canceled tools, tracks tool-only steps, and 
   assert.equal(f.state.activity.lastEventAt, acpStart);
   assert.equal(f.state.activity.pendingTool?.since, acpStart);
   assert.equal(f.state.activity.pendingTool?.name, 'Initial ACP title');
+});
+
+test('Gemini quiet reasoning can complete normally, while quota, real questions and stopped attempts are distinct', () => {
+  const last = Date.parse('2026-12-28T18:43:24Z'), now = last + 408000;
+  const running = {status: 'running', settled: false, provider: 'gemini', lastActivityAt: last};
+  assert.equal(workerPreviewStatus(running, true, now), '暫無新活動');
+  assert.doesNotMatch(workerHealth(running, true, now).text, /卡住|耗盡|待確認/);
+  const limited = {...running, inspection: {kind: 'quota', until: now + 60000}};
+  assert.equal(workerPreviewStatus(limited, true, now), '額度已用完');
+  assert.match(workerHealth(limited, true, now).text, /尚未確認停止/);
+  assert.match(workerHealth({...limited, inspection: {...limited.inspection, attemptSettled: true}}, true, now).text, /本次執行已結束/);
+  assert.equal(workerPreviewStatus(limited, true, now + 60000), '暫無新活動');
+  assert.equal(workerPreviewStatus({...limited, pendingQuestion: {id: 'q'}}, true, now), '等待主代理回答');
+  assert.equal(workerHealth({...running, status: 'completed', settled: true}, true, last + 536000).text, '已完成');
 });

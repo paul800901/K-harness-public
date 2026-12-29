@@ -7,6 +7,7 @@ export async function connectGptVoice({
   onEvent,
   onRemoteEvent,
   route = 'dictation/gpt',
+  exchangeOffer,
   fetchImpl = fetch,
   Peer = RTCPeerConnection
 }) {
@@ -51,6 +52,13 @@ export async function connectGptVoice({
     };
     await pc.setLocalDescription(await pc.createOffer());
     signal.throwIfAborted();
+    if (exchangeOffer) {
+      const sdp = await exchangeOffer(pc.localDescription.sdp, signal);
+      signal.throwIfAborted();
+      await pc.setRemoteDescription({type: 'answer', sdp});
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, {once: true}));
+      return;
+    }
     const response = await fetchImpl('/api/' + route, {
       method: 'POST',
       signal,

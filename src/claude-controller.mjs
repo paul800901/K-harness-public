@@ -1,9 +1,11 @@
 import {createWorkActivity, claudeWorkActivity} from './work-activity.mjs';
 import {
-  discardStaleWorkerQuestions,
+  discardStaleWorkerNotices,
   workerNoticeKey,
   workerNoticeCurrent,
   workerNoticeText,
+  workerStatusTitle,
+  quotaStatus,
   workerNeedsAttention
 } from './worker-watch.mjs';
 import {mkdir, readFile} from 'node:fs/promises';
@@ -169,6 +171,7 @@ const nativeRunKey = worker => `${worker.nativeRunId ?? ''}|${worker.nativeToolU
 /** Claude Code subscription-backed desktop controller. K stores a UI projection only; native Claude owns transcript history. */
 export function createClaudeController({
   root,
+  desktopStop,
   executable,
   commandSpec,
   hostFactory = openClaudeHost,
@@ -609,6 +612,7 @@ export function createClaudeController({
     }
     for (const [id, record] of workerQueue)
       if (
+        workerNotifications[workerNoticeKey(record)] ||
         !workerNoticeCurrent(
           record,
           state.workers.find(w => w.requestId === id)
@@ -646,7 +650,7 @@ export function createClaudeController({
     let sendAttempted = false,
       sendCompleted = false,
       discardedQuestions = false,
-      questionsOnly = false;
+      priorityOnly = false;
     try {
       if (handoff) {
         if (!current()) return;
@@ -657,10 +661,10 @@ export function createClaudeController({
         if (bridgeInstance) for (const record of await bridgeInstance.list()) recordWorker(record);
         if (!current() || state.tools.some(t => t.status === 'running')) return;
         if (state.workers.some(w => w.settled !== true)) {
-          if (failed || !eligibleNotices().some(row => row.pendingQuestion)) return;
+          if (failed || !eligibleNotices().some(row => row.pendingQuestion || quotaStatus(row))) return;
           // The pending question can be what keeps the handoff waiting.
           handoff = null;
-          questionsOnly = true;
+          priorityOnly = true;
         }
       }
       if (!handoff) {
@@ -669,7 +673,7 @@ export function createClaudeController({
         beginWork();
         state.status = 'working';
       }
-      batch = eligibleNotices().filter(row => !questionsOnly || row.pendingQuestion);
+      batch = eligibleNotices().filter(row => !priorityOnly || row.pendingQuestion || quotaStatus(row));
       for (const record of batch) workerQueue.delete(record.requestId);
       for (const record of batch) if (record.settled) workerArmed.delete(record.requestId);
       const results = await Promise.all(batch.map(lunaResult));
@@ -678,7 +682,7 @@ export function createClaudeController({
       for (const record of batch) workerNotifications[workerNoticeKey(record)] = 'delivery-attempted';
       await saveCurrent();
       if (!current()) return;
-      discardStaleWorkerQuestions(batch, results, state.workers, workerNotifications);
+      discardStaleWorkerNotices(batch, results, state.workers, workerNotifications);
       if (!batch.length && !handoff) {
         state.busy = false;
         state.status = priorStatus;
@@ -701,7 +705,7 @@ export function createClaudeController({
       event.summary =
         batch.length && batch.every(r => r.pendingQuestion)
           ? `K 工人提問（${batch.map(r => r.requestId).join('、')}）`
-          : `${batch.every(r => r.provider === 'codex') ? 'Codex' : 'K'} 子代理${batch.some(r => !r.settled) ? '狀態待確認' : '工作完成'}：${batch.map(r => r.requestId).join('、')}`;
+          : `${batch.every(r => r.provider === 'codex') ? 'Codex' : 'K'} 子代理${workerStatusTitle(batch)}：${batch.map(r => r.requestId).join('、')}`;
       sendAttempted = true;
       currentTurnId = event.id;
       nativeTurnUserBound = false;
@@ -1665,7 +1669,7 @@ export function createClaudeController({
       },
       inspect: args => ensureBridge().then(value => value.inspect(args)),
       reconcile: args => ensureBridge().then(value => value.reconcile(args)),
-      wait: args => ensureBridge().then(value => value.wait(args)),
+      wait: args => ensureBridge().then(value => value.wait({...args, noticeDelivered: key => !!workerNotifications[key]})),
       async answer(args) {
         if (opening || closing || stopping || gatewayEpoch !== geminiBridgeEpoch || !bridgeInstance)
           throw Error('本對話目前沒有可回覆的工人提問。');
@@ -1841,6 +1845,7 @@ export function createClaudeController({
     const googleOps = componentEnabled('google') ? await googleOpsMcp(state.workspace, {root}) : null;
     const desktop = componentEnabled('desktop') && await desktopControlMcp({
       root,
+      desktopStop,
       fullAccess: claudePermissionMode(accessMode) === 'bypassPermissions'
     });
     return {
@@ -2476,7 +2481,7 @@ export function createClaudeController({
         changed();
       }
     },
-    async send({text = '', attachmentIds = [], accessMode, permissionConfirmed, effort, discussionTurn, source = 'local'} = {}) {
+    async send({text = '', attachmentIds = [], accessMode, permissionConfirmed, effort, discussionTurn, source = 'local', onVoiceTurn} = {}) {
       let attempted = false;
       try {
         if (
@@ -2524,6 +2529,7 @@ export function createClaudeController({
         const statusBeforeSend = state.status,
           previousTurnId = currentTurnId;
         beginWork();
+        const submittedWork = workId;
         state.status = 'working';
         state.error = null;
         currentGroupId = discussionTurn?.id ?? randomUUID();
@@ -2639,6 +2645,7 @@ export function createClaudeController({
           }
           if (!state.title) state.title = (text.trim() || attachmentRecords[0]?.name || '').slice(0, 40);
           await saveCurrent(sentMessage.createdAt);
+          if (typeof onVoiceTurn === 'function') onVoiceTurn(submittedWork, sentId);
           return {sent: true};
         } catch (error) {
           if (!attempted) {
@@ -2769,6 +2776,7 @@ export function createClaudeController({
         currentTurnId = record.id;
         nativeTurnUserBound = false;
         nativePending.add(record.id);
+        desktopStop?.interrupt();
         beforeSteer?.();
         attempted = true;
         await active.start(turn.content, {uuid: record.id});

@@ -5,10 +5,12 @@ import {watch} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {createWorkActivity} from './work-activity.mjs';
 import {
-  discardStaleWorkerQuestions,
+  discardStaleWorkerNotices,
   workerNoticeKey,
   workerNoticeCurrent,
   workerNoticeText,
+  workerStatusTitle,
+  quotaStatus,
   workerNeedsAttention
 } from './worker-watch.mjs';
 import {
@@ -66,6 +68,7 @@ export function createAcpController(
   profile,
   {
     root,
+    desktopStop,
     executable,
     env = process.env,
     openAgent = profile.openAgent,
@@ -391,16 +394,17 @@ export function createAcpController(
       return;
     for (const [id, queued] of workerQueue)
       if (
+        workerNotifications[workerNoticeKey(queued)] ||
         !workerNoticeCurrent(
           queued,
           state.workers.find(w => w.requestId === id)
         )
       )
         workerQueue.delete(id);
-    const questionsOnly = handoff && state.workers.some(w => w.settled !== true);
-    if (questionsOnly) handoff = null;
+    const priorityOnly = handoff && state.workers.some(w => w.settled !== true);
+    if (priorityOnly) handoff = null;
     const waiting = geminiWaitingJobs(geminiHandoff),
-      batch = [...workerQueue.values()].filter(row => !waiting.has(row.requestId) && (!questionsOnly || row.pendingQuestion));
+      batch = [...workerQueue.values()].filter(row => !waiting.has(row.requestId) && (!priorityOnly || row.pendingQuestion || quotaStatus(row)));
     if (!batch.length && !handoff) return;
     const stop = stops,
       thread = state.threadId,
@@ -421,7 +425,7 @@ export function createAcpController(
         for (const row of batch) delete workerNotifications[workerNoticeKey(row)];
         return;
       }
-      discardStaleWorkerQuestions(batch, results, state.workers, workerNotifications);
+      discardStaleWorkerNotices(batch, results, state.workers, workerNotifications);
       if (!batch.length && !handoff) {
         discardedQuestions = true;
         return;
@@ -433,7 +437,7 @@ export function createAcpController(
         ? 'Gemini 帳號排程通知'
         : batch.every(row => row.pendingQuestion)
           ? `K 工人提問（${batch.map(row => row.requestId).join('、')}）`
-          : `K 子代理${batch.some(row => !row.settled) ? '狀態待確認' : '工作完成'}：${batch.map(row => row.requestId).join('、')}`;
+          : `K 子代理${workerStatusTitle(batch)}：${batch.map(row => row.requestId).join('、')}`;
       attempted = true;
       await api.send({text}, null, {kind: 'worker-completion', summary});
     } catch (error) {
@@ -556,7 +560,7 @@ export function createAcpController(
       },
       inspect: args => ensureBridge().then(value => value.inspect(args)),
       reconcile: args => ensureBridge().then(value => value.reconcile(args)),
-      wait: args => ensureBridge().then(value => value.wait(args)),
+      wait: args => ensureBridge().then(value => value.wait({...args, noticeDelivered: key => !!workerNotifications[key]})),
       async answer(args) {
         if (opening || stopping || roomClosing || epoch !== bridgeEpoch || !bridgeInstance)
           throw Error('本對話目前沒有可回覆的工人提問。');
@@ -732,6 +736,7 @@ export function createAcpController(
     if (assistant) {
       delete assistant.streaming;
       if (state.status !== 'completed') assistant.partial = true;
+      else if (!assistant.partial) assistant.completedAt = now();
     }
     for (const tool of state.tools) if (tool.status === 'running') tool.status = 'interrupted';
     clearQuestions(item => !!item.native);
@@ -1085,7 +1090,7 @@ export function createAcpController(
             });
       browserMode = state.accessMode;
     }
-    const desktop = componentEnabled('desktop') && await desktopControlMcp({root, fullAccess: state.accessMode === 'danger-full-access'});
+    const desktop = componentEnabled('desktop') && await desktopControlMcp({root, desktopStop, fullAccess: state.accessMode === 'danger-full-access'});
     mcpServers = [
       ...(lunaServer ? [httpServer('k_luna', lunaServer)] : []),
       ...(browserServer ? [httpServer('k_browser', browserServer)] : []),
@@ -1566,7 +1571,7 @@ export function createAcpController(
     },
     // `internal` marks a K event turn (worker notice); it is not a user message.
     async send(
-      {text = '', attachmentIds = [], accessMode, effort, permissionConfirmed = false, discussionTurn, source} = {},
+      {text = '', attachmentIds = [], accessMode, effort, permissionConfirmed = false, discussionTurn, source, onVoiceTurn} = {},
       goalObjective = null,
       internal = null
     ) {
@@ -1773,6 +1778,7 @@ export function createAcpController(
               await settleTurn(current, view.assistant());
             }
           })();
+          if (typeof onVoiceTurn === 'function') onVoiceTurn(user.turnId, user.turnId);
           return current.handoffReceipt ? await current.handoffReceipt.promise : {sent: true};
         } catch (error) {
           if (!submitted) {
@@ -1900,11 +1906,13 @@ export function createAcpController(
         (!input.canDeliver || input.canDeliver());
       if (!current?.tracker?.interject || input.beforeSteer || !eligible())
         throw Object.assign(Error(`${label} 目前無法立即插話，未送出。`), {notSent: true});
+      desktopStop?.interrupt();
       const message = {id: randomUUID(), role: 'user', source: 'steer', text: input.text, attachments: [],
         createdAt: now(), turnId: current.turnId, groupId: current.groupId};
       return current.tracker.interject(input, message, eligible, async () => {
         if (turn !== current || current.ended || current.abort.signal.aborted || owner !== agent)
           throw Error('插話結果未確認，未重送。');
+        cancelGeminiHandoff();
         const index = state.messages.indexOf(current.view.assistant());
         state.messages.splice(index < 0 ? state.messages.length : index, 0, message);
         activity.record();

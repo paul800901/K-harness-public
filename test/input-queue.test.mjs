@@ -31,6 +31,28 @@ function controller({busy = false, status = busy ? 'working' : 'ready', send, st
 }
 const queueFor = (root, active, onChange = () => {}) => createInputQueue({root, getController: () => active, onChange});
 
+test('a resumed voice queue reports the saved row only when it starts its own turn', async () => {
+  const base = await root(), receipts = [];
+  const active = controller({busy: true, send: data => {
+    data.onVoiceTurn?.('native-run', 'native-turn');
+    return {sent: true};
+  }});
+  const original = queueFor(base, active);
+  await original.load(active.state.threadId);
+  const inserted = await original.enqueue({source: 'voice', text: '先插話'});
+  const next = await original.enqueue({source: 'voice', text: '獨立工作'});
+  await original.close();
+  const resumed = createInputQueue({root: base, getController: () => active, onVoiceQueueTurn: receipt => receipts.push(receipt)});
+  try {
+    await resumed.load(active.state.threadId);
+    await resumed.action({id: inserted.id, action: 'send-now'});
+    assert.deepEqual(receipts, []);
+    Object.assign(active.state, {busy: false, status: 'completed'});
+    await resumed.action({id: next.id, action: 'send-now'});
+    assert.deepEqual(receipts, [{threadId: active.state.threadId, queueId: next.id, text: '獨立工作', run: 'native-run', turnId: 'native-turn'}]);
+  } finally { await resumed.close(); }
+});
+
 test('Grok follow-ups cannot interject into a replacement turn while the queue is being saved', async t => {
   const active = controller({busy: true});
   active.state.provider = 'grok';

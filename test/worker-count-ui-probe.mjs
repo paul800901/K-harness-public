@@ -139,7 +139,7 @@ try {
     await trigger.waitFor();
     await page
       .locator('.working-indicator')
-      .filter({hasText: '主代理待命 · 子代理 · 工作中 1 · 等待 1 · 待確認 1'})
+      .filter({hasText: '主代理待命 · 子代理 · 工作中 1 · 待核准／回答 1 · 待確認 1'})
       .waitFor();
     await page.evaluate(
       row =>
@@ -180,10 +180,10 @@ try {
     );
     await page
       .locator('.working-indicator')
-      .filter({hasText: '主代理待命 · 子代理 · 工作中 1 · 等待 1 · 待確認 1'})
+      .filter({hasText: '主代理待命 · 子代理 · 工作中 1 · 待核准／回答 1 · 待確認 1'})
       .waitFor();
     const triggerText = (await trigger.innerText()).replace(/\s+/g, ' ').trim();
-    assert.equal(triggerText, '子代理 · 工作中 1 · 等待 1 · 待確認 1');
+    assert.equal(triggerText, '子代理 · 工作中 1 · 待核准／回答 1 · 待確認 1');
     assert.doesNotMatch(
       triggerText,
       /假任務|型號|codex|gemini|claude|Read|交付|錯誤/,
@@ -208,7 +208,8 @@ try {
       'quick rows only show model and compact state'
     );
     assert.equal(await quick.getByText('執行中', {exact: true}).count(), 1);
-    assert.equal(await quick.getByText('待確認', {exact: true}).count(), 2);
+    assert.equal(await quick.getByText('待確認', {exact: true}).count(), 1);
+    assert.equal(await quick.getByText('等待核准／回答', {exact: true}).count(), 1);
     assert.equal(await quick.locator('.worker-activity-row').count(), 3);
     for (const excluded of ['別間聊天室', '已完成假工作', '歷史假工作'])
       assert.equal(await quick.getByText(excluded, {exact: true}).count(), 0);

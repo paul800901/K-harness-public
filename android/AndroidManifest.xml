@@ -15,9 +15,13 @@
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
 
     <queries>
+        <intent><action android:name="android.speech.RecognitionService" /></intent>
         <package android:name="com.termux" />
         <package android:name="com.android.settings" />
-        <package android:name="com.sec.android.app.popupcalculator" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application

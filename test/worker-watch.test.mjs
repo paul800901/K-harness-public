@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createWorkerWatch,
-  discardStaleWorkerQuestions,
+  discardStaleWorkerNotices,
   workerNeedsAttention,
   workerNoticeCurrent,
   workerNoticeKey,
@@ -79,7 +79,7 @@ test('question notices identify the current request and question independently o
   const batch = [question, completed],
     results = [{requestId: 'job', pendingQuestion: question.pendingQuestion}, {requestId: 'job', settled: true}],
     notifications = Object.fromEntries(batch.map(row => [workerNoticeKey(row), 'delivery-attempted']));
-  discardStaleWorkerQuestions(batch, results, [completed], notifications);
+  discardStaleWorkerNotices(batch, results, [completed], notifications);
   assert.deepEqual(batch, [completed]);
   assert.deepEqual(results, [{requestId: 'job', settled: true}]);
   assert.deepEqual(notifications, {job: 'delivery-attempted'});
@@ -463,5 +463,32 @@ test('ACP title updates on running DeepSeek/Grok tools never delay their 5-minut
     );
     now = 0;
     watch.clear();
+  }
+});
+
+test('quota survives activity and quiet checks, but a switch, stop or completion invalidates a pending delivery', async t => {
+  const f = setup(t), row = f.add('timed', {provider: 'gemini', accountId: 'A', model: 'gemini-4-neon'});
+  await f.tick(600000);
+  const quiet = structuredClone(row);
+  row.inspection = {kind: 'quota', noticeId: 'quota-event', checkedAt: Date.now(), until: Date.now() + 60000};
+  const quota = structuredClone(row);
+  f.watch.observe(row);
+  row.lastActivityAt = 601000;
+  f.watch.observe(row);
+  await f.tick(800000);
+  assert.equal(workerNoticeKey(row), 'quota-event');
+  assert.notEqual(workerNoticeKey(row), workerNoticeKey(quiet));
+  assert.equal(workerNoticeCurrent(quiet, row), false);
+  assert.equal(workerNoticeCurrent(quota, row), true);
+  assert.match(workerNoticeText([row]), /額度已用完/);
+  const end = {...row, status: 'completed', settled: true};
+  for (const live of [end, {...row, accountId: 'B'}, {...row, cancelRequested: true}, {...row, executionUnowned: true},
+    {...row, model: 'antigravity:claude-opus-5-5'}, {...row, inspection: {...row.inspection, until: Date.now() - 1}}]) {
+    const batch = [quota, end], results = ['stale', 'done'];
+    const saved = {'quota-event': 'delivery-attempted', timed: 'delivery-attempted'};
+    discardStaleWorkerNotices(batch, results, [live], saved);
+    assert.deepEqual(batch, [end]);
+    assert.deepEqual(results, ['done']);
+    assert.deepEqual(saved, {timed: 'delivery-attempted'});
   }
 });

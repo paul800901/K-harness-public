@@ -6,4 +6,5 @@
     android:canRetrieveWindowContent="true"
     android:description="@string/phone_screen_description"
     android:isAccessibilityTool="false"
-    android:packageNames="tw.k.harness,com.android.settings,com.sec.android.app.popupcalculator" />
+    android:canPerformGestures="true"
+    android:canTakeScreenshot="true" />

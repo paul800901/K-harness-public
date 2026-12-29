@@ -42,12 +42,17 @@ export function workerHealth(worker, online = true, now = Date.now()) {
     };
   if (!online || worker.workerConnection === 'failed' || !['running', 'starting', 'pending'].includes(worker.status))
     return {kind: 'warning', unknown: true, text: worker.status === 'failed' ? '失敗 · 停止尚待確認' : '狀態待確認'};
-  if (worker.confirmationReason) return {kind: 'confirmation', text: '等待核准／回答'};
+  if (worker.confirmationReason || worker.pendingQuestion || worker.waitingForApproval)
+    return {kind: 'confirmation', text: worker.pendingQuestion || worker.confirmationReason === '等待主代理回答'
+      ? '等待主代理回答' : '等待核准／回答'};
+  if (worker.inspection?.kind === 'quota' && (worker.inspection.until == null || worker.inspection.until > now))
+    return {kind: 'warning', quota: true, text: worker.inspection.attemptSettled
+      ? '額度已用完 · 本次執行已結束' : '額度已用完 · 工單尚未確認停止'};
   const last = eventTime(worker.lastActivityAt ?? worker.activity?.lastEventAt),
     start = eventTime(worker.activity?.startedAt ?? worker.startedAt);
   const quiet = age(last, now) ?? age(start, now);
   if (quiet !== null && quiet >= QUIET_WORK_MS)
-    return {kind: 'warning', quiet: true, text: `已 ${formatElapsed(quiet)}無新活動回報 · 是否卡住待確認`};
+    return {kind: 'waiting', quiet: true, text: `已 ${formatElapsed(quiet)}無新活動回報 · 等待原工單回報`};
   const phase = {tool: '等待工具回報', worker: '等待其子代理回報', compacting: '正在壓縮脈絡'}[worker.activity?.phase];
   return {
     kind: 'running',
@@ -58,7 +63,10 @@ const workerWaiting = worker =>
   ['pending', 'starting'].includes(worker.status) || ['tool', 'worker'].includes(worker.activity?.phase);
 export function workerPreviewStatus(row, online, now) {
   const health = workerHealth(row, online, now);
-  if (health.unknown || health.quiet || health.kind === 'confirmation') return '待確認';
+  if (health.unknown) return '待確認';
+  if (health.quota) return '額度已用完';
+  if (health.quiet) return '暫無新活動';
+  if (health.kind === 'confirmation') return health.text;
   if (workerWaiting(row)) return '等待';
   return row.status === 'running' ? '執行中' : '待確認';
 }
@@ -69,13 +77,12 @@ export function pendingWorkerSummary(rows, online = true, now = Date.now()) {
   return {
     count: pending.length,
     unknown: health.filter(h => h.unknown).length,
+    quota: health.filter(h => h.quota).length,
     quiet: health.filter(h => h.quiet).length,
     confirmation: health.filter(h => h.kind === 'confirmation').length,
     healthy: health.filter(h => h.kind === 'running').length,
     working: health.filter((h, index) => h.kind === 'running' && !workerWaiting(pending[index])).length,
-    waiting: health.filter(
-      (h, index) => h.kind === 'confirmation' || (h.kind === 'running' && workerWaiting(pending[index]))
-    ).length,
+    waiting: health.filter((h, index) => h.kind === 'running' && workerWaiting(pending[index])).length,
     historicalUnconfirmed: historicalUnconfirmed.length
   };
 }
@@ -83,7 +90,10 @@ export function workerSummaryText(summary) {
   const parts = [
     summary.working ? `工作中 ${summary.working}` : '',
     summary.waiting ? `等待 ${summary.waiting}` : '',
-    summary.unknown + summary.quiet ? `待確認 ${summary.unknown + summary.quiet}` : ''
+    summary.confirmation ? `待核准／回答 ${summary.confirmation}` : '',
+    summary.quota ? `額度已用完 ${summary.quota}` : '',
+    summary.quiet ? `暫無新活動 ${summary.quiet}` : '',
+    summary.unknown ? `待確認 ${summary.unknown}` : ''
   ].filter(Boolean);
   return parts.length ? `子代理 · ${parts.join(' · ')}` : '';
 }
@@ -124,7 +134,7 @@ export function workStatus(state, online = true, now = Date.now()) {
     return pendingText
       ? {
           kind:
-            children.unknown || children.quiet || children.confirmation || children.historicalUnconfirmed
+            children.unknown || children.quota || children.confirmation || children.historicalUnconfirmed
               ? 'warning'
               : 'waiting',
           text: `主代理待命 · ${pendingText}`

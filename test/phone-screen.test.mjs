@@ -33,7 +33,7 @@ test('regular Gemini config contains only the fixed launcher and tool list', asy
   assert.ok(fs.lstatSync(target).isFile());
   const content=fs.readFileSync(target,'utf8');
   const server=JSON.parse(content).mcpServers.k_phone;
-  assert.deepEqual(server.enabledTools,['read_ui','open_settings','open_app','tap','scroll','back','list_files','read_file','create_file']);
+  assert.deepEqual(server.enabledTools,screen.names);
   assert.equal(server.command,path.join(dir,'bin/node'));
   assert.equal(server.env,undefined);
   assert.doesNotMatch(content,/127\.0\.0\.1|nonce|API_KEY/);
@@ -165,7 +165,7 @@ function launchMcp(t, locator) {
   };
 }
 
-async function androidPeer(t,{wrongProof=false,drop=false,filesEnabled=true,screenEnabled=true,respond}={}) {
+async function androidPeer(t,{wrongProof=false,drop=false,filesEnabled=true,screenEnabled=true,commandsEnabled=false,captureEnabled=false,respond}={}) {
   const id=randomUUID(), nonce=randomBytes(32), requests=[];
   const server=net.createServer(socket=>{
     t.after(()=>socket.destroy());
@@ -190,13 +190,13 @@ async function androidPeer(t,{wrongProof=false,drop=false,filesEnabled=true,scre
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
   t.after(()=>server.close());
-  return {id,requests,address:{port:server.address().port,nonce:nonce.toString('base64'),filesEnabled,screenEnabled}};
+  return {id,requests,address:{port:server.address().port,nonce:nonce.toString('base64'),filesEnabled,screenEnabled,commandsEnabled,captureEnabled}};
 }
 
 const testSocket=()=>process.platform==='win32'?'\\\\.\\pipe\\kptest-'+randomUUID():undefined;
 
-const fileNames=['list_files','read_file','create_file'];
-const screenNames=['read_ui','open_settings','open_app','tap','scroll','back'];
+const fileNames=['phone_status','list_files','read_file','create_file'];
+const screenNames=['read_ui','find_apps','open_settings','open_app','quick_settings','tap','long_press','set_text','gesture','scroll','back','return_to_k','navigate_ui','wait_ui'];
 
 async function localCall(socketPath,request) {
   const stream=net.createConnection(socketPath);
@@ -234,6 +234,22 @@ test('concurrent Gemini rooms share one regular config while each relay enforces
   assert.equal(screenApp.requests.length,1);
 });
 
+test('diagnosis is available without a screen grant and cannot request contents or choose another session',async t=>{
+  const {env}=folder();
+  const status={screenGrant:'absent',screenState:'協助工具未連接'};
+  const app=await androidPeer(t,{screenEnabled:false,respond(socket,msg){
+    socket.write(JSON.stringify({seq:msg.seq,data:status})+'\n');
+  }});
+  const relay=await screen.relay(env,app.id,app.address,testSocket());
+  t.after(relay.close);
+  const mcp=launchMcp(t,relay.socketPath);
+  const ask=args=>mcp.call('tools/call',{name:'phone_status',arguments:args});
+  assert.equal((await ask({roomId:'different'})).isError,true);
+  assert.equal((await ask({snapshot:'x'})).isError,true);
+  assert.deepEqual(JSON.parse((await ask({})).content[0].text),status);
+  assert.deepEqual(app.requests,[{seq:1,tool:'phone_status',args:{}}]);
+});
+
 test('an absent screen flag or a string cannot open the screen', async t=>{
   for (const flag of [undefined,'true']) {
     const {env}=folder(), app=await androidPeer(t);
@@ -248,7 +264,7 @@ test('each turn exposes only the tool groups explicitly enabled by the user', as
   for (const [filesEnabled,screenEnabled,expected] of [
     [false,false,[]],
     [true,false,fileNames],
-    [false,true,screenNames],
+    [false,true,[...screenNames,'phone_status']],
     [true,true,[...screenNames,...fileNames]],
     ['true',null,[]]
   ]) {
@@ -261,6 +277,10 @@ test('each turn exposes only the tool groups explicitly enabled by the user', as
     const relay=await screen.relay(env,app.id,app.address,testSocket());
     t.after(relay.close);
     assert.deepEqual(relay.names,expected);
+    for (const [tool,args] of [['screenshot',{snapshot:'a'}],['run_command',{argv:['pwd']}]]){
+      assert.equal(typeof (await localCall(relay.socketPath,{tool,args})).error,'string');
+      assert.equal(app.requests.length,0);
+    }
     if (!expected.includes('create_file')) {
       assert.equal(typeof (await localCall(relay.socketPath,{tool:'create_file',args:{name:'a.txt',text:'x'}})).error,'string');
       assert.equal(app.requests.length,0);
@@ -277,6 +297,33 @@ test('each turn exposes only the tool groups explicitly enabled by the user', as
     assert.deepEqual(permissions.allow,[]);
     assert.ok(permissions.deny.includes('mcp(*)'),'empty tool names retain the general MCP denial');
   }
+});
+
+test('screen navigation passes one validated plan through MCP and returns a partial receipt on failure',async t=>{
+  const {env}=folder(), page={screen:'quick_settings',nodes:[],snapshot:'new'};
+  const reply={status:'stopped',attemptedSteps:1,verifiedSteps:1,page,reason:'無唯一目標'};
+  const app=await androidPeer(t,{respond(socket,{seq}){socket.write(JSON.stringify({seq,data:reply})+'\n');}});
+  const relay=await screen.relay(env,app.id,app.address,testSocket()); t.after(relay.close);
+  const mcp=launchMcp(t,relay.socketPath);
+  const call=(name,args)=>mcp.call('tools/call',{name,arguments:args});
+  const open={action:'quick_settings',expect:{screen:'quick_settings'}};
+  const hold={action:'long_press',label:'藍牙',expect:{screen:'app',package:'com.android.settings'}};
+  const plan={snapshot:'current',steps:[open,hold]};
+  for (const steps of [[],Array(5).fill(open),[open,{...hold,x:4}],[open,{...hold,label:''}],
+    [open,{action:'tap',expect:hold.expect}],[open,{...hold,expect:{screen:'other'}}],
+    [{action:'open_app',expect:hold.expect}],[{...open,app:'com.android.settings'}]]) {
+    assert.equal((await call('navigate_ui',{...plan,steps})).isError,true);
+  }
+  for (const args of [{expect:{screen:'app',extra:true},timeoutMs:40},{expect:{screen:'phone'},timeoutMs:8001}])
+    assert.equal((await call('wait_ui',args)).isError,true);
+  assert.equal(app.requests.length,0);
+  const stopped=await call('navigate_ui',plan);
+  assert.equal(stopped.isError,true);
+  assert.deepEqual(JSON.parse(stopped.content[0].text),reply);
+  assert.deepEqual(app.requests,[{seq:1,tool:'navigate_ui',args:plan}]);
+  const wait={expect:hold.expect,timeoutMs:500};
+  await call('wait_ui',wait);
+  assert.deepEqual(app.requests[1],{seq:2,tool:'wait_ui',args:wait});
 });
 
 test('stdio and relay preserve 32 KiB escaped and split UTF-8 project files with exact argument and result shapes',async t=>{
@@ -366,7 +413,7 @@ test('losing the Android response to create_file never submits a second creation
 
 test('actual Node stdio MCP relays allowed requests once, rejects arbitrary actions and loses ownership on close',{timeout:9000},async t=>{
   const {env}=folder();
-  const app=await androidPeer(t);
+  const app=await androidPeer(t,{captureEnabled:true,commandsEnabled:true});
   const relay=await screen.relay(env,app.id,app.address,testSocket());
   t.after(relay.close);
   const mcp=launchMcp(t,relay.socketPath);
@@ -375,13 +422,13 @@ test('actual Node stdio MCP relays allowed requests once, rejects arbitrary acti
   const call=(name,args)=>mcp.call('tools/call',{name,arguments:args});
   assert.equal((await call('shell',{command:'anything'})).isError,true);
   assert.equal((await call('open_app',{snapshot:'fixture',app:'other'})).isError,true);
-  assert.equal((await call('open_app',{snapshot:'fixture',app:'calculator',uri:'other'})).isError,true);
+  assert.equal((await call('open_app',{snapshot:'fixture',app:'example.unlisted',uri:'other'})).isError,true);
   assert.equal((await call('tap',{snapshot:'fixture',target:'a',x:'10'})).isError,true);
   const result=await call('read_ui',{});
   assert.equal(JSON.parse(result.content[0].text).title,'Display');
-  assert.equal((await call('open_app',{snapshot:'fixture',app:'calculator'})).isError,false);
+  assert.equal((await call('open_app',{snapshot:'fixture',app:'example.unlisted'})).isError,false);
   assert.deepEqual(app.requests,[{seq:1,tool:'read_ui',args:{}},
-    {seq:2,tool:'open_app',args:{snapshot:'fixture',app:'calculator'}}]);
+    {seq:2,tool:'open_app',args:{snapshot:'fixture',app:'example.unlisted'}}]);
   relay.close();
   assert.equal((await call('back',{snapshot:'fixture'})).isError,true);
   assert.equal(app.requests.length,2);
@@ -403,4 +450,109 @@ test('an imposter App cannot authenticate and loss of a response never replays a
   assert.equal(fail.isError,true);
   assert.match(fail.content[0].text,/未確認/);
   assert.equal(app.requests.length,1);
+});
+
+test('dynamic apps, single-window images and argv use the live relay, never a text-only screenshot',async t=>{
+  const {env,dir}=folder();
+  const app=await androidPeer(t,{commandsEnabled:true,captureEnabled:true,respond(socket,{tool,args,seq}) {
+    const data=tool==='screenshot'?{width:120,height:48,jpeg:'/9j/AA=='}:
+      tool==='run_command'?{approved:args.argv}:{status:'submitted'};
+    socket.write(JSON.stringify({seq,data})+'\n');
+  }});
+  const prefix=path.join(dir,'cli');
+  fs.mkdirSync(path.join(prefix,'bin'),{recursive:true});
+  const executable=process.platform==='win32'?'node.exe':'node';
+  fs.copyFileSync(process.execPath,path.join(prefix,'bin',executable));
+  const relay=await screen.relay({...env,PREFIX:prefix},app.id,app.address,testSocket(),dir);
+  t.after(relay.close);
+  const mcp=launchMcp(t,relay.socketPath);
+  const call=(name,args)=>mcp.call('tools/call',{name,arguments:args});
+  const snapshot='fixture';
+  for (const [tool,args] of [
+    ['find_apps',{query:'範例'}],['open_app',{app:'org.sample.unknown',snapshot}],
+    ['gesture',{snapshot,x:70,y:121,endX:350,endY:520,durationMs:910}],
+    ['long_press',{snapshot,target:'n22'}],['set_text',{snapshot,target:'n19',text:'測試文字'}],
+    ['quick_settings',{snapshot}],['return_to_k',{}]
+  ]) assert.equal((await call(tool,args)).isError,false);
+  const shot=await call('screenshot',{snapshot});
+  assert.deepEqual(shot.content[1],{type:'image',mimeType:'image/jpeg',data:'/9j/AA=='});
+  assert.ok(!shot.content[0].text.includes('jpeg'));
+  assert.equal((await call('run_command',{argv:['missing_tool_k_fixture']})).isError,true);
+  assert.equal((await call('run_command',{argv:[executable,'--version']})).isError,false);
+  const reply=await call('run_command',{argv:[executable,'-p','JSON.stringify(process.argv.slice(1))','a b','$(whoami)']});
+  assert.deepEqual(JSON.parse(reply.content[0].text),{exitCode:0,stdout:'["a b","$(whoami)"]\n',stderr:''});
+  const before=app.requests.length;
+  for (const argv of [[],['path/tool'],['id','\n'],['tool','\u202e'],['id',4]])
+    assert.equal((await call('run_command',{argv})).isError,true);
+  assert.equal((await call('gesture',{snapshot,x:70,y:121,endX:350,endY:520,durationMs:0})).isError,true);
+  assert.equal(app.requests.length,before);
+});
+
+test('a changed command grant cannot execute; a denial does not produce a success receipt',async t=>{
+  const {env,dir}=folder();
+  const app=await androidPeer(t,{commandsEnabled:true,captureEnabled:true,respond(socket,{seq}) {
+    socket.write(JSON.stringify(seq===1?{seq,error:'拒絕'}:{seq,data:{approved:['pwd']}})+'\n');
+  }});
+  const relay=await screen.relay(env,app.id,app.address,testSocket(),dir);
+  t.after(relay.close);
+  const mcp=launchMcp(t,relay.socketPath);
+  for(let i=0;i<2;i++)
+    assert.equal((await mcp.call('tools/call',{name:'run_command',arguments:{argv:['whoami']}})).isError,true);
+  assert.equal(app.requests.length,2);
+});
+
+test('closing the phone relay stops a running approved command without a second execution', async t=>{
+  const {env,dir}=folder();
+  const exe=process.platform==='win32'?'node.exe':'node';
+  fs.mkdirSync(path.join(dir,'bin'));
+  fs.copyFileSync(process.execPath,path.join(dir,'bin',exe));
+  const app=await androidPeer(t,{commandsEnabled:true,captureEnabled:true,respond(socket,{seq,args}) {
+    socket.write(JSON.stringify({seq,data:{approved:args.argv}})+'\n');
+  }});
+  const relay=await screen.relay(env,app.id,app.address,testSocket(),dir);
+  t.after(relay.close);
+  const mcp=launchMcp(t,relay.socketPath);
+  const argv=[exe,'-e',"require('fs').writeFileSync('running',String(process.pid));setTimeout(()=>{},10000)"];
+  const reply=mcp.call('tools/call',{name:'run_command',arguments:{argv}});
+  const running=path.join(dir,'commands','running');
+  const wait=()=>new Promise(r=>setTimeout(r,30));
+  for (let n=0;n<150 && (!fs.existsSync(running)||!fs.statSync(running).size);n++) await wait();
+  const pid=Number(fs.readFileSync(running,'utf8'));
+  assert.ok(Number.isSafeInteger(pid) && pid>0);
+  relay.close();
+  assert.equal((await reply).isError,true);
+  const exited=()=>{try {process.kill(pid,0);return false;} catch (e){return e.code==='ESRCH';}};
+  for (let n=0;n<100 && !exited();n++) await wait();
+  assert.ok(exited());
+  assert.equal(app.requests.length,1);
+});
+
+test('approved system fallback and diagnostics both omit Termux linker overrides', async t=>{
+  const {env,dir}=folder();
+  const app=await androidPeer(t,{commandsEnabled:true,captureEnabled:true,respond(socket,{seq,args}) {
+    socket.write(JSON.stringify({seq,data:{approved:args.argv,system:seq===2}})+'\n');
+  }});
+  fs.mkdirSync(path.join(dir,'bin'));
+  fs.writeFileSync(path.join(dir,'bin','id'),'fixture');
+  const calls=[];
+  const cp=(await import('node:child_process')).default;
+  t.mock.method(cp,'spawn',(exe,args,options)=>{
+    calls.push({exe,env:options.env});
+    return spawn(process.execPath,['-e',''],{windowsHide:true});
+  });
+  const relay=await screen.relay({...env,LD_PRELOAD:'test',LD_LIBRARY_PATH:'test',ANDROID_ROOT:'/system'},app.id,app.address,testSocket(),dir);
+  t.after(relay.close);
+  for (const name of ['dumpsys','id','id']) {
+    const result=await localCall(relay.socketPath,{tool:'run_command',args:{argv:[name]}});
+    assert.equal(result.data.exitCode,0);
+  }
+  for (const [i,name] of ['dumpsys','id'].entries()) {
+    assert.equal(calls[i].exe,path.join('/system/bin',name));
+    assert.equal(calls[i].env.LD_PRELOAD,undefined);
+    assert.equal(calls[i].env.LD_LIBRARY_PATH,undefined);
+    assert.equal(calls[i].env.PATH,'/system/bin');
+    assert.equal(calls[i].env.ANDROID_ROOT,'/system');
+  }
+  assert.equal(calls[2].exe,path.join(dir,'bin','id'));
+  assert.equal(calls[2].env.LD_PRELOAD,'test');
 });

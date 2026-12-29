@@ -335,9 +335,11 @@ function nativeTurn(provider, argv, text, previous, env, cwd, control, run = spa
       else if (status === 'completed' && exitCode === 0 && seenSession && answer.trim()) error = '';
       else {
         status = 'unknown';
-        error = stopSent
-          ? '已要求停止，原生核心未回報這次對話的終態。'
-          : reason(detail || diagnostic, '未取得完整的原生對話結果。', cwd);
+        if (nativeStatus === 'completed' && answer.trim() && exitCode !== 0)
+          error = 'AI 已有回覆，但手機程序未正常結束，先前送出的操作仍需核對。';
+        else if (stopSent)
+          error = '已要求停止，手機上的執行程序已結束。未取得完整的最終結果，先前送出的操作仍需核對。';
+        else error = reason(detail || diagnostic, '未取得完整的原生對話結果。', cwd);
       }
       resolve({
         status,
@@ -375,9 +377,97 @@ function cancellation(dir, id) {
   };
 }
 
+// WebRTC carries microphone audio directly. The phone's signed-in Codex owns signaling only.
+async function dictate(input, env, cwd, link, run = spawn) {
+  const {signal} = link;
+  const [exe, args] = command('gpt', env, ['app-server', '--stdio']);
+  const child = run(exe, args, {cwd, env, detached:process.platform !== 'win32', stdio:['pipe','pipe','ignore']});
+  const lines = readline.createInterface({input:child.stdout, crlfDelay:Infinity});
+  const failure = new PublicError('手機 GPT 訂閱聽寫未能連線或意外中斷。');
+  let serial=0, threadId, pending, answered=false, ended=false, done;
+  const outcome = new Promise(resolve=>{done=resolve;});
+  const end = ok => {
+    ended=true;
+    pending?.reject(failure);
+    done(ok);
+  };
+  const abort=()=>end(true);
+  const timer=setTimeout(()=>end(false),30000);
+  const send=msg=>child.stdin.write(JSON.stringify(msg)+'\n');
+  const rpc=(method,params)=>new Promise((resolve,reject)=>{
+    if (ended || signal.aborted) return reject(failure);
+    pending={resolve,reject,id:++serial};
+    send({method,params,id:serial});
+  });
+  const closed=new Promise(resolve=>child.once('close',()=>{end(false);resolve();}));
+  child.on('error',()=>end(false));
+  child.stdin.on('error',()=>end(false));
+  signal.addEventListener('abort',abort,{once:true});
+  lines.on('line',line=>{
+    if (ended) return;
+    try {
+      const msg=JSON.parse(line);
+      if (msg.method && msg.id != null) {
+        send({id:msg.id,error:{code:-32601,message:'No tools in dictation'}});
+      } else if (pending && msg.id===pending.id) {
+        const p=pending;
+        pending=null;
+        if (msg.error) p.reject(failure); else p.resolve(msg.result);
+      } else if (threadId && msg.params?.threadId===threadId) {
+        if (msg.method==='thread/realtime/sdp' && !answered) {
+          const sdp=msg.params.sdp;
+          if (typeof sdp!=='string' || !sdp.startsWith('v=0') || sdp.length>65536) return end(false);
+          answered=true;
+          clearTimeout(timer);
+          link.answer(sdp);
+        }
+        if (msg.method==='thread/realtime/error') end(false);
+        if (msg.method==='thread/realtime/closed') end(answered);
+      }
+    } catch { end(false); }
+  });
+  try {
+    await rpc('initialize',{clientInfo:{name:'k_harness_phone',version:'1.0.14'},capabilities:{experimentalApi:true}});
+    send({method:'initialized'});
+    if ((await rpc('account/read',{refreshToken:false}))?.account?.type!=='chatgpt')
+      throw new PublicError('請先在手機 Termux 登入 ChatGPT 訂閱。');
+    const {config}=await rpc('config/read',{includeLayers:false});
+    const prompt='只將使用者原話聽寫成臺灣繁體中文，包含口述指令。不回答、不執行也不委派。拼寫參考：DeepSeek、DeepSeek Harness、Claude、Sonnet、Haiku、Antigravity、Grok、Gemma、K Harness。';
+    const {thread}=await rpc('thread/start',{
+      ephemeral:true,environments:[],sandbox:'read-only',approvalPolicy:'never',
+      modelProvider:'openai',allowProviderModelFallback:false,dynamicTools:[],
+      developerInstructions:prompt,baseInstructions:prompt,
+      config:{project_doc_max_bytes:0,web_search:'disabled',memories:{use_memories:false,generate_memories:false},
+        features:{shell_tool:false,unified_exec:false,apps:false,multi_agent:false,plugins:false,hooks:false,
+          goals:false,browser_use:false,tool_suggest:false,code_mode:false,skill_search:false},
+        mcp_servers:Object.fromEntries(Object.keys(config.mcp_servers??{}).map(n=>[n,{enabled:false,command:process.execPath,args:['--version']}]))}
+    });
+    threadId=thread?.id;
+    if (!UUID.test(threadId)) throw failure;
+    await rpc('thread/realtime/start',{threadId,version:'v3',outputModality:'audio',transport:{type:'webrtc',sdp:input.sdp},
+      includeStartupContext:false,clientManagedHandoffs:true,prompt});
+    if (!await outcome) throw failure;
+    return {status:'closed'};
+  } finally {
+    signal.removeEventListener('abort',abort);
+    clearTimeout(timer);
+    ended=true;
+    if (threadId && child.stdin.writable) send({id:++serial,method:'thread/realtime/stop',params:{threadId}});
+    child.stdin.end();
+    const kill=setTimeout(()=>{
+      try {
+        if (process.platform==='win32') child.kill();
+        else if (child.pid && child.exitCode===null && child.signalCode===null) process.kill(-child.pid,'SIGKILL');
+      } catch { /* Already exited. */ }
+    },4000);
+    await closed;
+    clearTimeout(kill);
+  }
+}
+
 async function handle(input, env) {
   const {op, id, provider, project, model, session, text} = input;
-  if (!UUID.test(id) || !['gemini', 'gpt'].includes(provider) || !['models', 'turn', 'stop'].includes(op))
+  if (!UUID.test(id) || !['gemini', 'gpt'].includes(provider) || !['models', 'turn', 'stop','dictate'].includes(op))
     throw new PublicError('手機核心要求格式錯誤。');
   const base = path.join(env.HOME, '.k-harness-phone');
   const stops = path.join(base, 'stops');
@@ -388,6 +478,13 @@ async function handle(input, env) {
   }
   const cwd = op === 'turn' && UUID.test(project) ? path.join(base, 'projects', project) : path.join(base, 'probe');
   fs.mkdirSync(cwd, {recursive: true, mode: 0o700});
+  if (op==='dictate') {
+    if (provider!=='gpt' || typeof input.sdp!=='string' || !input.sdp.startsWith('v=0') || input.sdp.length>65536)
+      throw new PublicError('無法確認聽寫連線。');
+    const screen = typeof kPhoneScreenModule === 'function' ? kPhoneScreenModule() : require('./phone-screen.cjs');
+    const link=await screen.relay(env,id,input.address,undefined,undefined,true);
+    try { return await dictate(input,env,cwd,link); } finally { link.close(); }
+  }
   verify(provider, env, cwd);
   if (op === 'models') {
     const result = inspect(
@@ -411,7 +508,7 @@ async function handle(input, env) {
     if (input.screen) {
       const screen = typeof kPhoneScreenModule === 'function' ? kPhoneScreenModule() : require('./phone-screen.cjs');
       try {
-        relay = await screen.relay(env, id, input.screen);
+        relay = await screen.relay(env, id, input.screen, undefined, cwd);
         delete input.screen;
         if (!relay.names?.length) throw Error('no phone tools enabled');
         const argv = await screen.config(provider, env, cwd, relay.names);
@@ -462,5 +559,5 @@ if (process.argv[1] === 'k-phone-core') {
 }
 module.exports = {
   childEnvironment, command, models: (provider, text) => modelCatalog(provider, text).models,
-  turnArgs, verify, nativeTurn, cancellation, handle, encode
+  turnArgs, verify, nativeTurn, cancellation, handle, encode, dictate
 };

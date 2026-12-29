@@ -18,7 +18,8 @@ import {createGrokWorker} from './grok-worker.mjs';
 import {createDeepSeekWorker} from './dsh-worker.mjs';
 import {createApiWorker, API_OUTPUT_FILES_NOTE} from './api-worker.mjs';
 import {randomUUID} from 'node:crypto';
-import {createWorkerWatch, workerObservation, workerNeedsAttention, workerNoticeKey} from './worker-watch.mjs';
+import {quotaZeroUntil} from './quota-zero.mjs';
+import {createWorkerWatch, workerObservation, workerNeedsAttention, workerNoticeKey, quotaStatus} from './worker-watch.mjs';
 
 import {
   normalizeWorkerPolicy,
@@ -347,6 +348,14 @@ export async function createLunaBridge({
     pendingHandoffs.length = 0;
     handoffObservations.clear();
     for (const listeners of waiters.values()) for (const wake of listeners) wake();
+    // A notice still queued for the previous intent cannot open a new turn.
+    for (const [id, handle] of processRuns) {
+      const record = records.get(id);
+      handle.stopQuota?.();
+      if (!quotaStatus(record)) continue;
+      delete record.inspection;
+      changed(record);
+    }
     geminiOptions.accounts?.cancelWorkerHandoff?.({parentId});
   }
   const defaults = normalizeWorkerPolicy(workerPolicy);
@@ -411,7 +420,7 @@ export async function createLunaBridge({
       revisions.set(record.requestId, (revisions.get(record.requestId) ?? 0) + 1);
       record.status = 'running';
       record.pendingQuestion = {id: randomUUID(), text: question.trim()};
-      delete record.inspection;
+      if (!quotaStatus(record)) delete record.inspection;
       changed(record);
     }
     return waiter.promise;
@@ -1082,6 +1091,33 @@ export async function createLunaBridge({
                   record.pid = pid;
                   record.status = 'running';
                   record.startedAt = new Date().toISOString();
+                  const account = geminiOptions.officialGeminiAccount;
+                  if (provider === 'gemini' && /^gemini-/i.test(model) && account?.observeQuota && epoch === handoffEpoch) {
+                    let timer;
+                    const update = quota => {
+                      if (closed || closing || epoch !== handoffEpoch || record.cancelRequested || record.settled) return;
+                      const prior = quotaStatus(record) && record.inspection;
+                      const until = quota?.status === 'ready' && Number.isFinite(Date.parse(quota.checkedAt))
+                        ? quotaZeroUntil(quota) : null;
+                      clearTimeout(timer);
+                      if (!until) {
+                        if (prior) {
+                          delete record.inspection;
+                          changed(record);
+                        }
+                        return;
+                      }
+                      timer = setTimeout(() => update(account.quota), Math.min(2147483647, until - Date.now()));
+                      timer.unref?.();
+                      if (prior?.until === until) return;
+                      record.inspection = {kind: 'quota', source: 'official', checkedAt: quota.checkedAt, until,
+                        noticeId: prior?.noticeId ?? 'quota-' + randomUUID(),
+                        reason: '官方查核確認額度已用完，工單尚未確認停止。請等待原工單結果，不要重送。'};
+                      changed(record);
+                    };
+                    const unsubscribe = account.observeQuota(update);
+                    handle.stopQuota = () => { clearTimeout(timer); unsubscribe?.(); };
+                  }
                   void persist(record)
                     .then(() => changed(record))
                     .catch(() => {});
@@ -1095,6 +1131,8 @@ export async function createLunaBridge({
             )
             .then(({result, error, nestedError}) => {
               withdrawQuestion(record);
+              handle.stopQuota?.();
+              if (quotaStatus(record)) delete record.inspection;
               if (!error) Object.assign(record, result);
               else
                 Object.assign(record, processFailure(error, provider), {
@@ -1211,6 +1249,11 @@ export async function createLunaBridge({
     if (activeRecord && !activeRecord.settled && ownedRequests.has(requestId)) {
       activeRecord.cancelRequested = true;
       const run = processRuns.get(requestId);
+      run?.stopQuota?.();
+      if (quotaStatus(activeRecord)) {
+        delete activeRecord.inspection;
+        changed(activeRecord);
+      }
       run?.controller.abort();
       if (questions.has(requestId)) {
         // Revoke the parent's ability to answer immediately. A Codex tool
@@ -1401,11 +1444,17 @@ export async function createLunaBridge({
       if (result.scheduling?.status !== 'waiting' && accountQueryId === requestId) accountQueryId = null;
       return result;
     },
-    async wait({requestId, timeoutMs = geminiOnly ? null : 30000, signal}) {
+    async wait({requestId, timeoutMs = geminiOnly ? null : 30000, signal, noticeDelivered}) {
       if (timeoutMs !== null && (!Number.isFinite(timeoutMs) || timeoutMs < 0)) throw new Error('timeoutMs 無效。');
       signal?.throwIfAborted();
       const epoch = handoffEpoch;
-      const readSnapshot = async () => {
+      // With a gateway, only resultReady acknowledges delivery after successful formatting.
+      // An explicit false must preserve an unacknowledged warning. Direct callers use lastQuota.
+      const newQuota = record => quotaStatus(record) && !record.pendingQuestion && !record.cancelRequested &&
+        (record.inspection.until == null || record.inspection.until > Date.now()) &&
+        !(noticeDelivered?.(record.inspection.noticeId) ??
+          (processRuns.get(requestId)?.lastQuota === record.inspection.noticeId));
+      const readSnapshot = async (delivering = true) => {
         if (records.get(requestId)?.settled) {
           await processRuns.get(requestId)?.completion;
           // A settled record gets no further saves, so a failed last write would reject every wait forever.
@@ -1417,6 +1466,9 @@ export async function createLunaBridge({
           throw Error('來源意圖或連線已變更，等待已取消；原工單未停止或重送。');
         const record = snapshotRecord(records.get(requestId)),
           scheduling = handoffObservations.get(requestId);
+        const handle = processRuns.get(requestId);
+        if (delivering && handle && quotaStatus(record) && !record.pendingQuestion)
+          handle.lastQuota = record.inspection.noticeId;
         return scheduling
           ? {
               ...(record ?? {requestId, dispatch: 'not-started', status: 'not-started', settled: true}),
@@ -1424,10 +1476,11 @@ export async function createLunaBridge({
             }
           : record;
       };
-      const snapshot = handoffObservations.has(requestId) ? await readSnapshot() : await inspect({requestId});
+      const snapshot = handoffObservations.has(requestId) ? await readSnapshot(false) : await inspect({requestId});
       const schedulingWaiting = () => handoffObservations.get(requestId)?.status === 'waiting';
       if (
         timeoutMs === 0 ||
+        newQuota(snapshot) ||
         (!schedulingWaiting() &&
           (!snapshot ||
             snapshot.settled ||
@@ -1461,8 +1514,9 @@ export async function createLunaBridge({
         const wake = () => {
           if (epoch !== handoffEpoch || closed || closing)
             return finish(new Error('來源意圖或連線已變更，等待已取消；原工單未停止或重送。'));
-          if (schedulingWaiting()) return;
           const record = records.get(requestId);
+          if (newQuota(record)) return finish();
+          if (schedulingWaiting()) return;
           const approval = record?.waitingForApproval ?? 0,
             newApproval = approval > seenApproval;
           seenApproval = approval;
@@ -1471,7 +1525,7 @@ export async function createLunaBridge({
             record.settled ||
             record.pendingQuestion ||
             newApproval ||
-            (workerNeedsAttention(record) && workerNoticeKey(record) !== seenNotice)
+            (!quotaStatus(record) && workerNeedsAttention(record) && workerNoticeKey(record) !== seenNotice)
           )
             finish();
         };

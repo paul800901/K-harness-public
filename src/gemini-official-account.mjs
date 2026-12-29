@@ -7,13 +7,15 @@ const changingNote = 'Gemini 帳號正在變更，請先完成或取消官方登
 // The HTTP interface, room controllers and workers share one official session.
 // Keep the quota, its retry deadline and outstanding native reads with that session.
 export function createOfficialGeminiAccount(login, onChange = () => {}) {
-  const reads = new Set();
+  const reads = new Set(), observers = new Set();
   let quota = emptyQuota('尚未取得 Antigravity 官方額度。'), lastAttempt = 0, pendingRead;
   let revision = 0, action = null, loginPending = false;
   const unavailable = () => unknown(changingNote);
   const changing = () => !!action || loginPending;
   const invalidate = note => {
     revision++;
+    for (const notify of observers) notify(null);
+    observers.clear();
     quota = emptyQuota(note);
     lastAttempt = 0;
     pendingRead = null;
@@ -32,6 +34,7 @@ export function createOfficialGeminiAccount(login, onChange = () => {}) {
         if (value.auth?.status === 'signed-out' || value.installed === false) quota = emptyQuota(value.reason);
         else quota = value.quota ?? {...quota, status: quota.windows.length ? 'stale' : 'unavailable',
           note: value.reason ?? '無法取得官方額度。'};
+        for (const notify of observers) notify(quota);
         onChange();
       }
       return value;
@@ -43,6 +46,13 @@ export function createOfficialGeminiAccount(login, onChange = () => {}) {
     return result;
   };
   return {
+    // Observe the same official reads as the UI. A login change ends this subscription.
+    observeQuota(notify) {
+      if (changing()) return;
+      observers.add(notify);
+      notify(quota);
+      return () => observers.delete(notify);
+    },
     get quota() { return quota; },
     get loginPending() { return loginPending; },
     get busy() { return changing(); },

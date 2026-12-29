@@ -275,6 +275,7 @@ public class MainActivity extends Activity {
         if (!selected && remoteSelection != null) remoteSelection.finish();
         web.clearFocus();
         phone.view().clearFocus();
+        if (selected) PhoneCommand.leave(this);
         computer = selected;
         updateModeSwitch();
         web.setVisibility(selected ? View.VISIBLE : View.GONE);
@@ -297,6 +298,7 @@ public class MainActivity extends Activity {
             web.onResume();
             web.requestFocus();
         } else {
+            PhoneCommand.foreground = this;
             phone.resume();
             phone.view().requestFocus();
         }
@@ -328,6 +330,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        PhoneCommand.leave(this);
         backGeneration++;
         web.onPause();
         phone.pause();

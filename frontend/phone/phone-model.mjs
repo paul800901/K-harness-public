@@ -119,7 +119,8 @@ export function readSnapshot(data) {
   }));
   const runs = list(data?.runs, r => text(r.id) && text(r.roomId));
   const cores = data?.cores && typeof data.cores === 'object' ? data.cores : {};
-  return {projects, rooms, runs, cores, ...(typeof data?.screenTools === 'boolean' ? {screenTools:data.screenTools} : {})};
+  return {projects, rooms, runs, cores,
+    ...(typeof data?.screenTools === 'boolean' ? {screenTools:data.screenTools} : {})};
 }
 
 export const ACTIVE = new Set(['running', 'stopping']);
@@ -308,6 +309,8 @@ export function runStatusText(run) {
     case 'stopped':
       return '已停止';
     case 'unknown':
+      if (run.kind === 'message' && run.awaitingTermux === false && !run.owned && !run.canStop)
+        return reason ? `結果待確認。${reason}` : '結果待確認，沒有自動重跑。';
       if (run.canStop === true) return `狀態未知${reason ? `：${reason}` : ''}（原工作仍可停止）`;
       return `狀態未知${reason ? `：${reason}` : '（沒有自動重跑）'}`;
     default:

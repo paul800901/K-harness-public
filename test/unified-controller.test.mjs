@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, mkdir} from 'node:fs/promises';
+import {mkdtemp, mkdir, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createUnifiedController} from '../src/unified-controller.mjs';
@@ -193,7 +193,7 @@ async function fixture({
       close: async () => {}
     }),
     root,
-    codexFactory: () => codex,
+    codexFactory: ({desktopStop}) => Object.assign(codex, {desktopStop}),
     claudeFactory: () => {
       claude = createFake('claude', root);
       return claude;
@@ -209,6 +209,26 @@ async function fixture({
     }
   };
 }
+
+test('human messages and stop interrupt active desktop navigation even when steer is unavailable', async () => {
+  const {controller, codex, root} = await fixture();
+  try {
+    await controller.open({model: CODEX_MODEL});
+    Object.assign(codex.state, {busy: true, status: 'working', capabilities: {steer: false}});
+    await mkdir(path.join(root, '.runtime'), {recursive:true});
+    const {file} = codex.desktopStop;
+    await writeFile(file, '');
+    await controller.send({source:'schedule', text:'routine'});
+    assert.equal(await readFile(file, 'utf8'), '');
+    assert.equal((await controller.send({text:'等一下'})).queued, true);
+    assert.equal(await readFile(file, 'utf8'), '!');
+    await writeFile(file, '');
+    await controller.stop();
+    assert.equal(await readFile(file, 'utf8'), '!');
+  } finally {
+    await controller.close();
+  }
+});
 
 function createFake(
   provider,

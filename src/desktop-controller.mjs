@@ -52,10 +52,12 @@ import {normalizeFileSearchQuery, validateNativeReviewRequest} from './native-ac
 import {withBrowserMcp, browserSessionKey} from './browser-mcp-config.mjs';
 import {createLunaBridge, lunaResult} from './luna-bridge.mjs';
 import {
-  discardStaleWorkerQuestions,
+  discardStaleWorkerNotices,
   workerNoticeKey,
   workerNoticeCurrent,
   workerNoticeText,
+  workerStatusTitle,
+  quotaStatus,
   workerNeedsAttention
 } from './worker-watch.mjs';
 import {codexInput, projectUserAttachments, supportsAudio} from './codex-attachments.mjs';
@@ -65,6 +67,7 @@ import {codexAuthExpired, reportAuthExpired} from './auth-expiry.mjs';
 // One active conversation. Official runtime remains the history authority.
 export function createDesktopController({
   root,
+  desktopStop,
   executable,
   hostFactory = openCodexHost,
   bridgeFactory = createLunaBridge,
@@ -1645,7 +1648,7 @@ export function createDesktopController({
       return (await ensureFlashBridge()).start(args);
     },
     inspect: args => ensureFlashBridge().then(value => value.inspect(args)),
-    wait: args => ensureFlashBridge().then(value => value.wait(args)),
+    wait: args => ensureFlashBridge().then(value => value.wait({...args, noticeDelivered: key => !!flashNotifications[key]})),
     async answer(args, meta) {
       assertMainCodexCaller(meta, '只能由目前主對話回覆工人提問。');
       // A live question already has a bridge. Do not yield between checking the caller and answering it.
@@ -2032,6 +2035,7 @@ export function createDesktopController({
       return;
     for (const [id, record] of flashQueue)
       if (
+        flashNotifications[workerNoticeKey(record)] ||
         (record.provider === 'codex' &&
           isNativeWorker(record) &&
           (record.epoch !== requestEpoch || stopRequested || state.goal?.status === 'paused')) ||
@@ -2083,7 +2087,7 @@ export function createDesktopController({
       completed = false,
       requeued = false,
       discardedQuestions = false,
-      questionsOnly = false;
+      priorityOnly = false;
     try {
       if (recovery) {
         if (recovery.notBefore > Date.now()) return;
@@ -2152,10 +2156,10 @@ export function createDesktopController({
         )
           return;
         if (rows.some(w => w.settled !== true)) {
-          if (recovery || state.status !== 'completed' || !eligibleNotices().some(row => row.pendingQuestion)) return;
+          if (recovery || state.status !== 'completed' || !eligibleNotices().some(row => row.pendingQuestion || quotaStatus(row))) return;
           // Deliver the live question without consuming the held account receipt.
           handoff = null;
-          questionsOnly = true;
+          priorityOnly = true;
         } else {
           for (const id of [
             parent,
@@ -2174,7 +2178,7 @@ export function createDesktopController({
         state.status = 'working';
         activity.begin();
       }
-      batch = eligibleNotices().filter(row => !questionsOnly || row.pendingQuestion);
+      batch = eligibleNotices().filter(row => !priorityOnly || row.pendingQuestion || quotaStatus(row));
       for (const record of batch) flashQueue.delete(record.requestId);
       for (const record of batch) if (record.settled) flashArmed.delete(record.requestId);
       const native = batch.some(record => record.provider === 'codex' && isNativeWorker(record));
@@ -2191,7 +2195,7 @@ export function createDesktopController({
       if (!current()) return;
       await markSubmitted();
       if (!current()) return;
-      discardStaleWorkerQuestions(batch, results, state.workers, flashNotifications);
+      discardStaleWorkerNotices(batch, results, state.workers, flashNotifications);
       if (!batch.length && !recovery && !handoff) {
         state.busy = false;
         state.status = 'completed';
@@ -2290,7 +2294,7 @@ export function createDesktopController({
       if (batch.length)
         state.tools.push({
           id: `flash-completion:${batch.map(workerNoticeKey).join(':')}`,
-          name: questionOnly ? '工人提問' : attention ? '子代理狀態待確認' : native ? '原生子代理終止' : '子代理結果',
+          name: questionOnly ? '工人提問' : attention ? '子代理' + workerStatusTitle(batch) : native ? '原生子代理終止' : '子代理結果',
           status: 'completed',
           details: results,
           output: text.slice(0, 20000),
@@ -2299,11 +2303,13 @@ export function createDesktopController({
       if (batch.length && !questionOnly)
         addNotice(
           'info',
-          attention
-            ? '子代理狀態待確認已交給主代理判斷；尚未確認完成或停止。'
-            : native
-              ? '原生子代理終止已交給主代理核對；不代表交付成功。'
-              : '子代理結果已交給 Codex 主代理驗收。',
+          batch.some(quotaStatus)
+            ? 'Gemini 子代理額度已用完，已通知主代理等候原工單結果。'
+            : attention
+              ? `子代理${workerStatusTitle(batch)}，已通知主代理核對原工單。`
+              : native
+                ? '原生子代理終止已交給主代理核對；不代表交付成功。'
+                : '子代理結果已交給 Codex 主代理驗收。',
           attention ? 'worker-attention' : 'worker-completion',
           deliveredTurnId
         );
@@ -3296,7 +3302,7 @@ export function createDesktopController({
         changed();
         try {
           const workspace = await validateWorkspace(relocation?.workspace ?? saved?.workspace ?? state.workspace);
-          const desktop = componentEnabled('desktop') && await desktopControlMcp({root, fullAccess: access === 'danger-full-access'});
+          const desktop = componentEnabled('desktop') && await desktopControlMcp({root, desktopStop, fullAccess: access === 'danger-full-access'});
           // Resuming a thread already loaded on this app-server keeps its MCP processes,
           // so adding or removing desktop control needs a fresh host; history stays native.
           // A manual fork repurposes this controller for the child. Release the
@@ -3928,6 +3934,7 @@ export function createDesktopController({
       accessMode,
       permissionConfirmed,
       source = 'local',
+      onVoiceTurn,
       discussionTurn
     }) {
       let attempted = false;
@@ -4040,7 +4047,7 @@ export function createDesktopController({
           changed();
           const input = codexInput(text, attachments, {audio: supportsAudio(state)});
           let wasPrepared = false,
-            sendOwnership;
+            sendOwnership, sentTurnId;
           try {
             if (discussionTurn) {
               await flushUiTiming();
@@ -4070,7 +4077,7 @@ export function createDesktopController({
               input,
               ...turnPermissions(access, state.workspace)
             });
-            const sentTurnId = result.turn.id;
+            sentTurnId = result.turn.id;
             if (discussionTurn) await discussionTurn.bind({turnId: sentTurnId});
             message(sentMessage.id, 'user', text, attachments, sentTurnId);
             if (sendOwnership && goalTurn === sendOwnership) {
@@ -4125,6 +4132,7 @@ export function createDesktopController({
               state.error = '訊息已送出，但工作名稱或設定未保存；請勿重送訊息。';
             }
           }
+          if (typeof onVoiceTurn === 'function') onVoiceTurn(sentTurnId, sentTurnId);
           return {sent: true};
         } finally {
           finishSubmission();
@@ -4189,6 +4197,7 @@ export function createDesktopController({
         const input = codexInput(acceptedText, attachments, {audio: supportsAudio(state)});
         attempt.inputText = input[0].text;
         cancelGeminiHandoff();
+        desktopStop?.interrupt();
         beforeSteer?.();
         attempted = true;
         const result = await activeHost.request('turn/steer', {

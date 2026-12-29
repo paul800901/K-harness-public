@@ -17,7 +17,7 @@ function WorkerRow({row, models, online, now}) {
   return (
     <li className="worker-activity-row">
       <strong>{modelLabel}</strong>
-      <span data-status={status === '執行中' ? 'running' : status === '等待' ? 'waiting' : 'unresolved'}>{status}</span>
+      <span data-status={status === '執行中' ? 'running' : ['等待', '暫無新活動'].includes(status) ? 'waiting' : 'unresolved'}>{status}</span>
     </li>
   );
 }
@@ -55,7 +55,7 @@ export function WorkerActivityPopover({state, models = [], loadModels, onCatalog
       ) : (
         <button
           type="button"
-          className={`status worker-activity ${!connected || health.some(item => item.unknown || item.quiet) ? 'warning' : ''}`}
+          className={`status worker-activity ${!connected || health.some(item => item.unknown || item.quota || item.kind === 'confirmation') ? 'warning' : ''}`}
           aria-haspopup="dialog"
           ref={menu.trigger}
           aria-expanded={menu.open}

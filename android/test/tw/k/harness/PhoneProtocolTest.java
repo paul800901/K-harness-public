@@ -730,6 +730,48 @@ public final class PhoneProtocolTest {
         catch (Throwable error) { error.printStackTrace(System.out); System.exit(1); }
     }
 
+    /** An emulator-only local test peer. Production code never contains this class. */
+    static final class ScreenRun implements AutoCloseable {
+        final PhoneScreenProtocolTest.Peer peer;
+        final TestTermux transport;
+        final PhoneBackend backend;
+        final JSONObject turn;
+
+        ScreenRun(PhoneBackend backend,TestTermux transport,String run) throws Exception {
+            this.backend=backend;
+            this.transport=transport;
+            turn=transport.last;
+            peer=new PhoneScreenProtocolTest.Peer(turn.getJSONObject("screen"),run,true);
+        }
+        void localExit() throws Exception {
+            report(backend,turn,"status","unknown","processExited",true,
+                    "session",ROOM_SESSION,"error","手機上的執行程序已結束。AI 未回報最終結果。");
+            JSONObject state=runByKey(data(backend,"snapshot"),"avd");
+            check("unknown".equals(state.getString("status")) && !state.getBoolean("awaitingTermux")
+                    && !state.getBoolean("canStop") && transport.turns==1,"closed locally without provider outcome");
+        }
+        void finish(boolean stopped) throws Exception {
+            if (stopped) {
+                check("stop".equals(transport.last.optString("op")) && turn.getString("id").equals(transport.last.getString("id")),"same run");
+                check("stopping".equals(runByKey(data(backend,"snapshot"),"avd").getString("status")),"request only");
+            }
+            report(backend,turn,"status",stopped?"stopped":"completed","session",ROOM_SESSION,"exitCode",0,"output","fixture");
+            check((stopped?"stopped":"completed").equals(runByKey(data(backend,"snapshot"),"avd").getString("status")),"confirmed receipt");
+        }
+        public void close() throws java.io.IOException { peer.close(); }
+    }
+    static ScreenRun screenPeer(File directory) throws Exception {
+        base=directory;
+        TestTermux transport=new TestTermux();
+        PhoneBackend backend=new PhoneBackend(context(),transport);
+        data(backend,"refreshCore","provider","gpt");
+        report(backend,transport.last,"status","ready","models",new JSONArray().put("gpt-fixture"));
+        String project=data(backend,"createProject","name","AVD").getString("id");
+        String room=data(backend,"createRoom","projectId",project,"title","AVD","provider","gpt").getString("id");
+        String run=data(backend,"startRun","kind","message","roomId",room,"text","fixture","model","gpt-fixture","requestId","avd").getString("runId");
+        return new ScreenRun(backend,transport,run);
+    }
+
     private static void screen() throws Exception {
         TestTermux transport = new TestTermux();
         PhoneBackend backend = new PhoneBackend(context(),transport);

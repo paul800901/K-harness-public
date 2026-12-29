@@ -21,7 +21,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -39,59 +39,92 @@ final class PhoneScreenConnection {
     interface Action { JSONObject use(PhoneAccessibilityService.Session screen, String tool, JSONObject args) throws Exception; }
     private final Executor ui;
     private final Action action;
-    private final boolean filesEnabled;
+    private final boolean filesEnabled, captureEnabled, commandsEnabled;
     private final byte[] key = new byte[32];
     private final ServerSocket listener;
     private PhoneAccessibilityService.Session screen;
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService io = Executors.newSingleThreadScheduledExecutor();
+    private PhoneNavigation navigation;
+    private java.util.function.Consumer<String> answer;
+    private boolean answered;
     private Socket peer;
-    private boolean authenticated, pending;
+    private boolean authenticated, pending, screenRevoked;
     private long lastSeq;
+    private java.util.concurrent.CompletableFuture<JSONObject> waiting;
 
-    private PhoneScreenConnection(PhoneBackend backend, String id, boolean filesEnabled, boolean screenEnabled, Executor ui, Action action) throws IOException {
+    private PhoneScreenConnection(PhoneBackend backend, String id, boolean filesEnabled, boolean screenEnabled, boolean captureEnabled, boolean commandsEnabled, Executor ui, Action action) throws IOException {
         this.backend = backend; this.id = id;
         this.filesEnabled = filesEnabled;
+        this.captureEnabled = screenEnabled && captureEnabled;
+        this.commandsEnabled = commandsEnabled;
         this.screen = screenEnabled ? new PhoneAccessibilityService.Session() : null;
         this.ui = ui; this.action = action;
         random.nextBytes(key);
         listener = new ServerSocket(0, 4, InetAddress.getByAddress(new byte[]{127,0,0,1}));
     }
 
-    static synchronized JSONObject open(PhoneBackend backend, String id, boolean filesEnabled, boolean screenEnabled) throws Exception {
-        return open(backend, id, filesEnabled, screenEnabled && PhoneAccessibilityService.available(), task -> {
+    static synchronized JSONObject open(PhoneBackend backend, String id, boolean filesEnabled, boolean screenEnabled, boolean captureEnabled, boolean commandsEnabled) throws Exception {
+        return open(backend, id, filesEnabled, screenEnabled && PhoneAccessibilityService.available(), captureEnabled, commandsEnabled, task -> {
             if (!new Handler(Looper.getMainLooper()).post(task)) throw new IllegalStateException("手機畫面執行緒已停止。");
         }, PhoneAccessibilityService::use);
     }
 
-    static synchronized JSONObject open(PhoneBackend backend, String id, boolean filesEnabled, boolean screenEnabled, Executor ui, Action action) throws Exception {
-        if (!filesEnabled && !screenEnabled) throw new IllegalStateException("這個回合沒有可用的手機工具。");
+    static synchronized JSONObject open(PhoneBackend backend, String id, boolean filesEnabled, boolean screenEnabled, boolean captureEnabled, boolean commandsEnabled, Executor ui, Action action) throws Exception {
+        if (backend!=null && !filesEnabled && !screenEnabled && !commandsEnabled) throw new IllegalStateException("這個回合沒有可用的手機工具。");
         if (live.containsKey(id)) throw new IllegalStateException("這個回合已有手機工具連線。");
-        PhoneScreenConnection c = new PhoneScreenConnection(backend, id, filesEnabled, screenEnabled, ui, action);
-        JSONObject address = PhoneCodex.obj("port", c.listener.getLocalPort(), "nonce", encode(c.key), "filesEnabled",filesEnabled, "screenEnabled",screenEnabled);
+        PhoneScreenConnection c = new PhoneScreenConnection(backend, id, filesEnabled, screenEnabled, captureEnabled, commandsEnabled, ui, action);
+        JSONObject address = PhoneCodex.obj("port", c.listener.getLocalPort(), "nonce", encode(c.key), "filesEnabled",filesEnabled, "screenEnabled",screenEnabled, "captureEnabled",c.captureEnabled, "commandsEnabled",commandsEnabled);
         live.put(id, c);
         new Thread(c::serve, "k-phone-screen").start();
         return address;
     }
 
     static synchronized void revoke(String id) {
+        revoke(id,false);
+    }
+
+    private static void revoke(String id,boolean lost) {
         PhoneScreenConnection c = live.remove(id);
         if (c == null) return;
-        if (owner == c) owner = null;
+        if (owner == c) {
+            owner = null;
+            PhoneProgress.end(id,lost?"interrupted":"disconnected");
+        }
         c.authenticated = false;
+        if (c.screen!=null) c.screen.release();
+        if (c.waiting!=null) c.waiting.cancel(false);
         Arrays.fill(c.key, (byte)0);
         close(c.listener);
         close(c.peer);
         c.io.shutdownNow();
+        if (c.answer!=null && !c.answered) c.answer.accept(null);
+    }
+
+    // Same mutually authenticated transport, but a separate, single-purpose session.
+    // No tool request from this connection can reach the action loop.
+    static synchronized JSONObject forDictation(String id, java.util.function.Consumer<String> answer) throws Exception {
+        JSONObject address=open(null,id,false,false,false,false,null,null);
+        live.get(id).answer=answer;
+        return address;
     }
 
     static synchronized void disableScreens() {
+        PhoneProgress.disconnect();
         owner = null;
-        for (PhoneScreenConnection c : live.values()) c.screen = null;
+        for (PhoneScreenConnection c : live.values()) {
+            if (c.screen!=null) {
+                c.screenRevoked=true;
+                c.screen.release();
+                c.screen=null;
+            }
+        }
     }
 
-    private void closeOwnConnection() {
+    private void closeOwnConnection() { closeOwnConnection(false); }
+
+    private void closeOwnConnection(boolean replyLost) {
         synchronized (PhoneScreenConnection.class) {
-            if (live.get(id) == this) revoke(id);
+            if (live.get(id) == this) revoke(id,pending || replyLost);
         }
     }
 
@@ -135,7 +168,8 @@ final class PhoneScreenConnection {
                 int remaining = (int)TimeUnit.NANOSECONDS.toMillis(until - System.nanoTime());
                 if (remaining <= 0) return;
                 listener.setSoTimeout(remaining);
-                try (Socket candidate = listener.accept()) {
+                Socket candidate = listener.accept();
+                try {
                     synchronized (PhoneScreenConnection.class) {
                         if (live.get(id) != this) return;
                         peer = candidate;
@@ -145,6 +179,21 @@ final class PhoneScreenConnection {
                     if (!handshake(candidate, input)) continue;
                     listener.close();
                     candidate.setSoTimeout(0);
+                    if (answer!=null) {
+                        JSONObject reply=read(input);
+                        if (reply!=null) {
+                            String sdp=reply.getString("sdp");
+                            if (sdp.startsWith("v=0") && sdp.length()<=65536) {
+                                synchronized (PhoneScreenConnection.class) {
+                                    if (live.get(id)!=this) return;
+                                    answered=true;
+                                    answer.accept(sdp);
+                                }
+                                read(input); // Only EOF is expected after the answer.
+                            }
+                        }
+                        return;
+                    }
                     for (JSONObject msg; (msg = read(input)) != null; ) {
                         final long seq = msg.getLong("seq");
                         String tool = msg.getString("tool");
@@ -154,7 +203,7 @@ final class PhoneScreenConnection {
                         synchronized (PhoneScreenConnection.class) {
                             if (live.get(id) != this || pending || seq != lastSeq + 1) return;
                             lastSeq = seq; pending = true;
-                            target = file || screen == null ? io : ui;
+                            target = file || (screen == null && !"run_command".equals(tool)) ? io : ui;
                         }
                         target.execute(() -> runAction(seq, tool, args, file));
                     }
@@ -162,6 +211,11 @@ final class PhoneScreenConnection {
                 } catch (Exception malformed) {
                     // An unauthenticated local app cannot consume the driver's receipt or acquire the screen.
                     if (authenticated || listener.isClosed()) return;
+                } finally {
+                    // Revoke a verified stream before the peer observes EOF. A UI task
+                    // already in the main queue must not see a live grant after close.
+                    if (authenticated) closeOwnConnection();
+                    close(candidate);
                 }
             }
         } catch (Exception ended) {
@@ -198,34 +252,103 @@ final class PhoneScreenConnection {
                     JSONObject reply;
                     try {
                         JSONObject data;
-                        if (file) {
+                        if ("screenshot".equals(tool) && !captureEnabled) throw new IllegalStateException("這個回合未允許截圖。");
+                        if ("run_command".equals(tool) && !commandsEnabled) throw new IllegalStateException("這個回合未允許手機指令。");
+                        if ("phone_status".equals(tool)) {
+                            backend.projectForLiveRun(id);
+                            if (args.length()!=0) throw new IllegalArgumentException("狀態查詢不接受參數。");
+                            data=PhoneAccessibilityService.status(screen,screenRevoked,owner!=null && owner!=this,commandsEnabled);
+                        } else if (file) {
+                            if (owner==this) PhoneProgress.otherTool(id,tool);
                             if (!filesEnabled) throw new IllegalStateException("這個回合未允許手機專案檔案工具。");
                             data = backend.useProjectFileTool(id,tool,args);
+                        } else if ("run_command".equals(tool)) {
+                            backend.projectForLiveRun(id);
+                            if (owner==this) PhoneProgress.otherTool(id,tool);
+                            defer(seq,PhoneCommand.request(args,backend.roomForCommand(id)),null,"未核准指令，沒有執行。");
+                            return;
                         } else {
                             backend.projectForLiveRun(id);
-                            if (screen == null) throw new IllegalStateException("這個回合未啟用手機畫面工具。");
+                            if (screen == null) throw new IllegalStateException(screenRevoked
+                                    ?"本回合畫面授權已中斷，目前未啟用。請確認協助工具連線，下一回合重新核對，勿重送。"
+                                    :"這個回合未啟用手機畫面工具。");
                             if (owner != null && owner != this) throw new IllegalStateException("另一個手機對話正在使用畫面。");
                             owner = this;
-                            data = action.use(screen,tool,args);
+                            if (navigation==null) PhoneProgress.begin(id,backend,tool);
+                            if ("navigate_ui".equals(tool) || "wait_ui".equals(tool)) {
+                                if (navigation==null) navigation=new PhoneNavigation(tool,args);
+                                navigation.showStep(id);
+                                data=navigation.advance(screen,action);
+                                if (data==null) {
+                                    // Release both locks and the main thread. Every subsequent read and action
+                                    // returns through the live-run, owner and accessibility checks above.
+                                    io.schedule(()->{
+                                        try { ui.execute(()->runAction(seq,tool,args,false)); }
+                                        catch (RuntimeException rejected) { closeOwnConnection(); }
+                                    },navigation.delay,TimeUnit.MILLISECONDS);
+                                    return;
+                                }
+                                navigation=null;
+                            } else data = action.use(screen,tool,args);
+                            if (data==null) {
+                                defer(seq,screen.deferred,screen,("gesture".equals(tool) || "long_press".equals(tool)) ? "手勢中斷或結果未確認，請先讀回，不要重送。" : "未取得安全的視窗截圖。");
+                                return;
+                            }
                         }
                         reply = PhoneCodex.obj("seq", seq, "data", data);
                     } catch (Exception e) {
                         String reason = e instanceof FileAlreadyExistsException ? "同名專案檔案已存在。"
-                                : e instanceof IllegalStateException || e instanceof IllegalArgumentException ? e.getMessage() : "Android 無法確認這次手機工具操作。";
-                        reply = PhoneCodex.obj("seq", seq, "error", reason);
+                                : e instanceof IllegalStateException || e instanceof IllegalArgumentException ? e.getMessage()
+                                : "手機操作未確認，請先讀回，不要重送。";
+                        if (navigation!=null) {
+                            if (screen!=null) screen.invalidate();
+                            reply=PhoneCodex.obj("seq",seq,"data",navigation.result("stopped",reason,null));
+                            navigation=null;
+                        } else reply = PhoneCodex.obj("seq", seq, "error", reason);
                     }
-                    JSONObject response = reply;
-                    io.execute(() -> {
-                        try {
-                            synchronized (PhoneScreenConnection.class) {
-                                if (live.get(id) != this) return;
-                                pending = false;
-                            }
-                            write(peer, response);
-                        } catch (Exception lost) { closeOwnConnection(); }
-                    });
+                    boolean status="phone_status".equals(tool);
+                    respond(reply,file || status?null:screen,!status);
                 } catch (Exception lost) { closeOwnConnection(); }
             }
         }
+    }
+
+    private void defer(long seq, java.util.concurrent.CompletableFuture<JSONObject> future,PhoneAccessibilityService.Session grant,String failure) {
+        waiting=future;
+        future.whenComplete((data,error)->{
+            synchronized (PhoneScreenConnection.class) {
+                if (!authenticated || live.get(id)!=this || !pending || seq!=lastSeq || waiting!=future) return;
+                waiting=null;
+                if (grant!=null) grant.deferred=null;
+                try {
+                    if (error==null && (grant==null || screen==grant && owner==this)) respond(PhoneCodex.obj("seq",seq,"data",data),grant);
+                    else {
+                        // Only these fixed, content-free diagnostics may leave an asynchronous capture.
+                        boolean known=grant!=null && screen==grant && owner==this &&
+                                (error instanceof PhoneSurface.StaleTarget || error instanceof PhoneWindowCapture.Rejected);
+                        respond(PhoneCodex.obj("seq",seq,"error",known?error.getMessage():failure),known?grant:null);
+                    }
+                } catch (Exception lost) { closeOwnConnection(); }
+            }
+        });
+    }
+
+    private void respond(JSONObject response,PhoneAccessibilityService.Session grant) {
+        respond(response,grant,true);
+    }
+
+    private void respond(JSONObject response,PhoneAccessibilityService.Session grant,boolean showProgress) {
+        io.execute(()->{
+            try {
+                boolean revoked;
+                synchronized (PhoneScreenConnection.class) {
+                    if (live.get(id)!=this) return;
+                    revoked=grant!=null && screen!=grant;
+                    if (showProgress && owner==this && !revoked) PhoneProgress.reply(id,response);
+                    pending=false;
+                }
+                write(peer,revoked ? PhoneCodex.obj("seq",response.getLong("seq"),"error","畫面工具已停用，操作結果未確認。") : response);
+            } catch (Exception lost) { closeOwnConnection(true); }
+        });
     }
 }

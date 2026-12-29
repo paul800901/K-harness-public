@@ -7,6 +7,58 @@ import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {scratchBase} from './scratch.mjs';
 import core from '../android/assets/termux/phone-core.cjs';
+import {PassThrough} from 'node:stream';
+import {EventEmitter} from 'node:events';
+
+test('phone dictation requires a subscription and cannot start a tool turn', async () => {
+  for (const auth of ['apiKey','chatgpt']) {
+    const seen=[], answers=[];
+    const controller=new AbortController();
+    function fake(exe,args) {
+      assert.deepEqual(args.slice(-2),['app-server','--stdio']);
+      const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()});
+      const reply=msg=>child.stdout.write(JSON.stringify(msg)+'\n');
+      child.stdin.on('end',()=>{child.stdout.end();child.emit('close',0);});
+      child.stdin.on('data',line=>{
+        const packet=JSON.parse(line);
+        const {id,method,params}=packet;
+        seen.push(packet);
+        if (method==='initialized'||method==='thread/realtime/stop'||packet.error) return;
+        if (method==='initialize') reply({id,result:{}});
+        if (method==='account/read') reply({id,result:{account:{type:auth}}});
+        if (method==='config/read') reply({id,result:{config:{mcp_servers:{sample:{enabled:true}}}}});
+        if (method==='thread/start') reply({id,result:{thread:{id:session}}});
+        if (method==='thread/realtime/start') {
+          assert.equal(params.clientManagedHandoffs,true);
+          assert.equal(params.includeStartupContext,false);
+          assert.deepEqual(params.transport,{type:'webrtc',sdp:'v=0 offer'});
+          reply({id,result:{}});
+          reply({method:'item/tool/call',id:98,params:{threadId:session}});
+          for (const threadId of [other,session,session])
+            reply({method:'thread/realtime/sdp',params:{threadId,sdp:'v=0 '+threadId}});
+          reply({method:'thread/realtime/closed',params:{threadId:session}});
+        }
+      });
+      return child;
+    }
+    const outcome=core.dictate({sdp:'v=0 offer'},env,scratchBase,{signal:controller.signal,answer:s=>answers.push(s)},fake);
+    if(auth==='apiKey'){
+      await assert.rejects(outcome,/訂閱/);
+      assert.equal(seen.some(m=>m.method==='thread/start'),false);
+      assert.deepEqual(answers,[]);
+    } else {
+      assert.deepEqual(await outcome,{status:'closed'});
+      const p=seen.find(m=>m.method==='thread/start').params;
+      assert.equal(p.ephemeral,true);
+      assert.equal(p.sandbox,'read-only');
+      assert.equal(p.config.mcp_servers.sample.enabled,false);
+      assert.equal(p.config.features.shell_tool,false);
+      assert.deepEqual(answers,['v=0 '+session]);
+      assert.equal(seen.find(m=>m.id===98).error.code,-32601);
+      assert.equal(seen.some(m=>m.method==='turn/start'),false);
+    }
+  }
+});
 
 const env = {HOME: scratchBase, PREFIX: path.join(scratchBase, 'usr')};
 const session = '216cb289-4c11-4ae2-9104-60b07d7374ad';
@@ -282,9 +334,26 @@ test(
     writeFileSync(path.join(dir, id + '.stop'), '');
     const ended = await result;
     assert.equal(ended.status, 'unknown');
-    assert.match(ended.error, /已要求停止/);
+    assert.match(ended.error, /已要求停止.*程序已結束.*仍需核對/);
+    assert.equal(ended.processExited,true);
   }
 );
+
+test('completed output plus an abnormal exit is preserved for verification, never reported as missing or successful', async () => {
+  for (const provider of ['gpt','gemini']) {
+    const events = provider === 'gpt'
+      ? [{type:'thread.started',thread_id:session},{type:'item.completed',item:{type:'agent_message',text}},{type:'turn.completed'}]
+      : [{event:'result',result:{status:'SUCCESS',conversation_id:session,response:text}}];
+    const ended = await peer(provider,events,{code:130}).result;
+    assert.equal(ended.status,'unknown');
+    assert.equal(ended.processExited,true);
+    assert.equal(ended.output,text);
+    assert.match(ended.error,/已有回覆.*未正常結束/);
+    const partial = await peer(provider,[...events,'{'],{code:130}).result;
+    assert.equal(partial.status,'unknown');
+    assert.match(partial.error,/回傳不完整/);
+  }
+});
 
 test('the actual packaged Node entry accepts one background stop and never puts untrusted text into a program argument', () => {
   const program = readFileSync(new URL('../android/assets/termux/phone-core.cjs', import.meta.url), 'utf8');

@@ -449,6 +449,20 @@ try {
     await page.getByRole('button',{name:'手機工具'}).click();
     assert.equal(await files.getAttribute('aria-checked'),'false');
     await screen.click();
+    await page.getByRole('button',{name:'手機工具'}).click();
+    await page.getByRole('menuitemcheckbox',{name:/單一 App 截圖/}).click();
+    await page.getByRole('button',{name:'手機工具'}).click();
+    await page.getByRole('menuitemcheckbox',{name:/手機指令/}).click();
+    params=await sent('本次操作');
+    assert.deepEqual([params.allowFiles,params.allowScreen,params.allowCapture,params.allowCommands],[false,true,true,true]);
+    await page.evaluate(()=>window.__fake.finish('completed','完成'));
+    await send.waitFor();
+    params=await sent('回到一般聊天');
+    assert.deepEqual([params.allowFiles,params.allowScreen,params.allowCapture,params.allowCommands],[false,false,false,false]);
+    await page.evaluate(()=>window.__fake.finish('completed','完成'));
+    await send.waitFor();
+    await page.getByRole('button',{name:'手機工具'}).click();
+    await screen.click();
     await page.getByRole('button',{name:'開啟專案與對話'}).click();
     await page.locator('.kp-room',{hasText:'B 房'}).click();
     params=await sent('另一個房間');
@@ -1623,6 +1637,103 @@ try {
     await context.close();
   }
 
+  // Only synthetic audio. The Android bridge is deliberately delayed across a room switch.
+  {
+    const {context, page, problems} = await openPage();
+    await page.evaluate(() => {
+      window.__fake.set({projects: [{id:'p', name:'測試'}], rooms:[
+        {id:'a',projectId:'p',title:'原對話',provider:'gemini',model:'gemini-test-high',effort:'high'}
+      ]});
+      window.voiceLog = [];
+      window.deliver = (id,type,value) => window.dispatchEvent(new CustomEvent('k-phone-voice',{detail:{id,type,value}}));
+      Object.assign(window.KPhone, {
+        beginVoice(id,gpt,retry) {
+          window.voiceLog.push([gpt,retry]);
+          window.deliver(id,'ready','');
+        },
+        recognize(id,audio) {
+          if (!audio.startsWith('UklGR')) throw Error('expected a local WAV');
+          window.reply = (type,value) => window.deliver(id,type,value);
+        },
+        endVoice() {}
+      });
+      navigator.mediaDevices.getUserMedia = async () => {
+        const ctx = new AudioContext();
+        const dest = ctx.createMediaStreamDestination();
+        const tone = ctx.createOscillator();
+        tone.connect(dest);
+        tone.start();
+        window.track = dest.stream.getAudioTracks()[0];
+        window.toneContext = ctx;
+        return dest.stream;
+      };
+    });
+    const button = name => page.getByRole('button', {name,exact:true});
+    const area = page.getByLabel('訊息',{exact:true});
+    const record = async () => {
+      await page.evaluate(() => { window.reply = null; });
+      await button('手機離線聽寫').click();
+      await button('停止聽寫並填入草稿').waitFor();
+      await page.waitForTimeout(600);
+    };
+    const reply = async (value, type='text') => {
+      await page.waitForFunction(() => !!window.reply);
+      await page.evaluate(([type,value]) => window.reply(type,value), [type,value]);
+    };
+    await area.waitFor();
+    assert.equal(await area.evaluate(el => el.offsetHeight),48);
+    await area.fill('第一行\n第二行\n第三行');
+    const expanded = await area.evaluate(el=>el.offsetHeight);
+    assert.ok(expanded > 48);
+    await record();
+    await shot(page,'phone-recording');
+    await button('取消聽寫').click();
+    assert.equal(await page.evaluate(() => window.track.readyState),'ended');
+    assert.equal(await area.inputValue(),'第一行\n第二行\n第三行');
+    assert.equal(await area.evaluate(el=>el.offsetHeight),expanded);
+    await record();
+    await page.evaluate(()=>window.dispatchEvent(new Event('k-phone-pause')));
+    await page.getByText('已離開手機 K，這次聽寫已取消。').waitFor();
+    assert.equal(await page.evaluate(() => window.track.readyState),'ended');
+    await button('關閉').click();
+    await area.fill('草稿');
+    await record();
+    await button('停止聽寫並填入草稿').click();
+    await reply('手機聽寫');
+    assert.equal(await area.inputValue(),'草稿\n手機聽寫');
+    await record();
+    await button('停止聽寫並送出').click();
+    await reply('無法辨識','error');
+    await button('手機工具').click();
+    await page.getByRole('menuitemradio',{name:/GPT 訂閱/}).click();
+    await button('手機離線重新辨識').click();
+    await reply('再試');
+    assert.equal(await area.inputValue(),'草稿\n手機聽寫\n再試');
+    assert.deepEqual(await page.evaluate(() => window.voiceLog),[[false,false],[false,false],[false,false],[false,false],[false,true]]);
+    await button('GPT 訂閱聽寫').waitFor();
+    await button('手機工具').click();
+    await page.getByRole('menuitemradio',{name:/離線/}).click();
+    await record();
+    await button('停止聽寫並送出').click();
+    await button('開啟專案與對話').click();
+    await page.evaluate(()=>window.__fake.set({rooms:[...window.__fake.state().rooms,
+      {id:'b',projectId:'p',title:'另一房',provider:'gpt',model:'gpt-test',effort:'low'}]}));
+    await page.locator('.kp-room').filter({hasText:'另一房'}).click();
+    await area.waitFor();
+    await reply('留在原房');
+    assert.equal(await area.inputValue(),'');
+    assert.equal(await page.evaluate(()=>localStorage.getItem('k-phone-draft:a')),'草稿\n手機聽寫\n再試\n留在原房');
+    assert.equal((await calls(page,'startRun')).length,0);
+    await area.fill('請');
+    await record();
+    await button('停止聽寫並送出').click();
+    await reply('打開手機');
+    await page.waitForFunction(()=>window.__fake.state().runs.length===1);
+    assert.deepEqual((await calls(page,'startRun')).map(({params:p})=>[p.roomId,p.text]),[['b','請\n打開手機']]);
+    assert.deepEqual(problems,[]);
+    await context.close();
+  }
+
   // Work location is available even before the first room. Only an explicit switch may open the remote page.
   {
     const {context, page, problems} = await openPage();
@@ -1645,14 +1756,14 @@ try {
     }), {title, project});
     await page.getByLabel('訊息').fill('這份草稿還沒送出');
     assert.equal(await settingButton(page).getAttribute('aria-label'), ['對話設定', title, 'GPT-Test · 極高', project].join('，'));
-    assert.equal(await page.locator('.kp-composer').getByRole('button').count(), 2);
+    assert.equal(await page.locator('.kp-composer').getByRole('button').count(), 3);
     for (const [width, height] of [[320, 480], [393, 480], [411, 820]]) {
       await page.setViewportSize({width, height});
       assert.equal(await headerSetting(page), 'GPT-Test · 極高');
       assert.match(await locationButton(page).innerText(), /手機/);
       assert.match(await locationButton(page).getAttribute('aria-label'), /手機/);
       for (const button of [settingButton(page), locationButton(page), page.getByRole('button', {name: '開啟專案與對話'}),
-        page.getByRole('button', {name: '手機工具'}), page.getByRole('button', {name: '送出'})]) {
+        page.getByRole('button', {name: '手機工具'}), page.getByRole('button', {name: '手機離線聽寫'}), page.getByRole('button', {name: '送出'})]) {
         assert.equal(await button.evaluate(el => {
           const r = el.getBoundingClientRect();
           return r.height >= 48 && r.width >= 48 && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
@@ -1888,6 +1999,23 @@ try {
   });
   await page.locator('.kp-reply h2', {hasText: '今日'}).waitFor();
   await shot(page, '04-running-with-draft');
+  // Capture writes inside this page only. Never read or replace the host clipboard.
+  await page.evaluate(() => {
+    window.__copies = [];
+    Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => window.__copies.push(text)}});
+  });
+  const mine = page.getByRole('button', {name: '複製我的發言'});
+  const reply = page.getByRole('button', {name: '複製 AI 回覆'});
+  await mine.click();
+  await mine.getByText('已複製').waitFor();
+  await reply.click();
+  await reply.getByText('已複製').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__copies),
+    ['列出今天的工作', await page.evaluate(() => window.__fake.state().runs.at(-1).output)]);
+  await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw Error('denied'); }; });
+  await reply.click();
+  await reply.getByText('複製失敗，請重試').waitFor();
+  assert.equal(await page.getByLabel('訊息').inputValue(), '下一步草稿');
   await locationButton(page).click();
   await page.getByRole('dialog', {name: '工作位置'}).getByRole('button', {name: /電腦/}).click();
   assert.equal(await page.evaluate(() => window.__fake.state().openComputer), 1);
@@ -2109,7 +2237,8 @@ try {
   await page.getByRole('button',{name:'開啟無障礙設定'}).click();
   assert.equal(await page.evaluate(() => window.__fake.state().openAccessibility),1);
   await page.evaluate(() => window.__fake.set({screenTools:true}));
-  await page.getByText(/已連接。.*三星計算機.*已有內容時不讀取也不按鍵/).waitFor();
+  await page.getByText(/已連接。.*一般 App.*視窗截圖.*銀行/).waitFor();
+  await page.getByText(/進階指令由你逐次核准.*刪除檔案、連網/).waitFor();
   await page.getByText(/每則訊息須在「＋」允許手機畫面工具/).waitFor();
   assert.equal(await page.getByRole('button',{name:'開啟無障礙設定'}).count(),0);
   await shot(page, '07-status');

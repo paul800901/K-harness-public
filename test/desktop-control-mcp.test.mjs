@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import {mkdir, mkdtemp, writeFile} from 'node:fs/promises';
-import {desktopControlMcp} from '../src/desktop-control-mcp.mjs';
+import {mkdir, mkdtemp, writeFile, readFile} from 'node:fs/promises';
+import {desktopControlMcp, desktopStopSignal} from '../src/desktop-control-mcp.mjs';
 import {geminiSettings, geminiMcpConfig} from '../src/gemini-worker.mjs';
 import {scratchBase} from './scratch.mjs';
 
@@ -81,6 +81,25 @@ test('only the bound Windows-MCP virtual environment loads InsertText with the o
   assert.equal(path.basename(hooked.args[4]), 'desktop-input.py');
   assert.deepEqual(hooked.args.slice(5), bare.args);
   assert.deepEqual(hooked.env, bare.env);
+  const desktopStop = desktopStopSignal(f.root);
+  const live = await desktopControlMcp({root:f.root, fullAccess:true, desktopStop});
+  assert.equal(live.env.K_DESKTOP_INTERRUPT, desktopStop.file);
+  assert.equal(await desktopControlMcp({root:f.root, fullAccess:false, desktopStop}), null);
+});
+
+test('a desktop interrupt only marks an existing, empty signal of its own room', async () => {
+  const {root} = await fixture();
+  const a = desktopStopSignal(root), b = desktopStopSignal(root);
+  a.interrupt();
+  await assert.rejects(readFile(a.file), {code:'ENOENT'});
+  await writeFile(a.file, '');
+  await writeFile(b.file, '');
+  a.interrupt();
+  assert.equal(await readFile(a.file, 'utf8'), '!');
+  assert.equal(await readFile(b.file, 'utf8'), '');
+  await writeFile(a.file, 'do not change');
+  a.interrupt();
+  assert.equal(await readFile(a.file, 'utf8'), 'do not change');
 });
 
 test('Gemini geminiSettings and geminiMcpConfig include k_desktop when desktop is provided', () => {

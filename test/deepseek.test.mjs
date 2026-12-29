@@ -6,6 +6,7 @@ import {randomUUID, createHash} from 'node:crypto';
 import {zstdCompressSync} from 'node:zlib';
 import {PassThrough} from 'node:stream';
 import {EventEmitter} from 'node:events';
+import {replyAfterMarker} from '../src/voice-secretary.mjs';
 import {
   dshModelOptions,
   dshEfforts,
@@ -695,6 +696,23 @@ test('DeepSeek escalations: read-only rejects, approval mode asks the human once
   await controller.close();
 });
 
+test('a completed ACP reply stays attributable after the next user turn', async () => {
+  const answer = text => async ({update}) => {
+    update({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text}});
+    return {stopReason: 'end_turn'};
+  };
+  const {controller} = await controllerFixture([answer('first reply'), answer('next reply')]);
+  try {
+    await controller.open({model: 'deepseek-flash', effort: 'low', accessMode: 'workspace-write'});
+    let turn;
+    await controller.send({text: 'first', onVoiceTurn: (_, id) => { turn = id; }});
+    await settle(controller);
+    await controller.send({text: 'next'});
+    await settle(controller);
+    assert.equal(replyAfterMarker(controller.state, '', turn).reply?.text, 'first reply');
+  } finally { await controller.close(); }
+});
+
 test('stopping a DeepSeek turn also ends the DSH process, so its own subagents cannot keep working', async () => {
   let release;
   const f = await controllerFixture([
@@ -705,7 +723,9 @@ test('stopping a DeepSeek turn also ends the DSH process, so its own subagents c
   ]);
   const {controller, fake} = f;
   await controller.open({model: 'deepseek-flash', effort: 'low', accessMode: 'workspace-write'});
-  await controller.send({text: 'long work'});
+  let receipt;
+  await controller.send({text: 'long work', onVoiceTurn: (run, turnId) => { receipt = {run, turnId}; }});
+  assert.deepEqual(receipt, {run: controller.runningWorkId, turnId: controller.state.messages.find(m => m.role === 'user').turnId});
   for (let i = 0; i < 200 && !release; i++) await new Promise(r => setTimeout(r, 5));
   const stopping = controller.stopTurn();
   // DSH answers its cancel promptly; K still closes the process instead of trusting the cancel alone.

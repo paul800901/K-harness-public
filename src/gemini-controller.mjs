@@ -1,10 +1,12 @@
 import {createWorkActivity} from './work-activity.mjs';
 import {geminiFinalText, geminiReplyBoundary, restoreGeminiReplyOrder} from './gemini-reply-order.mjs';
 import {
-  discardStaleWorkerQuestions,
+  discardStaleWorkerNotices,
   workerNoticeKey,
   workerNoticeCurrent,
   workerNoticeText,
+  workerStatusTitle,
+  quotaStatus,
   workerNeedsAttention
 } from './worker-watch.mjs';
 import {
@@ -261,6 +263,7 @@ export function geminiModelsFrom(names) {
 /** K stores presentation only. agy owns execution, native history and compression. */
 export function createGeminiController({
   root,
+  desktopStop,
   geminiExecutable: executable,
   env = process.env,
   openAgent = openAcpAgent,
@@ -620,8 +623,12 @@ export function createGeminiController({
     }
     if (state.artifacts.length !== before) void save().catch(() => {});
     const queued = workerQueue.get(item.requestId);
-    if (queued && !workerNoticeCurrent(queued, item)) workerQueue.delete(item.requestId);
+    // The UI and an active wait already see this observation. Do not queue
+    // a new model turn on the very login and group that just ran out.
+    const sameLimit = quotaStatus(item) && !item.pendingQuestion && /^gemini-/i.test(state.model);
+    if (queued && (sameLimit || !workerNoticeCurrent(queued, item))) workerQueue.delete(item.requestId);
     if (
+      !sameLimit &&
       workerArmed.has(item.requestId) &&
       !workerNotifications[workerNoticeKey(item)] &&
       (item.settled || workerNeedsAttention(item)) &&
@@ -704,6 +711,7 @@ export function createGeminiController({
     }
     for (const [id, queued] of workerQueue)
       if (
+        workerNotifications[workerNoticeKey(queued)] ||
         !workerNoticeCurrent(
           queued,
           state.workers.find(w => w.requestId === id)
@@ -737,7 +745,7 @@ export function createGeminiController({
         for (const row of batch) delete workerNotifications[workerNoticeKey(row)];
         return;
       }
-      discardStaleWorkerQuestions(batch, results, state.workers, workerNotifications);
+      discardStaleWorkerNotices(batch, results, state.workers, workerNotifications);
       if (!batch.length && !handoff) {
         discardedQuestions = true;
         return;
@@ -749,7 +757,7 @@ export function createGeminiController({
         ? 'Gemini 帳號排程通知'
         : batch.every(row => row.pendingQuestion)
           ? `K 工人提問（${batch.map(row => row.requestId).join('、')}）`
-          : `K 子代理${batch.some(row => !row.settled) ? '狀態待確認' : '工作完成'}：${batch.map(row => row.requestId).join('、')}`;
+          : `K 子代理${workerStatusTitle(batch)}：${batch.map(row => row.requestId).join('、')}`;
       attempted = true;
       await api.send({text}, null, {kind: 'worker-completion', summary});
     } catch (error) {
@@ -877,7 +885,7 @@ export function createGeminiController({
       },
       inspect: args => ensureBridge().then(value => value.inspect(args)),
       reconcile: args => ensureBridge().then(value => value.reconcile(args)),
-      wait: args => ensureBridge().then(value => value.wait(args)),
+      wait: args => ensureBridge().then(value => value.wait({...args, noticeDelivered: key => !!workerNotifications[key]})),
       async answer(args) {
         if (opening || stopping || epoch !== bridgeEpoch || !bridgeInstance)
           throw Error('本對話目前沒有可回覆的工人提問。');
@@ -1055,7 +1063,7 @@ export function createGeminiController({
     const isolatedTemp = state.accessMode !== 'danger-full-access' ? path.join(home(), 'tmp') : null;
     if (isolatedTemp) temps.push(isolatedTemp);
     const googleOps = componentEnabled('google') ? await googleOpsMcp(state.workspace, {root}) : null;
-    const desktop = componentEnabled('desktop') && await desktopControlMcp({root, fullAccess: state.accessMode === 'danger-full-access'});
+    const desktop = componentEnabled('desktop') && await desktopControlMcp({root, desktopStop, fullAccess: state.accessMode === 'danger-full-access'});
     const projectMcp = await geminiProjectMcp(root, state.workspace, state.accessMode);
     const settings = geminiSettings(state.workspace, state.accessMode, temps, browserServer, googleOps, projectMcp, {
       writable: [sharedRules],
@@ -1459,7 +1467,7 @@ export function createGeminiController({
     },
     // `internal` marks a K event turn (worker notice); it is not a user message.
     async send(
-      {text = '', attachmentIds = [], accessMode, effort, permissionConfirmed = false, discussionTurn, source} = {},
+      {text = '', attachmentIds = [], accessMode, effort, permissionConfirmed = false, discussionTurn, source, onVoiceTurn} = {},
       goalObjective = null,
       internal = null
     ) {
@@ -2280,6 +2288,7 @@ export function createGeminiController({
               scheduleWorkers();
             }
           })();
+          if (typeof onVoiceTurn === 'function') onVoiceTurn(current.id, user.turnId);
           return receipt ? await receipt.promise : {sent: true};
         } catch (error) {
           if (!launched) {
@@ -2428,7 +2437,9 @@ export function createGeminiController({
               assistant: null,
               rawText: ''
             };
+            desktopStop?.interrupt();
             beforeSteer?.();
+            cancelGeminiHandoff();
             current.startPrompt(entry, blocks, common.key);
             attempted = true;
             let writeError;

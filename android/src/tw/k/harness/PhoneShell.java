@@ -6,6 +6,8 @@ import android.content.ActivityNotFoundException;
 import android.net.Uri;
 import android.os.Bundle;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
+import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -29,6 +31,8 @@ final class PhoneShell {
     private boolean destroyed;
     private boolean paused = true;
     private volatile long visibilityGeneration;
+    private PhoneDictation voice;
+    private boolean microphoneRequested;
 
     PhoneShell(Activity activity, Bundle savedState, Runnable showComputer) {
         this.activity = activity;
@@ -41,7 +45,22 @@ final class PhoneShell {
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSupportMultipleWindows(false);
+        // Local assets only. A dictation retry resumes Web Audio after the native callback,
+        // without opening the microphone again or retaining the original tap gesture.
+        settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setTextZoom(100);
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public void onPermissionRequest(PermissionRequest request) {
+                String[] resources=request.getResources();
+                if (voice!=null && microphoneRequested && isActivePhonePage()
+                        && ORIGIN.equals(request.getOrigin().toString().replaceFirst("/$",""))
+                        && resources.length==1 && PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resources[0])
+                        && activity.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    microphoneRequested=false;
+                    request.grant(resources);
+                } else request.deny();
+            }
+        });
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -61,6 +80,42 @@ final class PhoneShell {
         web.addJavascriptInterface(new Object() {
             @JavascriptInterface
             public String call(String request) { return backend.call(request); }
+
+            @JavascriptInterface
+            public void beginVoice(String token,boolean gpt,boolean retry) {
+                if (token==null || !token.matches("[a-f0-9-]{36}")) return;
+                fromPhoneButton(()->{
+                    endRecording();
+                    if (!retry && activity.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                            !=android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        PhoneDictation.event(web,token,"error","請允許 K 使用麥克風後再點聽寫。");
+                        activity.requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},4);
+                        return;
+                    }
+                    voice=new PhoneDictation(activity,web,token,gpt);
+                    microphoneRequested=!retry;
+                    voice.prepare();
+                });
+            }
+
+            @JavascriptInterface
+            public void recognize(String token,String data) {
+                activity.runOnUiThread(()->{
+                    if (voice==null || !voice.matches(token)) return;
+                    if (isActivePhonePage()) voice.process(data);
+                    else {
+                        voice.deliver("error","請回到手機 K 再試。");
+                        endRecording();
+                    }
+                });
+            }
+
+            @JavascriptInterface
+            public void endVoice(String token) {
+                activity.runOnUiThread(()->{
+                    if (voice!=null && voice.matches(token)) endRecording();
+                });
+            }
 
             @JavascriptInterface
             public void openComputer() {
@@ -163,7 +218,15 @@ final class PhoneShell {
     void pause() {
         paused = true;
         visibilityGeneration++;
+        endRecording();
+        web.evaluateJavascript("window.dispatchEvent(new Event('k-phone-pause'))",null);
         web.onPause();
+    }
+
+    private void endRecording() {
+        microphoneRequested=false;
+        if (voice!=null) voice.close();
+        voice=null;
     }
 
     void back(Runnable leave) {
@@ -174,6 +237,7 @@ final class PhoneShell {
 
     void destroy() {
         destroyed = true;
+        endRecording();
         documents.destroy();
         backend.removeListener(changed);
         web.removeJavascriptInterface("KPhone");

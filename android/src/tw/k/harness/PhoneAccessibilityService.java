@@ -1,10 +1,11 @@
 package tw.k.harness;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
 import android.app.KeyguardManager;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.os.Build;
 import android.provider.Settings;
@@ -14,344 +15,386 @@ import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-
-import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
-/** Semantic actions are limited to the current phone workflow. */
+/** One user-initiated phone task. Each action consumes the last read, including failed attempts. */
 public final class PhoneAccessibilityService extends AccessibilityService {
-    private static final String SETTINGS = "com.android.settings";
-    private static final String ONE_UI_FONT = "字體大小與樣式", ONE_UI_ZOOM = "螢幕縮放";
-    private static final String[] DISPLAY = {"顯示螢幕", "顯示", "顯示設定", "Display"};
-    private static final String[] FONT = {ONE_UI_FONT, "字型大小與樣式", "字型大小和樣式", "字型大小", "Font size and style",
-            "Font size", "顯示大小和文字", "顯示大小與文字", "Display size and text"};
-    private static final String[] ZOOM = {ONE_UI_ZOOM, "螢幕縮放比例", "顯示大小", "Screen zoom", "Display size"};
+    private static final String SETTINGS="com.android.settings", SYSTEM="com.android.systemui";
     private static volatile PhoneAccessibilityService connected;
 
     static final class Session {
-        String snapshot = "", screen = "";
-        int window = -1, displayWindow = -1;
-        boolean openedDisplay;
-        String openedChild = "";
-        boolean openedCalculator, calculatorChecked, calculatorExisting;
-        int calculatorWindow = -1;
-        String formulaAtRead = "";
-        final Map<String,AccessibilityNodeInfo> shown = new LinkedHashMap<>();
-
-        boolean sameDisplayWindow(int windowId) {
-            return openedDisplay && displayWindow >= 0 && displayWindow == windowId && openedChild.isEmpty();
+        String snapshot="", target="";
+        // Only fixed categories, never the identity or content of an unexpected window.
+        String expected="K", observed="尚未核對";
+        int window=-1;
+        boolean panel;
+        long launchingUntil;
+        void begin(String pkg,boolean quick) {
+            target=pkg;
+            expected=quick ? (pkg.isEmpty()?"快捷面板":"快捷面板或設定") : pkg.isEmpty()?"K":SETTINGS.equals(pkg)?"設定":"指定 App";
+            observed="切換待核對";
+            panel=quick;
+            launchingUntil=android.os.SystemClock.uptimeMillis()+5000;
+        }
+        boolean switching() { return launchingUntil>android.os.SystemClock.uptimeMillis(); }
+        boolean awaitingWindow(String pkg,String home) {
+            if (!switching()) return false;
+            if (target.isEmpty() && !panel) return !home.equals(pkg);
+            if (panel && SYSTEM.equals(pkg)) return false;
+            return !target.equals(pkg) || pkg.isEmpty();
+        }
+        PhoneSurface previous;
+        JSONObject lastPage;
+        CompletableFuture<JSONObject> deferred;
+        void invalidate() { snapshot=""; previous=null; lastPage=null; }
+        void release() {
+            invalidate();
+            if (deferred!=null) deferred.cancel(false);
         }
     }
 
-    static boolean hasCollapsedDisplayEvidence(Map<String,?> visibleRows, boolean emptyActionBar) {
-        Object font = visibleRows.get(ONE_UI_FONT), zoom = visibleRows.get(ONE_UI_ZOOM);
-        return emptyActionBar && font != null && zoom != null && !font.equals(zoom);
-    }
-
-    static final class Page {
-        final String name, title;
-        final AccessibilityNodeInfo root;
-        final Map<String,AccessibilityNodeInfo> rows = new LinkedHashMap<>();
-        AccessibilityNodeInfo scroll;
-        PhoneCalculatorScreen calculator;
-        String unavailableReason;
-        Page(String name, String title, AccessibilityNodeInfo root) {
-            this.name = name; this.title = title; this.root = root;
-        }
-        boolean returnsDirectlyToPhone() {
-            return "display".equals(name) || calculator != null || "calculator_unavailable".equals(name);
-        }
-    }
-
-    @Override protected void onServiceConnected() { super.onServiceConnected(); connected = this; }
-    @Override public void onAccessibilityEvent(AccessibilityEvent event) { /* No event content is collected. */ }
+    @Override protected void onServiceConnected() { super.onServiceConnected(); connected=this; }
+    @Override public void onAccessibilityEvent(AccessibilityEvent event) { /* No event collection. */ }
     @Override public void onInterrupt() { PhoneScreenConnection.disableScreens(); }
-    @Override public boolean onUnbind(Intent intent) {
-        if (connected == this) { connected = null; PhoneScreenConnection.disableScreens(); }
-        return super.onUnbind(intent);
+    private void disconnect() {
+        if (connected==this) { connected=null; PhoneScreenConnection.disableScreens(); }
     }
-    @Override public void onDestroy() {
-        if (connected == this) { connected = null; PhoneScreenConnection.disableScreens(); }
-        super.onDestroy();
-    }
+    @Override public boolean onUnbind(Intent intent) { disconnect(); return super.onUnbind(intent); }
+    @Override public void onDestroy() { disconnect(); super.onDestroy(); }
+    static boolean available() { return connected!=null; }
 
-    static boolean available() { return connected != null; }
-
-    static JSONObject use(Session session, String tool, JSONObject args) throws Exception {
-        PhoneAccessibilityService service = connected;
-        if (service == null) throw new IllegalStateException("請本人在 Android 無障礙設定開啟 K 手機畫面工具。");
-        return service.access(session, tool, args);
-    }
-
-    private JSONObject access(Session session, String tool, JSONObject args) throws Exception {
-        validateArgs(tool,args);
-        KeyguardManager keyguard = getSystemService(KeyguardManager.class);
-        if (keyguard == null || keyguard.isKeyguardLocked()) throw new IllegalStateException("請本人先解鎖手機。");
-        if (getSharedPreferences("k", MODE_PRIVATE).getBoolean("computerSide", true))
-            throw new IllegalStateException("請本人切回 K 的手機端。");
-        // A failed read or action on a changed surface must not leave its old target references usable.
-        Page page;
-        try { page = page(session); }
-        catch (RuntimeException error) { session.snapshot = ""; throw error; }
-        if ("read_ui".equals(tool)) return readPage(session,page);
-        consumeSnapshot(session,page,tool,args);
-        boolean sent;
-        switch (tool) {
-            case "open_app": {
-                if (!"phone".equals(page.name)) throw new IllegalStateException("請從 K 手機端開啟計算機。");
-                Intent launch = getPackageManager().getLaunchIntentForPackage(PhoneCalculatorScreen.PACKAGE);
-                ResolveInfo resolved = launch == null ? null : getPackageManager().resolveActivity(launch, 0);
-                if (resolved == null || resolved.activityInfo == null || !PhoneCalculatorScreen.PACKAGE.equals(resolved.activityInfo.packageName))
-                    throw new IllegalStateException("找不到已授權的三星計算機。");
-                launch.setClassName(PhoneCalculatorScreen.PACKAGE, resolved.activityInfo.name);
-                startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP));
-                session.openedCalculator = true;
-                session.calculatorWindow = -1;
-                session.calculatorChecked = false;
-                session.openedDisplay = false;
-                sent = true;
-                break;
-            }
-            case "open_settings":
-                if (!"phone".equals(page.name)) throw new IllegalStateException("請從 K 手機端開啟顯示設定。");
-                Intent display = new Intent(Settings.ACTION_DISPLAY_SETTINGS).setPackage(SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                if (getPackageManager().resolveActivity(display, PackageManager.MATCH_SYSTEM_ONLY) == null)
-                    throw new IllegalStateException("Android 無法開啟系統顯示設定。");
-                startActivity(display);
-                session.openedDisplay = true;
-                session.openedCalculator = false;
-                session.displayWindow = -1;
-                session.openedChild = "";
-                sent = true;
-                break;
-            case "tap":
-                sent = tap(session,page,args.getString("target"));
-                break;
-            case "scroll": {
-                String direction = args.optString("direction", "");
-                int action = "forward".equals(direction) ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                        : "backward".equals(direction) ? AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD : 0;
-                if (action == 0 || !supports(page.scroll, action)) throw new IllegalStateException("這個畫面目前無法朝指定方向捲動。");
-                sent = page.scroll.performAction(action);
-                break;
-            }
-            case "back":
-                if ("phone".equals(page.name)) throw new IllegalStateException("已在 K 手機端。");
-                if (page.returnsDirectlyToPhone()) {
-                    // External apps may restore an older task. Bring K back without opening that stack.
-                    startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
-                    session.openedDisplay = false;
-                    session.openedCalculator = false;
-                    session.displayWindow = -1;
-                    sent = true;
-                } else {
-                    sent = performGlobalAction(GLOBAL_ACTION_BACK);
-                }
-                if (sent) session.openedChild = "";
-                break;
-            default: throw new IllegalArgumentException("不支援這項手機畫面工具。");
+    static JSONObject use(Session session,String tool,JSONObject args) throws Exception {
+        PhoneAccessibilityService service=connected;
+        if (service==null) throw new IllegalStateException("請本人在 Android 無障礙設定開啟 K 手機畫面工具。");
+        try {
+            validateArgs(tool,args);
+            return service.access(session,tool,args);
         }
-        if (!sent) throw new IllegalStateException("Android 未確認接受這個動作，請讀取目前畫面，不要重送。");
-        return PhoneCodex.obj("status", "submitted", "detail", "Android 已接受要求。請呼叫 read_ui 核對畫面。");
+        catch (Exception failure) { session.invalidate(); throw failure; }
     }
 
-    static void validateArgs(String tool, JSONObject args) {
-        if (args == null) throw new IllegalArgumentException("手機工具參數無效。");
-        if ("read_ui".equals(tool) && args.length() == 0) return;
-        if (args.opt("snapshot") instanceof String && ((String)args.opt("snapshot")).length() <= 160) {
-            if (("back".equals(tool) || "open_settings".equals(tool)) && args.length() == 1) return;
-            if (args.length() == 2 && ("open_app".equals(tool) && "calculator".equals(args.opt("app")) ||
-                    "scroll".equals(tool) && ("forward".equals(args.opt("direction")) || "backward".equals(args.opt("direction"))) ||
-                    "tap".equals(tool) && args.opt("target") instanceof String && ((String)args.opt("target")).length() <= 160)) return;
-        }
-        throw new IllegalArgumentException("手機工具或參數不在允許範圍。");
-    }
-
-    static JSONObject readPage(Session session, Page page) throws Exception {
-        session.snapshot = "";
-        session.window = page.root.getWindowId();
-        session.screen = page.name;
-        session.shown.clear();
-        if ("display".equals(page.name) && !page.title.isEmpty()) session.displayWindow = session.window;
-        JSONObject reply = PhoneCodex.obj("screen",page.name,"title",page.title,
-                "scrollForward",supports(page.scroll,AccessibilityNodeInfo.ACTION_SCROLL_FORWARD),
-                "scrollBackward",supports(page.scroll,AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD));
-        if (page.calculator != null) page.calculator.describe(session,reply);
-        else if ("calculator_unavailable".equals(page.name)) {
-            session.calculatorWindow = session.window;
-            session.formulaAtRead = "";
-            reply.put("calculatorState","unavailable").put("reason",page.unavailableReason)
-                    .put("scope","無法確認普通計算機鍵盤。僅可返回 K。");
-        } else {
-            session.shown.putAll(page.rows);
-            reply.put("scope","phone".equals(page.name) ? "已確認手機模式。聊天與輸入內容已省略。" :
-                    page.title.isEmpty() ? "目前未顯示頁面標題。此顯示設定視窗可見字體與螢幕縮放導覽項目。未擷取設定值或影像。" :
-                    "Android 顯示設定的可見標題與可開啟的顯示項目。未擷取設定值或畫面影像。");
-        }
-        session.snapshot = UUID.randomUUID().toString();
-        return reply.put("tapTargets",new JSONArray(session.shown.keySet())).put("snapshot",session.snapshot);
-    }
-
-    static void consumeSnapshot(Session session, Page page, String tool, JSONObject args) {
-        if (session.snapshot.isEmpty() || !session.snapshot.equals(args.opt("snapshot"))
-                || session.window != page.root.getWindowId() || !session.screen.equals(page.name))
-            throw new IllegalStateException("畫面已變更或這份畫面資訊已使用，請先重新讀取畫面。");
-        session.snapshot = "";
-        if ("calculator_unavailable".equals(page.name) && !"back".equals(tool))
-            throw new IllegalStateException("目前只能從計算機返回 K。");
-    }
-
-    static boolean tap(Session session, Page page, String label) {
-        AccessibilityNodeInfo issued = session.shown.get(label);
-        if (page.calculator != null) page.calculator.collectKeys(session,page.rows);
-        AccessibilityNodeInfo current = page.rows.get(label);
-        if (issued == null || current == null || (page.calculator != null && !issued.equals(current))
-                || !current.refresh() || !current.isClickable() || current.isCheckable())
-            throw new IllegalStateException("這個可按項目已不在畫面上。");
-        if (page.calculator != null) page.calculator.checkClick(session,current,label);
-        else if (!usable(current)) throw new IllegalStateException("這個設定項目目前無法開啟。");
-        boolean sent = current.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-        if (sent && page.calculator == null) session.openedChild = label;
-        return sent;
-    }
-
-    private Page page(Session session) {
-        AccessibilityNodeInfo root = Build.VERSION.SDK_INT >= 33 ? getRootInActiveWindow(0) : getRootInActiveWindow();
-        AccessibilityWindowInfo window = root == null ? null : root.getWindow();
-        if (window == null || !window.isActive() || !window.isFocused() || window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION)
-            throw new IllegalStateException("目前沒有可供工具操作的前景 App 畫面。");
-        if (getPackageName().contentEquals(root.getPackageName() == null ? "" : root.getPackageName())) {
-            for (AccessibilityNodeInfo page : root.findAccessibilityNodeInfosByViewId(getPackageName() + ":id/phone_local_page")) {
-                if (page.isVisibleToUser() && android.text.TextUtils.equals(MainActivity.PhonePage.class.getName(), page.getClassName()))
-                    return new Page("phone", "手機模式", root);
-            }
-        } else if (PhoneCalculatorScreen.PACKAGE.contentEquals(root.getPackageName() == null ? "" : root.getPackageName())) {
-            if (!session.openedCalculator) throw new IllegalStateException("這個回合尚未開啟計算機。");
-            List<Rect> higher = new ArrayList<>();
-            boolean current = false;
-            for (AccessibilityWindowInfo other : getWindows()) {
-                if (other.getId() == window.getId()) current = true;
-                else if (other.getLayer() > window.getLayer()) {
-                    Rect bounds = new Rect();
-                    other.getBoundsInScreen(bounds);
-                    higher.add(bounds);
-                }
-            }
-            if (!current) return PhoneCalculatorScreen.backOnly(session,root);
-            return PhoneCalculatorScreen.page(session,root,higher);
-        } else if (session.openedDisplay && SETTINGS.contentEquals(root.getPackageName() == null ? "" : root.getPackageName())) {
-            String heading = header(root, DISPLAY);
-            Page page;
-            if (heading != null || session.sameDisplayWindow(root.getWindowId())) {
-                page = new Page("display", heading == null ? "" : heading, root);
-                addRows(page, FONT);
-                addRows(page, ZOOM);
-                if (heading == null && !hasCollapsedDisplayEvidence(page.rows, hasEmptyActionBar(root)))
-                    throw new IllegalStateException("目前無法從可見標題與導覽項目確認顯示設定頁。");
-            } else {
-                String[] allowed = Arrays.asList(FONT).contains(session.openedChild) ? FONT :
-                        Arrays.asList(ZOOM).contains(session.openedChild) ? ZOOM : null;
-                heading = allowed == null ? null : header(root, allowed);
-                if (heading == null) throw new IllegalStateException("目前不在這個回合開啟的顯示設定頁。");
-                page = new Page("display_detail", heading, root);
-            }
-            page.scroll = scrollList(root, "display".equals(page.name));
-            return page;
-        }
-        throw new IllegalStateException("目前畫面超出這個回合開啟的手機工具範圍。");
-    }
-
-    private static boolean usable(AccessibilityNodeInfo n) {
-        return n != null && n.isVisibleToUser() && n.isEnabled() && !n.isPassword() && !n.isEditable()
-                && (Build.VERSION.SDK_INT < 34 || !n.isAccessibilityDataSensitive()) && SETTINGS.contentEquals(n.getPackageName() == null ? "" : n.getPackageName());
-    }
-
-    private static String textOf(AccessibilityNodeInfo n) {
-        CharSequence value = n.getText();
-        return value == null ? "" : value.toString();
-    }
-
-    private static boolean hasEmptyActionBar(AccessibilityNodeInfo root) {
-        List<AccessibilityNodeInfo> bars = root.findAccessibilityNodeInfosByViewId(SETTINGS + ":id/action_bar");
-        if (bars.size() != 1 || !usable(bars.get(0)) || bars.get(0).getChildCount() == 0) return false;
-        ArrayDeque<AccessibilityNodeInfo> nodes = new ArrayDeque<>();
-        AccessibilityNodeInfo bar = bars.get(0);
-        nodes.add(bar);
-        boolean visibleChild = false;
-        for (int seen = 0; !nodes.isEmpty() && seen < 32; seen++) {
-            AccessibilityNodeInfo n = nodes.removeFirst();
-            if (!n.isVisibleToUser()) continue;
-            if (n != bar) visibleChild = true;
-            if (!usable(n) || !textOf(n).isEmpty()) return false;
-            for (int i = 0; i < n.getChildCount(); i++) {
-                AccessibilityNodeInfo child = n.getChild(i);
-                if (child != null) nodes.addLast(child);
-            }
-        }
-        return visibleChild && nodes.isEmpty();
-    }
-
-    private static String header(AccessibilityNodeInfo root, String[] labels) {
-        for (String label : labels) for (AccessibilityNodeInfo n : root.findAccessibilityNodeInfosByText(label)) {
-            if (!usable(n) || !label.equals(textOf(n))) continue;
-            String id = n.getViewIdResourceName();
-            if (id != null && (id.endsWith("/action_bar_title") || id.endsWith("/toolbar_title")
-                    || id.endsWith("/collapsing_appbar_extended_title") || id.endsWith("/collapsing_toolbar_title"))) return label;
-            for (AccessibilityNodeInfo parent = n.getParent(); parent != null; parent = parent.getParent()) {
-                String container = parent.getViewIdResourceName();
-                if (container != null && (container.endsWith("/action_bar") || container.endsWith("/toolbar")
-                        || container.endsWith("/collapsing_toolbar"))) return label;
-            }
-        }
-        return null;
-    }
-
-    private static void addRows(Page page, String[] labels) {
-        for (String label : labels) for (AccessibilityNodeInfo n : page.root.findAccessibilityNodeInfosByText(label)) {
-            if (!usable(n) || !label.equals(textOf(n)) || n.isHeading()) continue;
-            AccessibilityNodeInfo row = n;
-            for (int depth = 0; depth < 5 && usable(row) && !row.isScrollable() && !row.isCheckable(); depth++) {
-                if (row.isClickable() && supports(row, AccessibilityNodeInfo.ACTION_CLICK)) {
-                    page.rows.put(label, row);
+    static void validateArgs(String tool,JSONObject args) {
+        if (args==null) throw new IllegalArgumentException("手機工具參數無效。");
+        if (("read_ui".equals(tool) || "return_to_k".equals(tool)) && args.length()==0) return;
+        if ("find_apps".equals(tool) && args.length()==1 && field(args,"query",80)) return;
+        if (field(args,"snapshot",64)) {
+            switch (tool) {
+                case "back": case "quick_settings": case "open_settings": case "screenshot":
+                    if (args.length()==1) return;
                     break;
-                }
-                row = row.getParent();
+                case "open_app":
+                    if (args.length()==2 && field(args,"app",240) && args.optString("app").matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")) return;
+                    break;
+                case "scroll":
+                    if (args.length()==2 && ("forward".equals(args.opt("direction")) || "backward".equals(args.opt("direction")))) return;
+                    break;
+                case "tap": case "long_press":
+                    if (args.length()==2 && field(args,"target",16)) return;
+                    break;
+                case "set_text":
+                    if (args.length()==3 && field(args,"target",16) && args.opt("text") instanceof String && args.optString("text").length()<=4096) return;
+                    break;
+                case "gesture":
+                    if (args.length()!=6) break;
+                    for (String k:new String[]{"x","y","endX","endY","durationMs"})
+                        if (!(args.opt(k) instanceof Integer) || args.optInt(k)<0 || args.optInt(k)>32768)
+                            throw new IllegalArgumentException("請提供有效的整數手勢參數。");
+                    if (args.optInt("durationMs")>=1 && args.optInt("durationMs")<=2500) return;
             }
         }
+        throw new IllegalArgumentException("手機工具或參數不正確。");
+    }
+    private static boolean field(JSONObject args,String key,int max) {
+        return args.opt(key) instanceof String && !args.optString(key).trim().isEmpty() && args.optString(key).length()<=max;
     }
 
-    private static boolean supports(AccessibilityNodeInfo n, int action) {
-        return n != null && (n.getActions() & action) != 0;
+    static PhoneAccessibilityService forProgress() {
+        PhoneAccessibilityService service=connected;
+        return service!=null && service.readyForProgress()?service:null;
     }
 
-    static AccessibilityNodeInfo scrollList(AccessibilityNodeInfo root, boolean displayPage) {
-        if (displayPage) {
-            List<AccessibilityNodeInfo> lists = root.findAccessibilityNodeInfosByViewId(SETTINGS + ":id/recycler_view");
-            if (!lists.isEmpty()) {
-                if (lists.size() != 1) return null;
-                AccessibilityNodeInfo list = lists.get(0);
-                return usable(list) && list.isScrollable() && String.valueOf(list.getClassName()).endsWith("RecyclerView") ? list : null;
-            }
-        }
-        ArrayDeque<AccessibilityNodeInfo> todo = new ArrayDeque<>();
-        todo.add(root);
-        for (int seen = 0; !todo.isEmpty() && seen < 240; seen++) {
-            AccessibilityNodeInfo n = todo.removeFirst();
-            if (!usable(n)) continue;
-            String role = String.valueOf(n.getClassName());
-            boolean appBar = displayPage && (SETTINGS + ":id/coordinator").equals(n.getViewIdResourceName());
-            if (!appBar && n.isScrollable() && (role.endsWith("ListView") || role.endsWith("RecyclerView") || role.endsWith("ScrollView"))
-                    && (supports(n, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) || supports(n, AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))) return n;
-            for (int i = 0; i < n.getChildCount() && todo.size() < 240; i++) {
-                AccessibilityNodeInfo c = n.getChild(i);
-                if (c != null) todo.addLast(c);
-            }
-        }
+    boolean readyForProgress() {
+        try { requirePhone(); return true; }
+        catch (IllegalStateException unavailable) { return false; }
+    }
+
+    static JSONObject status(Session s,boolean revoked,boolean busy,boolean commandsEnabled) throws Exception {
+        PhoneAccessibilityService service=connected;
+        String state=service==null?"協助工具未連接":service.unavailableReason();
+        if (state==null && s==null) state="本回合沒有畫面授權";
+        if (state==null && busy) state="其他對話正在操作畫面";
+        JSONObject result=PhoneCodex.obj("toolConnection","本回合已連線","androidSdk",Build.VERSION.SDK_INT,
+                "accessibilityConnected",service!=null,"screenGrant",s!=null?"active":revoked?"revoked":"absent",
+                "screenState",state==null?"可要求核對畫面":state,
+                "singleWindowCaptureApi",Build.VERSION.SDK_INT>=34,"screenBusy",busy,
+                "commandPolicy",commandsEnabled?"進階指令需在 K 前景核准":"本次未允許指令",
+                "commandScope","Termux 現有權限，未提供 ADB 或 root","files","目前專案文字檔");
+        if (s!=null) result.put("expected",s.expected).put("lastWindowCheck",s.observed)
+                .put("canRequestReturn",state==null && (s.panel || !s.target.isEmpty()));
+        return result;
+    }
+
+    private String unavailableReason() {
+        KeyguardManager lock=getSystemService(KeyguardManager.class);
+        if (connected!=this) return "協助工具未連接";
+        if (lock==null || lock.isKeyguardLocked()) return "請本人解鎖手機。";
+        if (!getSystemService(android.os.PowerManager.class).isInteractive()) return "請本人喚醒手機。";
+        if (getSharedPreferences("k",MODE_PRIVATE).getBoolean("computerSide",true)) return "請本人切回 K 手機端。";
         return null;
+    }
+
+    private void requirePhone() {
+        String reason=unavailableReason();
+        if (reason!=null) throw new IllegalStateException(reason);
+    }
+
+    private AccessibilityNodeInfo active(boolean allowTransition) {
+        requirePhone();
+        if (Build.VERSION.SDK_INT>=33) clearCache();
+        AccessibilityNodeInfo root=Build.VERSION.SDK_INT>=33 ? getRootInActiveWindow(0) : getRootInActiveWindow();
+        AccessibilityWindowInfo w=root==null?null:root.getWindow();
+        if (w==null || !w.isActive() || !w.isFocused() || (Build.VERSION.SDK_INT>=30 && w.getDisplayId()!=0)) {
+            if (allowTransition) return null;
+            throw new IllegalStateException("[no_focus] 目前沒有可供操作的前景視窗，請先核對畫面，勿重送動作。");
+        }
+        return root;
+    }
+
+    private boolean phone(AccessibilityNodeInfo root) {
+        if (!getPackageName().contentEquals(String.valueOf(root.getPackageName()))) return false;
+        for (AccessibilityNodeInfo marker:root.findAccessibilityNodeInfosByViewId(getPackageName()+":id/phone_local_page"))
+            if (marker.isVisibleToUser() && MainActivity.PhonePage.class.getName().contentEquals(marker.getClassName())) return true;
+        throw new IllegalStateException("尚未確認 K 手機頁面，請本人切回手機端。");
+    }
+
+    private static final class App {
+        final String pkg,label;
+        final Intent launcher;
+        App(ResolveInfo info,String label) {
+            pkg=info.activityInfo.packageName;
+            this.label=label;
+            launcher=Intent.makeMainActivity(new android.content.ComponentName(pkg,info.activityInfo.name));
+        }
+    }
+
+    private Map<String,App> apps(String query,boolean exact) {
+        Map<String,App> result=new LinkedHashMap<>();
+        Intent intent=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        if (exact) intent.setPackage(query);
+        for (ResolveInfo info:getPackageManager().queryIntentActivities(intent,0)) {
+            if (info.activityInfo==null || !info.activityInfo.exported || !info.activityInfo.enabled) continue;
+            String pkg=info.activityInfo.packageName, label=info.loadLabel(getPackageManager()).toString();
+            if (pkg.equals(getPackageName()) || SYSTEM.equals(pkg) || PhoneSurface.protectedApp(pkg,label)
+                    || PhoneSurface.protectedApp(pkg,info.activityInfo.applicationInfo.loadLabel(getPackageManager()).toString())) continue;
+            if (exact ? pkg.equals(query) : (label+" "+pkg).toLowerCase(Locale.ROOT).contains(query.toLowerCase(Locale.ROOT)))
+                result.putIfAbsent(pkg,new App(info,label));
+        }
+        return result;
+    }
+
+    private PhoneSurface surface(Session s,AccessibilityNodeInfo root) {
+        String pkg=String.valueOf(root.getPackageName());
+        AccessibilityWindowInfo win=root.getWindow();
+        boolean panel=s.panel && SYSTEM.equals(pkg) && win!=null && win.getType()==AccessibilityWindowInfo.TYPE_SYSTEM;
+        if (!panel && (win==null || win.getType()!=AccessibilityWindowInfo.TYPE_APPLICATION || !pkg.equals(s.target)
+                || (!SETTINGS.equals(pkg) && !apps(pkg,true).containsKey(pkg)))) {
+            s.observed="視窗不符";
+            throw new IllegalStateException(s.target.isEmpty() && !s.panel
+                    ?"[outside_app] 本回合未開啟目前的畫面，請本人切回 K，勿重送。"
+                    :"[outside_app] 前景視窗不符合本回合的目標或範圍。停止操作，請本人接手或切回 K，勿重送。");
+        }
+        s.observed=panel?"快捷面板待檢查":SETTINGS.equals(pkg)?"已到設定，子頁未確認":"已到指定 App，內容未確認";
+        PhoneSurface page;
+        try { page=new PhoneSurface(root,panel); }
+        catch (PhoneSurface.ProtectedPage denied) {
+            s.observed=SETTINGS.equals(pkg)?"已到設定，受保護而未確認子頁":"受保護畫面";
+            if (SETTINGS.equals(pkg))
+                throw new IllegalStateException("[protected_page] 已到設定，但目前是受保護畫面，不能確認是否到達「"+s.expected+"」。請回 K，勿重送。");
+            throw denied;
+        }
+        boolean listed=false;
+        for (AccessibilityWindowInfo other:getWindows()) {
+            if (other.getId()==win.getId()) listed=true;
+            else if (other.getLayer()>win.getLayer() && !PhoneProgress.owns(other)) {
+                Rect r=new Rect();
+                other.getBoundsInScreen(r);
+                if (Rect.intersects(page.area,r)) page.covered.add(r);
+            }
+        }
+        if (!listed) throw new IllegalStateException("無法核對目標視窗，請重新讀取，勿重送動作。");
+        return page;
+    }
+
+    private JSONObject access(Session s,String tool,JSONObject args) throws Exception {
+        requirePhone();
+        if ("return_to_k".equals(tool)) {
+            if (s.target.isEmpty() && !s.panel) throw new IllegalStateException("本回合未從 K 開啟外部畫面。如已離開，請本人切回 K 手機端。");
+            s.invalidate();
+            if (s.panel && Build.VERSION.SDK_INT>=31) performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE);
+            startActivity(new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
+            s.begin("",false);
+            return submitted(true);
+        }
+        boolean transition="read_ui".equals(tool) && s.switching();
+        s.observed="尚未核對前景視窗";
+        AccessibilityNodeInfo root=active(transition);
+        if (transition && (root==null || s.awaitingWindow(String.valueOf(root.getPackageName()),getPackageName()))) {
+            s.invalidate();
+            s.observed="正在切換";
+            return PhoneCodex.obj("screen","launching","detail","正在切換，請稍後再讀取，不要重送動作。");
+        }
+        boolean atK=phone(root);
+        if (atK) s.observed="K 手機端";
+        if ("find_apps".equals(tool)) {
+            if (!atK) throw new IllegalStateException("請先用 return_to_k 回到 K 再查找 App。");
+            JSONArray list=new JSONArray();
+            Map<String,App> matches=apps(args.getString("query"),false);
+            for (App item:matches.values()) {
+                list.put(PhoneCodex.obj("app",item.pkg,"label",item.label));
+                if (list.length()==30) break;
+            }
+            return PhoneCodex.obj("matches",list,"truncated",matches.size()>list.length());
+        }
+        PhoneSurface now;
+        try { now=atK?null:surface(s,root); }
+        catch (PhoneSurface.EmptyPanel empty) {
+            if (!transition) throw empty;
+            s.invalidate();
+            return PhoneCodex.obj("screen","launching","detail","快捷面板正在切換，請稍後再讀取，不要重送動作。");
+        }
+        if ("read_ui".equals(tool)) {
+            // A tile can stay visible briefly before Settings takes focus.
+            if (atK || !now.panel || s.target.isEmpty()) s.launchingUntil=0;
+            if (!atK && !now.panel) s.panel=false;
+            s.previous=now;
+            s.window=root.getWindowId();
+            s.snapshot=UUID.randomUUID().toString();
+            JSONObject reply;
+            if (atK) {
+                s.target=""; s.panel=false; s.expected="K";
+                reply=PhoneCodex.obj("screen","phone","scope","K 手機端。對話內容已省略。");
+            } else {
+                reply=now.describe();
+                if (SETTINGS.equals(now.pkg)) reply.put("requested",s.expected)
+                        .put("verify","只確認設定 App，請依標題或內容核對子頁。");
+                else s.observed=now.panel?"快捷面板":"已核對指定 App";
+            }
+            s.lastPage=reply.put("snapshot",s.snapshot);
+            return s.lastPage;
+        }
+        PhoneSurface previous=s.previous;
+        boolean match=!s.snapshot.isEmpty() && s.snapshot.equals(args.optString("snapshot")) && s.window==root.getWindowId()
+                && (atK?previous==null:now.same(previous));
+        s.invalidate();
+        if (!match) throw PhoneSurface.changed();
+        if (atK) {
+            if ("quick_settings".equals(tool)) {
+                JSONObject receipt=submitted(performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS));
+                s.begin("",true);
+                return receipt;
+            }
+            if ("open_settings".equals(tool)) {
+                launchSettings(Settings.ACTION_DISPLAY_SETTINGS);
+                s.begin(SETTINGS,false);
+                s.expected="顯示設定";
+                return submitted(true);
+            }
+            if ("open_app".equals(tool)) {
+                String pkg=args.getString("app");
+                App app=apps(pkg,true).get(pkg);
+                if (app==null) throw new IllegalStateException("查無可開啟的一般 App，或此 App 屬保護範圍。");
+                if (SETTINGS.equals(pkg))
+                    launchSettings(Settings.ACTION_SETTINGS);
+                else startActivity(app.launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
+                s.begin(pkg,false);
+                return submitted(true);
+            }
+            throw new IllegalStateException("K 本身不提供截圖、輸入或點按。");
+        }
+        if ("back".equals(tool)) {
+            JSONObject receipt=submitted(performGlobalAction(GLOBAL_ACTION_BACK));
+            if (SETTINGS.equals(now.pkg)) s.expected="設定";
+            return receipt;
+        }
+        if ("screenshot".equals(tool)) {
+            if (now.items.length()==0) throw PhoneSurface.blocked();
+            if (Build.VERSION.SDK_INT<34 || now.panel) throw new IllegalStateException("僅支援 Android 14 以上的一般 App 單一視窗截圖。");
+            s.deferred=PhoneWindowCapture.start(this,now,()->now.same(surface(s,active(false))));
+            return null;
+        }
+        if (now.panel && "long_press".equals(tool)) {
+            Rect tile=now.tileForHold(previous,args.getString("target"));
+            if (tile!=null) {
+                int timeout=android.view.ViewConfiguration.getLongPressTimeout();
+                if (timeout<1 || timeout>3000) throw PhoneSurface.blocked();
+                stroke(s,tile.centerX(),tile.centerY(),tile.centerX(),tile.centerY(),Math.max(1100,timeout+400));
+                s.begin(SETTINGS,true);
+                return null;
+            }
+        }
+        if ("gesture".equals(tool)) {
+            int x=args.getInt("x"), y=args.getInt("y"), x2=args.getInt("endX"), y2=args.getInt("endY");
+            now.checkPath(x,y,x2,y2);
+            stroke(s,x,y,x2,y2,args.getInt("durationMs"));
+            if (SETTINGS.equals(now.pkg)) s.expected="設定";
+            return null;
+        }
+        if ("tap".equals(tool) || "long_press".equals(tool) || "scroll".equals(tool) || "set_text".equals(tool)) {
+            AccessibilityNodeInfo node=now.targets.get(args.optString("target"));
+            if (node!=null) {
+                Rect target=new Rect();
+                node.getBoundsInScreen(target);
+                PhoneProgress.avoid(target);
+            }
+            JSONObject receipt=submitted(now.operate(previous,tool,args));
+            if ("tap".equals(tool) || "long_press".equals(tool)) {
+                if (now.panel) s.begin(SETTINGS,true);
+                else if (SETTINGS.equals(now.pkg)) s.expected="設定";
+            }
+            return receipt;
+        }
+        throw new IllegalStateException("請先用 return_to_k 回到 K 再開啟其他 App。");
+    }
+
+    // Starting from the foreground Activity avoids bringing a stale Settings task to the front.
+    private void launchSettings(String action) {
+        MainActivity host=PhoneCommand.foreground;
+        if (host==null || host.isFinishing() || host.isDestroyed() || !host.hasWindowFocus())
+            throw new IllegalStateException("K 手機頁面尚未取得焦點，未開啟設定。請先讀回畫面。");
+        try { host.startActivity(new Intent(action).setPackage(SETTINGS)); }
+        catch (android.content.ActivityNotFoundException unavailable) {
+            throw new IllegalStateException("這支手機找不到對應的設定入口，未開啟設定。");
+        } catch (SecurityException denied) {
+            throw new IllegalStateException("Android 拒絕開啟這個設定入口，勿重送。");
+        }
+    }
+
+    private void stroke(Session s,int x,int y,int x2,int y2,int duration) throws Exception {
+        Path path=new Path();
+        path.moveTo(x,y);
+        if (x!=x2 || y!=y2) path.lineTo(x2,y2);
+        GestureDescription.StrokeDescription stroke=new GestureDescription.StrokeDescription(path,0,duration);
+        CompletableFuture<JSONObject> result=new CompletableFuture<>();
+        GestureResultCallback callback=new GestureResultCallback() {
+            @Override public void onCompleted(GestureDescription gesture) {
+                try { result.complete(submitted(true)); }
+                catch (Exception failure) { result.completeExceptionally(failure); }
+            }
+            @Override public void onCancelled(GestureDescription gesture) { result.cancel(false); }
+        };
+        // The touch-down selects the recipient of the whole stroke.
+        PhoneProgress.avoid(new Rect(x,y,x+1,y+1));
+        submitted(dispatchGesture(new GestureDescription.Builder().addStroke(stroke).build(),callback,null));
+        // CompletableFuture.orTimeout needs API 31. The gesture path also runs on 29–30.
+        new android.os.Handler(getMainLooper()).postDelayed(()->result.cancel(false),duration+3000L);
+        s.deferred=result;
+    }
+    private static JSONObject submitted(boolean accepted) throws Exception {
+        if (!accepted) throw new IllegalStateException("Android 未確認接受動作，請先讀取畫面，不要重送。");
+        return PhoneCodex.obj("status","submitted","detail","已送出，請等畫面穩定後用 read_ui 核對結果。");
     }
 }

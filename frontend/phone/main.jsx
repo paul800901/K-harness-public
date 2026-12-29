@@ -13,6 +13,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Download,
   Ellipsis,
   FileText,
@@ -20,6 +21,7 @@ import {
   Info,
   Menu,
   MessageSquarePlus,
+  Mic,
   Monitor,
   Pencil,
   Pin,
@@ -75,6 +77,7 @@ import {
   visibleProject
 } from './phone-model.mjs';
 import {ArchiveManager, BatchDelete, ProjectDelete, ProjectMenu, projectLabel, useDeleteConfirmation} from './management.jsx';
+import {usePhoneVoice} from './dictation.mjs';
 import './phone.css';
 
 const ROOM_KEY = 'k-phone-room',
@@ -329,7 +332,11 @@ function App() {
       return next;
     });
 
-  const start = (targetRoom, text, permissions) => {
+  const [toolsForMessage, setToolsForMessage] = useState({});
+  useLayoutEffect(() => { setToolsForMessage({}); }, [currentRoomId]);
+  const start = (targetRoom, text) => {
+    const permissions = toolsForMessage.room === targetRoom ? toolsForMessage : {};
+    setToolsForMessage({});
     if (pendingRef.current[targetRoom]) return false;
     const item = {requestId: newRequestId(), kind: 'message', text, ...setting, state: 'sending'};
     setPending({...pendingRef.current, [targetRoom]: item});
@@ -341,8 +348,10 @@ function App() {
       text: item.text,
       model: item.model,
       effort: item.effort,
-      allowFiles: permissions.allowFiles,
-      allowScreen: permissions.allowScreen
+      allowFiles: !!permissions.allowFiles,
+      allowScreen: !!permissions.allowScreen,
+      allowCapture: !!permissions.allowScreen && !!permissions.allowCapture,
+      allowCommands: !!permissions.allowCommands
     });
     setPending(afterStart(pendingRef.current, targetRoom, result));
     if (!result.ok && !result.unknown) setRoomError(targetRoom, result.error);
@@ -545,6 +554,15 @@ function App() {
       setActionError('無法切換到電腦，仍在手機上工作。');
     }
   };
+  const running = room ? activeRun(runs, room.id) : null;
+  const voice = usePhoneVoice({
+    initialGpt: () => storageGet('k-phone-dictation') === 'gpt',
+    room: currentRoomId, exists: id => rooms.some(r => r.id === id),
+    setting: JSON.stringify([provider, setting.model, setting.effort]),
+    blocked: !!(loadError || sidebar || dialog || files || place),
+    canSend: canUseModel && !running && !pending[currentRoomId],
+    read: id => draftsRef.current[id]?.text ?? '', save: setDraft, send: start
+  });
   const placeSheet = place && <PlaceSheet onClose={() => setPlace(false)} onComputer={openComputer} />;
 
   if (!bridge)
@@ -581,7 +599,6 @@ function App() {
       </div>
     );
 
-  const running = room ? activeRun(runs, room.id) : null;
   const forcible = room ? forceTarget(runs, room.id) : null;
   const roomPending = room ? pending[room.id] : null;
   const draft = room ? drafts[room.id] : null;
@@ -714,12 +731,15 @@ function App() {
               </div>
             )}
             <Composer
+              voice={voice}
               key={room.id}
               draft={draft?.text ?? ''}
               onDraft={text => setDraft(room.id, text)}
               canSend={canUseModel && !running && !roomPending}
               running={running}
-              onSend={(text, permissions) => start(room.id, text, permissions)}
+              onSend={text => start(room.id, text)}
+              permissions={toolsForMessage.room === room.id ? toolsForMessage : {}}
+              update={patch => setToolsForMessage(prev => ({...prev, room: room.id, ...patch}))}
               onStop={stop}
               tools={tools}
               setTools={setTools}
@@ -1005,6 +1025,7 @@ const markdownComponents = {
 
 // Each snapshot brings new run objects; re-render (and re-parse Markdown) only when the shown fields change.
 const sameRun = (a, b) =>
+  a.run.text === b.run.text &&
   a.run.status === b.run.status &&
   a.run.output === b.run.output &&
   a.run.error === b.run.error &&
@@ -1012,11 +1033,36 @@ const sameRun = (a, b) =>
   a.run.exitCode === b.run.exitCode &&
   a.run.canStop === b.run.canStop;
 
+function MessageCopy({text, mine = false}) {
+  const [feedback, setFeedback] = useState('');
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = setTimeout(() => setFeedback(''), 2000);
+    return () => clearTimeout(timer);
+  }, [feedback]);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setFeedback('已複製');
+    } catch {
+      setFeedback('複製失敗，請重試');
+    }
+  }
+  return (
+    <button type="button" className="kp-copy" onClick={copy}
+      aria-label={mine ? '複製我的發言' : '複製 AI 回覆'}>
+      {feedback === '已複製' ? <Check size={16} /> : <Copy size={16} />}
+      <span aria-live="polite">{feedback || '複製'}</span>
+    </button>
+  );
+}
+
 const MessageRun = React.memo(function MessageRun({run}) {
   const status = runStatusText(run);
   return (
     <div className="kp-turn">
       <div className="kp-user">{run.text}</div>
+      {run.text && <MessageCopy text={run.text} mine />}
       {run.output ? (
         <div className="kp-reply">
           <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
@@ -1024,6 +1070,7 @@ const MessageRun = React.memo(function MessageRun({run}) {
           </ReactMarkdown>
         </div>
       ) : null}
+      {run.output && <MessageCopy text={run.output} />}
       {status && <div className={`kp-status kp-status-${run.status}`}>{status}</div>}
       {run.toolNotice && <div className="kp-status">{run.toolNotice}</div>}
     </div>
@@ -1052,31 +1099,65 @@ const ToolRun = React.memo(function ToolRun({run}) {
 }, sameRun);
 
 // One line in a capsule: tools, the message and send or stop. The model is chosen from the header (對話設定).
-function Composer({draft, onDraft, canSend, running, onSend, onStop, tools, setTools, onFiles}) {
+function Composer({voice, permissions, update, draft, onDraft, canSend, running, onSend, onStop, tools, setTools, onFiles}) {
   const area = useRef(null);
-  const [allowFiles, setAllowFiles] = useState(false);
-  const [allowScreen, setAllowScreen] = useState(false);
+  const {allowFiles=false, allowScreen=false, allowCapture=false, allowCommands=false} = permissions;
   const control = running ? stopControl(running) : null;
   // Grows with the text; the CSS max-height (about four lines) caps it and the rest scrolls.
   useLayoutEffect(() => {
     const el = area.current;
     if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${el.scrollHeight}px`;
-  }, [draft]);
+    let width;
+    function size() {
+      if (width === el.clientWidth) return;
+      width = el.clientWidth;
+      el.style.height = '48px';
+      if (draft) el.style.height = el.scrollHeight + 'px';
+    }
+    size();
+    const observer = new ResizeObserver(size);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [draft, !!voice.state]);
   const send = () => {
     const text = draft.trim();
     if (!text || !canSend) return;
-    const accepted = onSend(text, {allowFiles, allowScreen});
-    setAllowFiles(false);
-    setAllowScreen(false);
+    const accepted = onSend(text);
     setTools(false);
     if (accepted) onDraft('');
   };
+  const choose = gpt => {
+    voice.choose(gpt);
+    storageSet('k-phone-dictation', gpt ? 'gpt' : 'local');
+    setTools(false);
+  };
+  const recording = voice.state === 'recording';
+  const source = voice.gpt ? 'GPT 訂閱' : '手機離線';
+  if (voice.state) return (
+    <div className="kp-composer kp-listening">
+      <button type="button" className="kp-icon" aria-label="取消聽寫" onClick={voice.cancel}><X size={21} /></button>
+      <span role="status">{source} · {recording ? '錄音中' : voice.state === 'starting' ? '準備中' : '辨識中'}</span>
+      {recording && <>
+        <button type="button" className="kp-send kp-record-end" aria-label="停止聽寫並填入草稿" onClick={() => voice.stop(false)}>
+          <Square size={16} fill="currentColor" />
+        </button>
+        <button type="button" className="kp-send" aria-label="停止聽寫並送出" disabled={!canSend} onClick={() => voice.stop(true)}>
+          <ArrowUp size={20} />
+        </button>
+      </>}
+    </div>
+  );
   return (
     <>
-    {(allowFiles || allowScreen) && <div className="kp-notice" role="status">
-      本次允許：{[allowFiles && '專案文字檔', allowScreen && '手機畫面'].filter(Boolean).join('、')}。送出後清除。
+    {(allowFiles || allowScreen || allowCommands) && <div className="kp-notice" role="status">
+      本次允許：{[allowFiles && '專案文字檔', allowScreen && '手機畫面', allowCapture && '截圖', allowCommands && '指令'].filter(Boolean).join('、')}。送出後清除。
+    </div>}
+    {voice.issue && <div role="status" className="kp-notice kp-notice-warn kp-voice-error">
+      {voice.issue.message}
+      {voice.issue.audio && <button type="button" disabled={voice.busy} onClick={() => voice.begin(true)}>
+        {voice.issue.gpt ? 'GPT 訂閱' : '手機離線'}重新辨識
+      </button>}
+      <button type="button" onClick={voice.dismiss}>{voice.issue.audio ? '捨棄錄音' : '關閉'}</button>
     </div>}
     <div className="kp-composer">
       <div className="kp-tools-anchor">
@@ -1095,11 +1176,23 @@ function Composer({draft, onDraft, canSend, running, onSend, onStop, tools, setT
             <button type="button" role="menuitem" onClick={onFiles}>
               <FolderOpen size={18} /> 專案檔案
             </button>
-            <button type="button" role="menuitemcheckbox" aria-checked={allowFiles} onClick={() => {setAllowFiles(!allowFiles); setTools(false);}}>
+            <button type="button" role="menuitemcheckbox" aria-checked={allowFiles} onClick={() => {update({allowFiles: !allowFiles}); setTools(false);}}>
               {allowFiles ? '✓ ' : ''}本次允許 AI 讀取及新建專案文字檔
             </button>
-            <button type="button" role="menuitemcheckbox" aria-checked={allowScreen} onClick={() => {setAllowScreen(!allowScreen); setTools(false);}}>
+            <button type="button" role="menuitemcheckbox" aria-checked={allowScreen} onClick={() => {update({allowScreen: !allowScreen, allowCapture: false}); setTools(false);}}>
               {allowScreen ? '✓ ' : ''}本次允許 AI 讀取及操作手機畫面
+            </button>
+            <button type="button" role="menuitemcheckbox" disabled={!allowScreen} aria-checked={allowCapture} onClick={() => {update({allowCapture: !allowCapture}); setTools(false);}}>
+              {allowCapture ? '✓ ' : ''}本次允許單一 App 截圖傳給模型{!allowScreen && '（先選手機畫面）'}
+            </button>
+            <button type="button" role="menuitemcheckbox" aria-checked={allowCommands} onClick={() => {update({allowCommands: !allowCommands}); setTools(false);}}>
+              {allowCommands ? '✓ ' : ''}本次允許手機指令（進階逐次核准）
+            </button>
+            <button type="button" role="menuitemradio" aria-checked={!voice.gpt} onClick={() => choose(false)}>
+              <Mic size={18} /> 手機離線聽寫 {!voice.gpt && <Check size={16} />}
+            </button>
+            <button type="button" role="menuitemradio" aria-checked={voice.gpt} onClick={() => choose(true)}>
+              <Mic size={18} /> <span>GPT 訂閱聽寫<small>語音會傳給 OpenAI</small></span> {voice.gpt && <Check size={16} />}
             </button>
           </div>
         )}
@@ -1113,6 +1206,10 @@ function Composer({draft, onDraft, canSend, running, onSend, onStop, tools, setT
         aria-label="訊息"
         onChange={event => onDraft(event.target.value)}
       />
+      <button type="button" className="kp-icon kp-mic" aria-label={source + '聽寫'}
+        disabled={voice.busy || !!voice.issue?.audio} onClick={() => voice.begin()}>
+        <Mic size={21} />{voice.gpt && <small>GPT</small>}
+      </button>
       {running ? (
         <button
           type="button"
@@ -1405,7 +1502,8 @@ function StatusPanel({core, provider, model, screenTools, onClose, onCheck, onPe
         <dl className="kp-facts">
           <dt>核心</dt><dd>{PROVIDER_NAME[provider] ?? '尚未選擇'}{model ? ' · ' + model : ''}</dd>
           <dt>登入</dt><dd>請在手機 Termux 裡登入 GPT 或 Gemini 的官方工具。這裡無法確認登入帳號。只授權信任的 App 在 Termux 執行指令。</dd>
-          <dt>畫面工具</dt><dd>{screenTools ? '已連接。' : '尚未連接。一般聊天不需要開啟。'}每則訊息須在「＋」允許手機畫面工具。允許後，模型能透過無障礙服務辨識 K 畫面、開啟顯示設定、點入字型或縮放項目、捲動與返回。可開啟三星計算機，從空白算式逐鍵輸入並讀回結果。計算機已有內容時不讀取也不按鍵，只返回 K。操作結果會傳回本次對話的模型。</dd>
+          <dt>畫面工具</dt><dd>{screenTools ? '已連接。' : '尚未連接。一般聊天不需要開啟。'}每則訊息須在「＋」允許手機畫面工具。另行勾選才允許截圖。可查找與操作一般 App、開啟快捷設定。畫面文字和視窗截圖會傳給本次模型。銀行與身分驗證請自行操作，勿授權分享敏感資料。回到 K 可停止工作。</dd>
+          <dt>手機指令</dt><dd>基本診斷可直接執行。進階指令由你逐次核准。可用 Termux 的權限讀寫或刪除檔案、連網，結果會傳給本次模型。</dd>
           {core.detail && <><dt>連線</dt><dd>{coreNotice(core)}</dd></>}
         </dl>
         {screenTools === false && <button type="button" className="kp-button" onClick={onAccessibility}>開啟無障礙設定</button>}

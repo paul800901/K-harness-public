@@ -12,6 +12,7 @@ import fs from 'node:fs/promises';
 import {syncBuiltinESMExports} from 'node:module';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
+import {createOfficialGeminiAccount} from '../src/gemini-official-account.mjs';
 import {createGeminiWorker} from '../src/gemini-worker.mjs';
 import {mergeGeminiHandoff, geminiAccountWait} from '../src/gemini-handoff.mjs';
 import {scratchBase} from './scratch.mjs';
@@ -2165,6 +2166,60 @@ test('stale Turn 1 result during Turn 2 askParent never clears Turn 2 tool track
   } finally {
     t.mock.timers.reset();
     for (const child of children.values()) child.emit('close', 0);
+    await bridge.close();
+  }
+});
+
+test('official Gemini quota is scoped to the live job, without retries or a second notification', async () => {
+  const ready = Promise.withResolvers(), finish = Promise.withResolvers();
+  let runs = 0, quota;
+  const account = createOfficialGeminiAccount({status: async () => ({quota})});
+  const requestId = 'official-zero';
+  const bridge = await createLunaBridge({
+    root, workspace, parentId: randomUUID(), geminiOnly: true,
+    geminiOptions: {officialGeminiAccount: account},
+    geminiFactory: () => ({
+      models: async () => [{model: 'gemini-4-neon', supportedReasoningEfforts: [{reasoningEffort: 'high'}]}],
+      run: async ({onStart}) => {
+        runs++;
+        onStart(123);
+        ready.resolve();
+        return finish.promise;
+      }
+    })
+  });
+  try {
+    await bridge.start({requestId, task: 'fake', model: 'gemini-4-neon', effort: 'high'});
+    await ready.promise;
+    const refresh = async (remainingPercent, status = 'ready', reset = Date.now() + 60000) => {
+      quota = {status, checkedAt: new Date().toISOString(), windows: [{remainingPercent, resetsAt: reset / 1000}]};
+      await account.usage(true);
+    };
+    await refresh(0, 'stale');
+    assert.equal((await bridge.inspect({requestId})).inspection, undefined);
+    await refresh(0, 'ready', Date.now() - 1000);
+    assert.equal((await bridge.inspect({requestId})).inspection, undefined);
+    const waiting = bridge.wait({requestId, timeoutMs: 2000});
+    await refresh(0);
+    const warning = await waiting;
+    assert.equal(warning.inspection.kind, 'quota');
+    assert.equal(warning.settled, false);
+    // A failed gateway response has no delivery receipt, even after the bridge returned its snapshot.
+    const retry = await bridge.wait({requestId, noticeDelivered: () => false, signal: AbortSignal.timeout(2000)});
+    assert.equal(retry.inspection.noticeId, warning.inspection.noticeId);
+    const next = bridge.wait({requestId, timeoutMs: 2000});
+    await refresh(0, 'ready', Date.now() + 120000);
+    assert.equal((await bridge.inspect({requestId})).inspection.noticeId, warning.inspection.noticeId);
+    await refresh(50);
+    assert.equal((await bridge.inspect({requestId})).inspection, undefined);
+    await account.change('logout', async () => {});
+    await refresh(0);
+    assert.equal((await bridge.inspect({requestId})).inspection, undefined);
+    finish.resolve({status: 'completed', settled: true, output: 'ok', outputFiles: []});
+    assert.equal((await next).settled, true);
+    assert.equal(runs, 1);
+  } finally {
+    finish.resolve({status: 'completed', settled: true});
     await bridge.close();
   }
 });

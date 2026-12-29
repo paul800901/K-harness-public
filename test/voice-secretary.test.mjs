@@ -281,6 +281,207 @@ test('room_read says there is no result yet instead of returning an old answer',
   await voice.close();
 });
 
+test('relay feedback follows the acknowledged turn, ignores quoted markers and keeps progress separate from replies', async () => {
+  const root = await tempRoot('relay-feedback');
+  const threadId = 'room-a';
+  const state = {busy: true, status: 'working', messages: [], queuedMessages: []};
+  const k = fakeRooms({sessions: {[threadId]: room(threadId)}, states: {[threadId]: state}});
+  let outcome = 'sent', count = 0, queuedText;
+  k.rooms.workId = () => 'current';
+  k.rooms.sendRelay = async ({text}) => {
+    count++;
+    if (outcome === 'queued') {
+      queuedText = text;
+      state.queuedMessages.push({id: 'q1', text, source: 'voice', status: 'queued'});
+      return {queued: true, id: 'q1'};
+    }
+    if (outcome === 'uncertain') return {};
+    state.messages.push(user(1, 'K 多模型討論交接\n使用者本次指示：' + text + '\n\nK 聊天室協調訊息',
+      {turnId: 'native-1', groupId: 'group-1'}));
+    state.messages.push(reply(2, '正在檢查', {turnId: 'native-1', partial: true}));
+    return {sent: true, turnId: 'native-1', workId: 'current'};
+  };
+  let control = true;
+  const voice = createVoiceSecretary({root, rooms: k.rooms, allowControl: () => control});
+  const send = text => voice.tool({name: 'room_send', args: {threadId, text}}, 'gpt');
+  const read = code => voice.tool({name: 'room_read', args: {threadId, code}});
+  try {
+    const first = await send('查進度');
+    assert.equal(first.workId, 'current');
+    assert.equal(first.threadId, threadId);
+    assert.equal(first.progress.text, '正在檢查');
+    assert.equal(first.progress.complete, false);
+    assert.equal(first.reply, null);
+    control = false;
+    const readOnly = (await read(first.code)).lastSend;
+    assert.equal(readOnly.phase, 'working');
+    assert.equal(readOnly.progress.text, '正在檢查');
+    assert.equal(readOnly.workId, undefined);
+    control = true;
+    outcome = 'queued';
+    const queued = await send('另一項工作');
+    assert.equal(queued.phase, 'queued');
+    assert.equal(queued.workId, undefined);
+    state.messages.push(user(3, queuedText, {turnId: 'native-1', source: 'room-coordination'}));
+    state.messages.push(user(4, queuedText, {turnId: 'copy', source: 'local'}), reply(5, '其他回覆', {turnId: 'copy'}));
+    const waiting = (await read(queued.code)).lastSend;
+    assert.equal(waiting.phase, 'queued');
+    assert.equal(waiting.workId, undefined);
+    assert.equal(waiting.reply, null);
+    state.queuedMessages[0].status = 'uncertain';
+    assert.equal((await read(queued.code)).lastSend.phase, 'unverified');
+    state.queuedMessages[0].status = 'queued';
+    assert.equal((await read(first.code)).lastSend.reply, null, 'earlier partial text is never final');
+    voice.queuedTurn({threadId, queueId: 'wrong', text: queuedText, turnId: 'copy', workId: 'current'});
+    voice.queuedTurn({threadId, queueId: 'q1', text: queuedText + ' edited', turnId: 'copy', workId: 'current'});
+    assert.equal((await read(queued.code)).lastSend.workId, undefined);
+    voice.queuedTurn({threadId, queueId: 'q1', text: queuedText, turnId: 'native-2', workId: 'current'});
+    state.queuedMessages = [];
+    state.messages.push(user(6, queuedText, {turnId: 'native-2'}));
+    assert.equal((await read(queued.code)).lastSend.workId, 'current');
+    state.messages.push(reply(7, '該次回覆', {turnId: 'native-2'}));
+    Object.assign(state, {busy: false, status: 'completed'});
+    const done = (await read(queued.code)).lastSend;
+    assert.equal(done.reply.text, '該次回覆');
+    assert.equal(done.phase, 'replied');
+    assert.equal(done.workId, undefined);
+    outcome = 'uncertain';
+    const unknown = await send('結果不明的工作');
+    assert.equal(unknown.status, 'uncertain');
+    assert.equal(unknown.workId, undefined);
+    assert.equal((await send('結果不明的工作')).duplicate, true);
+    assert.equal(count, 3);
+  } finally { await voice.close(); }
+});
+
+test('queue acceptance is retained before hand-over is journaled and while the journal is loading', async () => {
+  for (const when of ['before-return', 'before-journal', 'restart', 'other-queue']) {
+    const root = await tempRoot('early-queue'), threadId = 'r1';
+    const state = {busy: true, status: 'working', messages: [], queuedMessages: []};
+    const k = fakeRooms({sessions: {r1: room(threadId)}, states: {r1: state}});
+    let voice, original;
+    k.rooms.workId = () => 'active';
+    const accept = () => {
+      state.queuedMessages = [];
+      state.messages.push(user(1, original, {turnId: 't1'}));
+      voice.queuedTurn({threadId, queueId: when === 'other-queue' ? 'q2' : 'q1', text: original, turnId: 't1', workId: 'active'});
+    };
+    k.rooms.sendRelay = async ({text}) => {
+      original = text;
+      state.queuedMessages = [{id: 'q1', text, status: 'queued', source: 'voice'}];
+      if (when === 'before-journal') queueMicrotask(() => queueMicrotask(accept));
+      else if (when !== 'restart') accept();
+      return {queued: true, id: 'q1'};
+    };
+    voice = createVoiceSecretary({root, rooms: k.rooms, allowControl: () => true});
+    try {
+      const initial = await voice.tool({name: 'room_send', args: {threadId, text: '測試交辦'}});
+      if (when === 'restart') {
+        await voice.close();
+        voice = createVoiceSecretary({root, rooms: k.rooms, allowControl: () => true});
+        accept();
+      }
+      const read = () => voice.tool({name: 'room_read', args: {threadId, code: initial.code}});
+      const {lastSend} = await read();
+      if (when === 'other-queue') {
+        assert.equal(lastSend.workId, undefined);
+        assert.equal(lastSend.phase, 'unverified');
+        continue;
+      }
+      assert.equal(lastSend.workId, 'active', when);
+      assert.equal(lastSend.phase, 'working');
+      state.messages.push(reply(2, '正確的回覆', {turnId: 't1'}));
+      Object.assign(state, {busy: false, status: 'completed'});
+      voice.observe(threadId, () => state);
+      assert.equal((await read()).lastSend.reply?.text, '正確的回覆');
+      await voice.close();
+      const log = await readLog(root);
+      assert.equal(log.filter(e => e.type === 'send' && e.turnId === 't1').length, 1);
+      assert.equal(log.find(e => e.type === 'trackEnd')?.reason, 'replied');
+    } finally { await voice.close(); }
+  }
+});
+
+test('a refused secretary delivery is unambiguously not sent', async () => {
+  const root = await tempRoot('refused-relay'), threadId = 'r1';
+  const k = fakeRooms({sessions: {r1: room(threadId)}});
+  k.rooms.sendRelay = async () => ({sent: false});
+  const voice = createVoiceSecretary({root, rooms: k.rooms});
+  try {
+    const out = await voice.tool({name: 'room_send', args: {threadId, text: '不會送出'}});
+    assert.equal(out.status, 'not-sent');
+    const {lastSend} = await voice.tool({name: 'room_read', args: {threadId, code: out.code}});
+    for (const item of [out, lastSend]) {
+      assert.equal(item.phase, 'not-sent');
+      assert.equal(item.workId, undefined);
+      assert.equal(item.reply, null);
+    }
+  } finally { await voice.close(); }
+});
+
+test('a failed relay stays ended after later user input and after the secretary reopens its log', async () => {
+  const root = await tempRoot('failed-relay'), threadId = 'r1';
+  const state = {busy: true, status: 'working', messages: []};
+  const k = fakeRooms({sessions: {r1: room(threadId)}, states: {r1: state}});
+  k.rooms.workId = () => 'w1';
+  k.rooms.sendRelay = async ({text}) => {
+    state.messages.push(user(1, text, {turnId: 'one'}), reply(2, '處理中', {turnId: 'one'}));
+    return {sent: true, turnId: 'one', workId: 'w1'};
+  };
+  const voice = createVoiceSecretary({root, rooms: k.rooms});
+  const {code} = await voice.tool({name: 'room_send', args: {threadId, text: '第一件'}});
+  Object.assign(state, {busy: false, status: 'interrupted'});
+  voice.observe(threadId, () => state);
+  await voice.close();
+  assert.equal((await readLog(root)).find(e => e.type === 'trackEnd' && e.code === code)?.reason, 'turn-failed');
+  state.messages.push(user(3, '下一件', {turnId: 'two'}));
+  Object.assign(state, {busy: true, status: 'working'});
+  const reopened = createVoiceSecretary({root, rooms: k.rooms});
+  try {
+    const {lastSend} = await reopened.tool({name: 'room_read', args: {threadId, code}});
+    assert.equal(lastSend.phase, 'ended');
+    assert.equal(lastSend.reply, null);
+    assert.equal(lastSend.workId, undefined);
+  } finally { await reopened.close(); }
+});
+
+test('both secretaries keep a confirmed delivery when feedback fails and can control while room_read is pending', async () => {
+  for (const source of ['emma', 'gpt']) {
+    const root = await tempRoot('feedback-read-error-' + source);
+    const threadId = 'r1', state = {busy: true, status: 'working', messages: []};
+    const k = fakeRooms({sessions: {r1: room(threadId)}, states: {r1: state}});
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    const controls = [];
+    k.rooms.workId = () => 'w1';
+    k.rooms.sendRelay = async data => {
+      state.messages.push(user(1, data.text, {turnId: 'turn-1'}));
+      return {sent: true, turnId: 'turn-1', workId: 'w1'};
+    };
+    k.rooms.peek = () => { throw Error('status unavailable'); };
+    k.rooms.read = async () => { started.resolve(); await release.promise; return state; };
+    k.rooms.control = async args => { controls.push(args); return true; };
+    const voice = createVoiceSecretary({root, rooms: k.rooms, allowControl: () => true});
+    try {
+      const issued = await voice.tool({name: 'room_send', args: {threadId, text: '處理'}}, source);
+      assert.equal(issued.status, 'sent');
+      assert.equal(issued.phase, 'unverified');
+      assert.equal(issued.workId, undefined);
+      k.rooms.peek = () => state;
+      const repeat = await voice.tool({name: 'room_send', args: {threadId, text: '處理'}}, source);
+      assert.equal(repeat.duplicate, true);
+      assert.equal(repeat.workId, 'w1');
+      const reading = voice.tool({name: 'room_read', args: {threadId, code: issued.code}}, source);
+      await started.promise;
+      const result = await voice.tool({name: 'room_control', args: {threadId, workId: repeat.workId, action: 'stop'},
+        callId: 'test-call', toolCallId: 'stop'}, source);
+      assert.equal(result.status, 'stopping');
+      assert.equal(controls[0].workId, 'w1');
+      release.resolve();
+      await reading;
+    } finally { release.resolve(); await voice.close(); }
+  }
+});
+
 test('tracking ends when the queued relay is removed, the room is archived, or the turn fails', async () => {
   const root = await tempRoot('ends');
   const states = {
@@ -515,9 +716,11 @@ test('the conversation controller relays through the schedule send path and repo
           return {threadId: data.threadId};
         },
         async send(data) {
-          this.state.messages.push({id: 'u1', role: 'user', text: data.text, source: data.source, createdAt: new Date().toISOString()});
+          this.runningWorkId = 'turn-1';
+          this.state.messages.push({id: 'u1', role: 'user', text: data.text, source: data.source, turnId: this.runningWorkId, createdAt: new Date().toISOString()});
           this.state.busy = true;
           this.state.status = 'working';
+          data.onVoiceTurn?.(this.runningWorkId, this.runningWorkId);
           onChange();
           return {sent: true};
         },
@@ -526,7 +729,7 @@ test('the conversation controller relays through the schedule send path and repo
         },
         async close() {},
         finish(text) {
-          this.state.messages.push({id: 'a1', role: 'assistant', text, createdAt: new Date().toISOString()});
+          this.state.messages.push({id: 'a1', role: 'assistant', text, turnId: this.runningWorkId, createdAt: new Date().toISOString()});
           this.state.busy = false;
           this.state.status = 'completed';
           onChange();
@@ -561,6 +764,8 @@ test('the conversation controller relays through the schedule send path and repo
     const muse = await cc.externalAssistant('Muse').tool({name: 'room_send', args: {threadId: 'room-target', text: '順便看排程'}}, 'external');
     assert.equal(muse.status, 'sent');
     assert.equal(target.state.messages.at(-1).source, 'external');
+    assert.equal(muse.workId, undefined);
+    assert.equal(muse.turnId, undefined);
     assert(target.state.messages.at(-1).text.startsWith(relayMarker(muse.code, 'Muse 轉達')));
     assert(!(await cc.voice.entries()).entries.some(e => e.code === muse.code));
     assert.match(await readFile(path.join(root, '.runtime/external-assistants/Muse.jsonl'), 'utf8'), new RegExp(muse.code));
@@ -587,10 +792,12 @@ test('both voice secretaries interrupt just the named work and never queue or re
     async usage() {return {};},
     async selectWorkspace() {return {workspace:root};},
     async open(data) {this.state.threadId = data.threadId; return {threadId: data.threadId};},
-    async send() {
+    async send(data) {
       active = this;
       this.runningWorkId = 'first';
       Object.assign(this.state, {busy: true, status: 'working'});
+      this.state.messages.push(user(1, data.text, {turnId: 'first', source: 'local'}));
+      data.onVoiceTurn?.(this.runningWorkId, 'first');
       return {sent: true};
     },
     async steer(data) {
@@ -641,6 +848,9 @@ test('both voice secretaries interrupt just the named work and never queue or re
     assert.equal((await control(correction, 'b', 'gpt')).status, 'not-sent');
     assert.deepEqual(interrupts, [threadId, threadId], 'rejected steer did not interrupt the browser');
     assert.equal((await control({action:'stop'}, 'c')).status, 'not-sent');
+    const stale = await cc.voice.tool({name: 'room_read', args: {threadId, code: sent.code}}, 'gpt');
+    assert.equal(stale.lastSend.phase, 'unverified');
+    assert.equal(stale.lastSend.workId, undefined);
     const next = await current();
     assert.notEqual(next, workId);
     assert.equal((await control({action:'stop', workId: next}, 'd', 'gpt')).status, 'stopping');

@@ -201,7 +201,9 @@ test('self-hosted Gemma retains native permissions, persisted model identity and
       false
     );
     assert.equal(f.c.state.model, model);
-    await f.c.send({text: 'synthetic file test'});
+    let receipt;
+    await f.c.send({text: 'synthetic file test', onVoiceTurn: (run, turnId) => { receipt = {run, turnId}; }});
+    assert.deepEqual(receipt, {run: f.c.runningWorkId, turnId: f.c.state.messages.find(m => m.role === 'user').turnId});
     assert.equal(f.calls.find(x => x.method === 'turn/start').p.model, 'gemma-4-12b-it-qat');
     await f.c.stop();
     const saved = (await f.c.sessions()).sessions[0];

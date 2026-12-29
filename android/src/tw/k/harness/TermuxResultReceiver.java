@@ -14,6 +14,11 @@ public final class TermuxResultReceiver extends BroadcastReceiver {
                 || !"k-phone-result".equals(uri.getScheme()) || !context.getPackageName().equals(uri.getAuthority())) return;
         List<String> path = uri.getPathSegments();
         if (path.size() != 3) return;
+        if ("dictate".equals(path.get(0))) {
+            // The driver has already exited. A failure before authentication must also release the listener.
+            PhoneScreenConnection.revoke(path.get(2));
+            return;
+        }
         PhoneBackend.get(context).termuxResult(path.get(0), path.get(1), path.get(2), intent.getBundleExtra("result"));
     }
 }

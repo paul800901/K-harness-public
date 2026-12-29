@@ -65,7 +65,7 @@ export function WorkerDetails({worker}) {
   if (worker.lastReadAt) details.push(['最後讀回', timestamp(worker.lastReadAt)]);
   if (worker.inspection)
     details.push([
-      '久無活動檢查',
+      worker.inspection.kind === 'quota' ? '額度用盡依據' : '久無活動檢查',
       `${timestamp(worker.inspection.checkedAt)} · ${worker.inspection.reason ?? '原因未提供'}`
     ]);
   if (worker.reconciliation?.summary) details.push(['歷史查核摘要', worker.reconciliation.summary]);

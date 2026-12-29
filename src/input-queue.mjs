@@ -9,6 +9,7 @@ export function createInputQueue({
   getController,
   held = () => false,
   onChange = () => {},
+  onVoiceQueueTurn,
   send = (c, data, canDeliver, {automatic}) =>
     canDeliver ? c.steer(automatic || c.state.provider === 'grok'
       ? {...data, ...(automatic ? {automatic} : {}), canDeliver} : data) : c.send(data)
@@ -124,6 +125,8 @@ export function createInputQueue({
       attempted = true;
       const input = {
         text: row.text,
+        ...(row.source === 'voice' && !s.busy && onVoiceQueueTurn
+          ? {onVoiceTurn: (run, turnId) => onVoiceQueueTurn({threadId: id, queueId: row.id, text: row.text, run, turnId})} : {}),
         attachmentIds: row.attachmentIds ?? [],
         ...(row.source ? {source: row.source} : {}),
         ...(row.effort ? {effort: row.effort} : {})

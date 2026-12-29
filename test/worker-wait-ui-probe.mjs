@@ -142,15 +142,20 @@ try {
     );
     assert.equal(await quick.getByText('待確認', {exact: true}).count(), 1);
     await page.evaluate(now => (window.testNow = now + 300000), now);
-    await page.waitForFunction(
-      () => document.querySelectorAll('.worker-activity-row span[data-status="unresolved"]').length === 2
-    );
+    await quick.getByText('暫無新活動', {exact: true}).waitFor();
     assert.doesNotMatch(
       await quick.innerText(),
       /5 分|最近活動|無新活動回報/,
       'quiet status never shows elapsed time or implies completion'
     );
-    await footer.filter({hasText: '主代理待命 · 子代理 · 等待 1 · 待確認 2'}).waitFor();
+    await footer.filter({hasText: '主代理待命 · 子代理 · 等待 1 · 暫無新活動 1 · 待確認 1'}).waitFor();
+    const limited = {...base, workerDetails: details.map(w => w.requestId === 'flash-1'
+      ? {...w, inspection: {kind: 'quota', checkedAt: now + 300000, until: now + 3600000,
+          reason: '官方查核確認額度已用完，工單尚未確認停止。'}} : w)};
+    await page.evaluate(s => window.testState(s), limited);
+    await quick.getByText('額度已用完', {exact: true}).waitFor();
+    await footer.filter({hasText: '額度已用完 1'}).waitFor();
+    await page.screenshot({path: path.join(out, `${width}-${scale}-quota.png`)});
     const checked = {
       ...base,
       workerDetails: details.map(w =>

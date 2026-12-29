@@ -1,6 +1,7 @@
 import {abortable} from './abortable.mjs';
 import {createInputQueue} from './input-queue.mjs';
 import {createDesktopController} from './desktop-controller.mjs';
+import {desktopStopSignal} from './desktop-control-mcp.mjs';
 import {createClaudeController} from './claude-controller.mjs';
 import {createGeminiController} from './gemini-controller.mjs';
 import {createGrokController} from './grok-controller.mjs';
@@ -43,6 +44,8 @@ export function createUnifiedController(options) {
   // With a Colab model configured, every main agent gets the read-only Colab entry
   // (sign-in and eligibility; never a runtime or inference).
   const colabAdmin = gemmaConnections.find(connection => connection.colabAdmin)?.colabAdmin;
+  const desktopStop = desktopStopSignal(root);
+  options = {...options, desktopStop};
   if (colabAdmin) options = {...options, colabAdmin};
   let active,
     changing = false,
@@ -175,6 +178,7 @@ export function createUnifiedController(options) {
     root,
     getController: () => active,
     held: options.handoffPending,
+    onVoiceQueueTurn: options.onVoiceQueueTurn,
     send: sendWithNotes,
     onChange() {
       hostRequest?.check();
@@ -667,6 +671,7 @@ export function createUnifiedController(options) {
       }
     },
     async close() {
+      desktopStop.interrupt();
       await queue.close();
       await Promise.all([
         codex.close(),
@@ -823,6 +828,9 @@ export function createUnifiedController(options) {
           Error('工作進行中或仍有待送訊息；協調訊息會隨下一則送出帶入，請輸入文字排隊或等工作結束。'),
           {notSent: true}
         );
+      // A queued human message can arrive mid-navigation even when native steer is unavailable.
+      if ((!data.source || data.source === 'local') && (data.text?.trim() || data.attachmentIds?.length))
+        desktopStop.interrupt();
       return queue.enqueue(data, {steer: followUpMode === 'steer'});
     }
     return sendWithNotes(active, data);
@@ -842,9 +850,11 @@ export function createUnifiedController(options) {
     if (typeof beforeStop === 'function') {
       await paused;
       beforeStop();
+      desktopStop.interrupt();
       onStop(active.state);
       return active.stop();
     }
+    desktopStop.interrupt();
     onStop(active.state);
     const [result] = await Promise.all([active.stop(), paused]);
     return result;

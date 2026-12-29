@@ -570,14 +570,17 @@ test('the conversation controller creates the room in the background and relays 
           return {threadId};
         },
         async send(data) {
+          this.runningWorkId = 'first-turn';
           this.state.messages.push({
             id: `u${this.state.messages.length}`,
             role: 'user',
+            turnId: this.runningWorkId,
             text: data.text,
             createdAt: new Date().toISOString()
           });
           this.state.busy = true;
           this.state.status = 'working';
+          data.onVoiceTurn?.(this.runningWorkId, this.runningWorkId);
           onChange();
           return {sent: true};
         },
@@ -591,7 +594,7 @@ test('the conversation controller creates the room in the background and relays 
         },
         async close() {},
         finish(text) {
-          this.state.messages.push({id: 'a1', role: 'assistant', text, createdAt: new Date().toISOString()});
+          this.state.messages.push({id: 'a1', role: 'assistant', text, turnId: this.runningWorkId, createdAt: new Date().toISOString()});
           this.state.busy = false;
           this.state.status = 'completed';
           onChange();
@@ -621,6 +624,8 @@ test('the conversation controller creates the room in the background and relays 
     });
     assert.equal(result.created, 'created', JSON.stringify(result));
     assert.equal(result.status, 'sent');
+    assert.equal(result.workId, undefined, 'read-only progress must not grant voice control');
+    assert.equal(result.phase, 'working');
     const made = controllers.find(c => c.state.threadId === result.threadId);
     assert(made, 'a new room controller exists');
     assert.deepEqual(made.opened, {

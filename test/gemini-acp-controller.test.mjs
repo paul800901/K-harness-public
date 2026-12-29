@@ -5,6 +5,7 @@ import fs, {mkdir, mkdtemp, readFile, rm, rmdir, symlink, writeFile} from 'node:
 import {syncBuiltinESMExports} from 'node:module';
 import {randomUUID} from 'node:crypto';
 import {createGeminiController} from '../src/gemini-controller.mjs';
+import {replyAfterMarker} from '../src/voice-secretary.mjs';
 import {commonMemoryPath, globalRulesPath, readCommonMemory, readGlobalRules} from '../src/common-memory.mjs';
 import {identifyBrowserServer} from '../src/browser-mcp-config.mjs';
 import {scratchBase} from './scratch.mjs';
@@ -93,6 +94,35 @@ test('quota-only ACP end_turn fails the room and settlement, retains the warning
     assert.deepEqual(events, ['failed', 'completed', 'interrupted']);
     assert.equal(requests.filter(r => r.method === 'session/prompt').length, 3);
   } finally {
+    await c.close();
+  }
+});
+
+test('secretary follows the latest Gemini correction without reporting the earlier reply', async () => {
+  const pending = [];
+  const {c} = ruleAcpFixture(await createTempRoot(), (_, emit) =>
+    new Promise(resolve => pending.push({resolve, say: text =>
+      emit({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text}})})));
+  let turn;
+  const read = () => replyAfterMarker(c.state, '', turn);
+  try {
+    await c.open({model: 'gemini-3.8-flash', effort: 'low'});
+    await c.send({text: 'original', onVoiceTurn: (_, id) => { turn = id; }});
+    await until(() => pending.length === 1, 'first prompt');
+    pending[0].say('before');
+    assert.equal(read().progress?.text, 'before');
+    await c.steer({text: 'correction', source: 'voice'});
+    await until(() => pending.length === 2, 'correction');
+    pending[0].resolve({stopReason: 'end_turn'});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(read().progress, undefined);
+    pending[1].say('after');
+    assert.equal(read().progress?.text, 'after');
+    pending[1].resolve({stopReason: 'end_turn'});
+    await finish(c);
+    assert.equal(read().reply?.text, 'after');
+  } finally {
+    for (const prompt of pending) prompt.resolve({stopReason: 'cancelled'});
     await c.close();
   }
 });
