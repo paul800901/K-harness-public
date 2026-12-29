@@ -1,6 +1,6 @@
 # K HARNESS | An open-source AI workbench for Windows
 
-[Traditional Chinese](README.md) · **English** · [Quick start](#quick-start) · [Customization](#make-it-your-own) · [Dictation](#dictation-and-language) · [Android](#android)
+[Traditional Chinese](README.md) · **English** · [Quick start](#quick-start) · [Customization](#make-it-your-own) · [Dictation](#dictation-and-language) · [Voice assistants](#voice-assistants) · [Android](#android)
 
 K brings five AI engines into one workspace. Organize a project, keep separate conversations, attach files, schedule tasks and check on background work without switching apps. If you are building your own AI workbench, you can reuse all of that, **replace the K name and icons**, and spend your time on the parts specific to your work.
 
@@ -110,11 +110,27 @@ Here is a request you can give your AI.
 - **Images.** Circle a detail, add an arrow or label, and attach the annotated copy to your draft. The original is preserved. Check the copy before sending it.
 - **Recordings.** Attach WAV, MP3 or M4A in a Codex chat. Check the attachment card before sending. A model with audio input can receive the recording through OpenAI. A file path alone does not mean the model heard the audio. For long recordings, try segments of about ten minutes. Attaching a file does not require dictation.
 - **Background work.** Follow individual jobs and distinguish requests for approval from periods without new activity. For Gemini, K uses the current account's official Antigravity `/usage` report. An official zero with a future reset can trigger a warning on a running Gemini job. That warning does not imply the job stopped. K does not switch accounts or repeat the task. Missing numbers stay unknown.
-- **Voice assistants.** Choose the GPT assistant with Codex or Emma with your own metered Gemini Live API key. If you select both, choose the next provider in voice settings. Ask the assistant to read back the destination and message, then confirm verbally. You can ask for the status of that specific message. Voice correction and stopping are separate, off by default and limited to the current job. Stopping cannot undo completed actions.
 - **Browser and desktop.** Browser automation uses K's dedicated Chrome profile and extension. Desktop control requires a compatible Windows-MCP installation and a full-access main conversation. It can operate your foreground window, mouse and keyboard. The navigation tool checks the final item without activating it.
 - **External assistants.** Pair a trusted client locally. The default is read-only access to conversations and text files in registered workspaces. Grant message delivery or room creation separately. Those actions can start jobs with the target room's permissions.
 
+## Voice assistants
+
+I named the Gemini voice assistant Emma. **You can give either assistant any name you like in your own version of K.** Renaming an assistant leaves the service and billing unchanged.
+
+| Assistant | How calls are billed |
+| --- | --- |
+| GPT assistant | Uses your ChatGPT subscription through Codex. Availability and usage limits depend on your plan. |
+| Gemini assistant (Emma) | Uses your own Gemini Live API key and is billed by usage. Signing in to Gemini for chat alone does not enable these calls. |
+
+Enable either assistant or both. If you select both, choose the assistant for your next call in Voice Settings. To relay a message, ask the assistant to read back the destination and message, then confirm verbally. You can ask for the status of that specific message. Voice correction and stopping are separate, off by default and limited to the current job. Stopping cannot undo completed actions.
+
 Voice calls can share notes, recent call history, preferences, the room list and retrieved content with the selected provider. Switching providers can send earlier material to the new provider. Cloud conversations go to the engine you choose. Optional Exa searches send queries to Exa. Review accounts, costs and access before enabling a service. Remove private details from logs and screenshots before sharing them.
+
+### Name your assistants
+
+Changing names currently takes a source edit. For Emma, start with `SECRETARY_NAME` and `SECRETARY_NAME_EN` in the [shared name file](shared/voice-secretary-name.mjs). These set her Chinese and English names. To rename the GPT assistant as well and catch labels that still use the original names, you can give your AI this request.
+
+> Name my Gemini assistant Robin and my GPT assistant Alex. Check the [component picker](frontend/component-picker.jsx), [assistant page](frontend/secretary-page.jsx), [voice settings](frontend/voice-settings.jsx), [call screen](frontend/voice-call.jsx) and [spoken introductions](src/voice-secretary.mjs). Look for other visible uses of the old names. Keep provider names, billing details, internal IDs and settings paths intact.
 
 ## Android
 
