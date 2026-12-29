@@ -76,6 +76,8 @@ DeepSeek Harness、Gemini 語音秘書和 API 諮詢模型都會使用你的 API
 
 在 Windows 原始碼目錄安裝相依套件，準備 JDK 17、Android SDK Platform 36 和 Build Tools 36.0.0，以及 PowerShell 7。建置需要自己的 Tailscale HTTPS 根網址。要連回電腦，請依[手機遠端連線](docs/windows-install.md#手機遠端連線)設定入口。執行下方指令前，請把範例網址換成自己的網址。
 
+**建置 1.0.15 或更新版本時，請先[下載三個離線辨識檔案](docs/phone-asr.md)**，依表格改名並放進主工作樹的 `.local/phone-asr/`。建置程式會核對內容，再將模型與引擎打包進 App。只使用 Windows 工作台可略過這一步。
+
 ```powershell
 npm ci
 pwsh -NoProfile -File android\build.ps1 -ServerOrigin 'https://your-host.tailnet-name.ts.net'
@@ -118,7 +120,14 @@ pwsh -NoProfile -File android\build.ps1 -ServerOrigin 'https://your-host.tailnet
 
 ### 手機聽寫與工具權限
 
-按輸入框旁的「＋」切換聽寫方式。預設的手機離線聽寫需要 Android 13 以上、相容的裝置端語音引擎及已下載的臺灣華語語音包。若手機不支援，K 會說明原因。改選 GPT 訂閱聽寫需要在 Termux 登入 Codex，語音會傳給 OpenAI。按停止可先看草稿，按送出才交給聊天室。
+從 1.0.15 起，**手機模式的聽寫錄音留在這支手機上**。按輸入框旁的「＋」可選擇兩種離線方式。從 1.0.14 升級後會先使用 X-ASR，之後會記住你的選擇。K 不會在失敗時自行切換引擎。手機模式已移除 GPT 訂閱聽寫，連回電腦時仍可用電腦端的聽寫設定。
+
+- **X-ASR 離線聽寫**是預設選項。模型隨 App 安裝，可辨識中文、英文和標點，中文再轉成臺灣繁體。不必先登入 GPT 或另裝語音包。
+- **Android 離線聽寫**使用手機系統的語音引擎，需要 Android 13 以上、相容的裝置及已下載的臺灣華語離線語音包。
+
+按麥克風開始。想先核對人名、數字或指令，請按停止查看草稿。按送出箭頭則會在辨識完成後送出文字。聊天仍需網路，送出的文字會交給所選的 AI。
+
+X-ASR 會依停頓分段，連續說話較久也會切段。若其中一段有聲音卻辨識不出文字，可能會看到「明天〔未辨識〕開會」。前後文會留下，必須先補上或刪除所有「〔未辨識〕」才能送出。完全沒有辨識出文字時，可用原引擎重試或捨棄錄音。切換聊天室不會把這段話送到新房間。首次辨識完成前離開 App 會取消這次聽寫，請等草稿出現再切換 App。
 
 一般訊息預設只聊天。按「＋」可為**下一則訊息**選擇下列工具。選項會在送出或切換聊天室後清除。請先移開敏感資料，工具讀到的文字、圖片或指令輸出可能交給所選模型。
 
@@ -171,9 +180,9 @@ pwsh -NoProfile -File android\build.ps1 -ServerOrigin 'https://your-host.tailnet
 | 用電腦離線聽寫臺灣華語 | 選 [Qwen3-ASR 臺灣版](#qwen3-asr-臺灣版)。只有主動要求才會下載約 2.19 GB 的模型。安裝程式會核對指定版本，不能直接換成其他 GGUF 檔。 |
 | 自己挑選本機模型 | 自行下載授權合適、相容於 faster-whisper 且支援中文的多語模型，用 [Whisper 設定](#windows-語音辨識和-whisper)指定完整資料夾。CPU 就能用，速度和辨識效果請用自己的錄音比較。 |
 | 不想裝 Python | 可用已安裝的 Windows 臺灣華語辨識引擎，或選 [GPT 聽寫](#gpt-聽寫)。選 GPT 時錄音會傳到 OpenAI。 |
-| 不開電腦，直接在 Android 聽寫 | 在[手機模式](#手機-k)使用手機自己的離線語音包，或自行選擇 GPT 訂閱聽寫。電腦上的模型不會複製到手機。 |
+| 不開電腦，直接在 Android 聽寫 | 在[手機模式](#手機聽寫與工具權限)使用內建的 X-ASR，或改選 Android 離線辨識。電腦上的模型不會複製到手機。 |
 
-**想用英文或其他語言聽寫？** 目前沒有切換語言的選單。電腦版的 [本機辨識程式](scripts/local-dictation.py) 指定中文（`language="zh"`），還會套用中文提示詞、詞彙和繁體字處理。換模型前要先確認格式與語言支援，並一併調整這些設定。換用不同引擎還要修改[安裝檢查](scripts/dictation-settings.mjs)和[本機連接程式](src/local-dictation.mjs)。手機離線辨識的[語言設定](android/src/tw/k/harness/PhoneDictation.java)是獨立的。
+**想用英文或其他語言聽寫？** 目前沒有切換語言的選單。電腦版的 [本機辨識程式](scripts/local-dictation.py) 指定中文（`language="zh"`），還會套用中文提示詞、詞彙和繁體字處理。換模型前要先確認格式與語言支援，並一併調整這些設定。換用不同引擎還要修改[安裝檢查](scripts/dictation-settings.mjs)和[本機連接程式](src/local-dictation.mjs)。手機版可參考[調整語言與模型](docs/phone-asr.md#調整語言與模型)。
 
 例如，你可以這樣請自己的 AI 幫忙。
 

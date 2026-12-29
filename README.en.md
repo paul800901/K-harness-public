@@ -70,10 +70,11 @@ I designed K for the way I work in Taiwan. I speak Mandarin and want a draft in 
 | Windows speech recognition | Your PC | The Traditional Chinese (Taiwan) speech engine and `-DictationProvider windows` |
 | Qwen3-ASR Taiwan edition | Your PC | The specific Q8_0 model and Python environment below |
 | Whisper | Your PC | Your own compatible local faster-whisper model folder and Python environment |
-| GPT dictation | OpenAI | Codex with a compatible ChatGPT subscription and WebRTC v3 support. No Python or local model required. |
-| Android offline recognition | Your phone | Android 13 or later, a compatible on-device engine and the Taiwan Mandarin speech pack |
+| GPT dictation on Windows or in Computer mode | OpenAI | Codex with a compatible ChatGPT subscription and WebRTC v3 support. No Python or local model required. |
+| X-ASR in Phone mode (default) | Your phone | Included in the APK at build time. Recognizes Mandarin and English with punctuation. |
+| Android system recognition in Phone mode | Your phone | Android 13 or later, a compatible on-device engine and the Taiwan Mandarin speech pack |
 
-Enable Dictation in the component picker. In Settings, choose local recognition or GPT for your next recording. GPT sends your audio to OpenAI and converts Simplified Chinese text in the browser. If the selected service fails, K does not silently switch to another provider or API key. In a regular web browser, local mode can use the browser's speech service after asking for consent. Check the service before recording private audio.
+On Windows, enable Dictation in the component picker. In Settings, choose local recognition or GPT for your next recording. GPT sends your audio to OpenAI and converts Simplified Chinese text in the browser. If the selected service fails, K does not silently switch to another provider or API key. In a regular web browser, local mode can use the browser's speech service after asking for consent. Check the service before recording private audio.
 
 Press the microphone, say a sentence, then press Stop to check the draft. The send arrow submits the transcript to the conversation. If recognition fails and a retry is available, the recording is held temporarily in page memory. Closing the page discards it.
 
@@ -99,7 +100,7 @@ Both engines can run on a CPU. NVIDIA acceleration is optional. Restart K, choos
 
 ### Using another language
 
-Downloading a different model is only part of the change. The [local recognizer](scripts/local-dictation.py) explicitly sets `language="zh"`. Review the language setting, Chinese prompt, vocabulary hints and Traditional Chinese conversion together. A different engine may also need changes to [setup validation](scripts/dictation-settings.mjs) and the [local adapter](src/local-dictation.mjs). The [Android offline recognizer](android/src/tw/k/harness/PhoneDictation.java) selects its own language pack.
+Downloading a different model is only part of the change. The [local recognizer](scripts/local-dictation.py) explicitly sets `language="zh"`. Review the language setting, Chinese prompt, vocabulary hints and Traditional Chinese conversion together. A different engine may also need changes to [setup validation](scripts/dictation-settings.mjs) and the [local adapter](src/local-dictation.mjs). For Phone mode, see [changing models on Android](docs/phone-asr.md#changing-models).
 
 Here is a request you can give your AI.
 
@@ -140,6 +141,8 @@ The optional Android app supports Android 10 and later. Choose **Phone** to run 
 
 You need a Windows checkout, PowerShell 7, JDK 17, Android SDK Platform 36 and Build Tools 36.0.0. The build requires your own Tailscale HTTPS origin even if you plan to use Phone mode. Change the example hostname below.
 
+**Before building version 1.0.15 or later**, [download the three offline recognition files](docs/phone-asr.md#before-building-the-app) and save them under the listed names in `.local/phone-asr/` in your main checkout. The build verifies each file before bundling the model and runtime. Windows-only users can skip this step.
+
 ```powershell
 npm ci
 pwsh -NoProfile -File android\build.ps1 -ServerOrigin 'https://your-host.tailnet-name.ts.net'
@@ -174,7 +177,11 @@ This ARM64 example depends on your device and CLI versions. The emulator tests u
 
 5. Create a phone project, start a conversation, select an available model and send a short test. You only need to install the engine you plan to use.
 
-Use **+** to choose offline dictation or GPT subscription dictation. The latter sends audio to OpenAI through your phone's Codex sign-in. The desktop Qwen model is never copied to your phone.
+**Dictation audio stays on your phone in Phone mode.** Starting in 1.0.15, tap **+** to choose between the built-in X-ASR model and Android's on-device recognizer. K uses OpenCC to convert the Chinese transcript to Traditional Chinese for Taiwan. The Android option requires Android 13 or later and an installed Taiwan Mandarin speech pack. An upgrade from 1.0.14 starts with X-ASR. K remembers your subsequent choice and keeps it if recognition fails. GPT subscription dictation was removed from Phone mode and remains available in Computer mode.
+
+Tap the microphone to start. Tap Stop to review the draft or the send arrow to submit the text when recognition finishes. Sending the message still requires a network connection and shares the text with your chosen AI provider.
+
+X-ASR splits long recordings at pauses or into shorter sections during continuous speech. If it detects sound but gets no words for one section, it can mark a gap and keep the surrounding text. Both automatic and manual sending are blocked until you replace or remove every gap marker. If the entire recording yields no text, you can retry with the same engine or discard it. Switching chats keeps the transcript in the original chat. Leaving the app during the first recognition attempt cancels it and discards the recording. Wait for the draft before switching apps. Check names, numbers and instructions even if no gap is marked.
 
 Phone tools are **off by default for each message**. Use **+** to grant access for the next message. Sending or switching rooms clears the selection. Text, screenshots and command output may reach the selected model.
 
