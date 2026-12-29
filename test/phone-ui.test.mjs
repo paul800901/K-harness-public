@@ -3,13 +3,19 @@ import assert from 'node:assert/strict';
 import {readFileSync, readdirSync} from 'node:fs';
 import path from 'node:path';
 import {buildPhoneForTest} from './phone-build.mjs';
-import {normalize} from '../frontend/phone/dictation.mjs';
+import {normalize, speechGap} from '../frontend/phone/dictation.mjs';
 
-test('phone keeps Taiwanese names and converts only Simplified GPT clauses', () => {
+test('an unrecognized X-ASR window leaves a visible draft-only marker through conversion', () => {
+  const source = readFileSync(new URL('../android/src/tw/k/harness/PhoneAsr.java', import.meta.url), 'utf8');
+  assert.ok(source.includes('text.append("' + speechGap + '")'));
+  assert.equal(normalize('前面' + speechGap + '不要删', true).text,'前面〔未辨識〕不要刪');
+});
+
+test('phone preserves Android names and converts entire bundled Simplified transcripts', () => {
   const original='余先生准許了，不要干擾他。范先生、里長、游標、皇后';
   assert.equal(normalize(original).text,original);
-  assert.equal(normalize(original+'，手机听写',true).text,original+'，手機聽寫');
-  assert.equal(normalize('這裡沒有干擾，软體設定等等再看。',true).text,'這裡沒有干擾，軟體設定等等再看。');
+  assert.equal(normalize('以后再看， 里面的照片，几天后再看。',true).text,'以後再看，裡面的照片，幾天後再看。');
+  assert.equal(normalize('手机听写， Open AI',true).text,'手機聽寫， Open AI');
   assert.equal(normalize('Deep Seek 與 K Harness').text,'DeepSeek 與 K Harness');
 });
 import {
@@ -448,6 +454,7 @@ test('the packed page is exactly index.html, phone.js and phone.css with no inli
   const references = [...html.matchAll(/(?:src|href)="([^"]+)"/g)].map(m => m[1]).sort();
   assert.deepEqual(references, ['/phone.css', '/phone.js']);
   const js = readFileSync(path.join(dir, 'phone.js'), 'utf8');
+  assert.doesNotMatch(js, /RTCPeerConnection|GPT 訂閱聽寫|thread\/realtime/);
   assert.doesNotMatch(js, /\bimport\s*\(/);
   assert.doesNotMatch(js, /\bnew Function\s*\(|\beval\s*\(/);
   assert.doesNotMatch(readFileSync(path.join(dir, 'phone.css'), 'utf8'), /url\(|@import/);

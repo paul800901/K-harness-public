@@ -41,6 +41,20 @@ function Run($exe, [string[]]$argv) {
     if ($LASTEXITCODE -ne 0) { throw "$exe 失敗（$LASTEXITCODE）" }
 }
 
+# Offline build inputs are prepared once on the build machine. Do not fetch code at build/run time.
+$asr = Join-Path $mainRoot '.local\phone-asr'
+$hashes = @{
+    'engine.aar' = '0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087'
+    'kotlin.jar' = '6558a3d233da56a20934b32159f9db5f86ed5816ef098f78a2c223dc6abb79dd'
+    'x-asr.tar.bz2' = '5d02c36d7b44e886b7c8f0d8e051f8713acab96c264bb6ef9e718be39a6a2224'
+}
+foreach ($name in $hashes.Keys) {
+    $inputPath = Join-Path $asr $name
+    if (!(Test-Path -LiteralPath $inputPath -PathType Leaf) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $inputPath).Hash -ne $hashes[$name]) {
+        throw "手機離線辨識檔案缺少或未通過核對，請查看 docs/phone-asr.md（$name）"
+    }
+}
+
 $repoRoot = Split-Path $root
 $vite = Join-Path $repoRoot 'node_modules\vite\bin\vite.js'
 if (-not (Test-Path -LiteralPath $vite -PathType Leaf)) { throw '找不到 Vite；請先依專案安裝相依套件。' }
@@ -62,6 +76,16 @@ if (Test-Path -LiteralPath $out) {
 }
 New-Item -ItemType Directory -Force "$out\gen", "$out\classes", "$out\dex" | Out-Null
 
+Run "$env:SystemRoot\System32\tar.exe" @('-xf', "$asr\engine.aar", '-C', $out, 'classes.jar', 'jni')
+$model = 'sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03'
+$weights = @{
+    'encoder.onnx' = 'encoder-epoch-99-avg-1.int8.onnx'
+    'decoder.onnx' = 'decoder-epoch-99-avg-1.onnx'
+    'joiner.onnx' = 'joiner-epoch-99-avg-1.int8.onnx'
+    'tokens.txt' = 'tokens.txt'
+}
+Run "$env:SystemRoot\System32\tar.exe" (@('-xf', "$asr\x-asr.tar.bz2", '-C', $out) + @($weights.Values | ForEach-Object { "$model/$_" }))
+
 Write-Host '1/6 編譯資源'
 Run "$bt\aapt2.exe" @('compile', '--dir', "$root\res", '-o', "$out\res.zip")
 
@@ -80,13 +104,13 @@ $origin = $ServerOrigin.GetLeftPart([UriPartial]::Authority)
     Set-Content -LiteralPath (Join-Path $configDir 'ServerConfig.java') -Encoding ascii
 $sources = @(Get-ChildItem "$root\src", "$out\gen" -Recurse -Filter *.java | ForEach-Object FullName)
 Run "$jdkBin\javac.exe" (@('-encoding', 'UTF-8', '-source', '17', '-target', '17', '-Xlint:-options',
-    '-classpath', $androidJar, '-d', "$out\classes") + $sources)
+    '-classpath', "$androidJar;$out\classes.jar;$asr\kotlin.jar", '-d', "$out\classes") + $sources)
 
 Write-Host '4/6 轉成 Android 執行檔'
 Push-Location -LiteralPath "$out\classes"
 try {
     $classes = @(Get-ChildItem -File -Recurse -Filter *.class -Name)
-    Run "$bt\d8.bat" (@('--release', '--min-api', '29', '--lib', $androidJar, '--output', "$out\dex") + $classes)
+    Run "$bt\d8.bat" (@('--release', '--min-api', '29', '--lib', $androidJar, '--output', "$out\dex", "$out\classes.jar", "$asr\kotlin.jar") + $classes)
 } finally { Pop-Location }
 
 Write-Host '5/6 打包'
@@ -94,6 +118,15 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::Open("$out\base.apk", 'Update')
 try {
     [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$out\dex\classes.dex", 'classes.dex') | Out-Null
+    foreach ($lib in Get-ChildItem "$out\jni\*\*.so" -File) {
+        $entry = 'lib/' + $lib.Directory.Name + '/' + $lib.Name
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $lib.FullName, $entry) | Out-Null
+    }
+    foreach ($name in $weights.Keys) {
+        $file = Join-Path "$out\$model" $weights[$name]
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file, "assets/asr/$name",
+            [System.IO.Compression.CompressionLevel]::NoCompression) | Out-Null
+    }
     foreach ($asset in $assetFiles) {
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $root "assets/$asset"), "assets/$asset") | Out-Null
     }

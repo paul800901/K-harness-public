@@ -1,28 +1,24 @@
 import {useLayoutEffect, useRef, useState} from 'react';
 import {Converter} from 'opencc-js/cn2t';
-import simplifiedOnly from './simplified-only.mjs';
 import {createNativeDictationSession} from '../native-dictation.mjs';
-import {createGptDictation} from '../gpt-dictation.mjs';
-import {connectGptVoice} from '../gpt-dictation-connection.mjs';
-
+export const speechGap = '〔未辨識〕';
 let convert;
-export function normalize(value, gpt = false) {
-  // The Taiwanese on-device recognizer already emits Traditional Chinese. As on desktop,
-  // only convert GPT clauses containing an unambiguous Simplified character.
-  const source = gpt ? value.replace(/[^\s，、,。.！？!?；;：:]+/gu, clause => {
-    if (![...clause].some(ch => simplifiedOnly.has(ch))) return clause;
+export function normalize(value, bundled = false) {
+  // Android's Taiwan model already emits Traditional Chinese. Preserve its names.
+  let source = value;
+  if (bundled) {
+    // X-ASR emits Simplified Chinese, including ambiguous characters like 后 and 里.
     convert ??= Converter({from: 'cn', to: 'tw'});
-    return convert(clause);
-  }) : value;
+    source = convert(value).replace(/([，。！？、；：]) +(?=\p{Script=Han})/gu, '$1');
+  }
   const text = source.replace(/\bdeep seek\b/gi, 'DeepSeek')
     .replace(/\bgrog\b/gi, 'Grok').replace(/\banti-gravity\b/gi, 'Antigravity').trim();
   if (!text) throw Error('沒有辨識到語音。');
   return {ok: true, text};
 }
 
-// One response per capture. The local path only passes PCM to Android. On the subscription path
-// only the offer is passed to Termux. The peer carries live audio directly to the service.
-function exchange(id, expected, data, signal) {
+// The packaged phone page sends WAV only to a local recognizer.
+function exchange(id, data, signal) {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
     const cleanup = () => {
@@ -31,7 +27,7 @@ function exchange(id, expected, data, signal) {
     };
     const abort = () => { cleanup(); reject(signal.reason); };
     function receive({detail}) {
-      if (detail?.id !== id || ![expected, 'error'].includes(detail.type)) return;
+      if (detail?.id !== id || !['text', 'error'].includes(detail.type)) return;
       cleanup();
       if (detail.type === 'error') reject(Error(detail.value));
       else resolve(detail.value);
@@ -43,12 +39,11 @@ function exchange(id, expected, data, signal) {
   });
 }
 
-function recorder(id, gpt, callbacks) {
-  const provider = gpt ? createGptDictation({
-    normalize: text => normalize(text, true),
-    connect: options => connectGptVoice({...options, exchangeOffer: (sdp, signal) => exchange(id, 'answer', sdp, signal)})
-  }) : {requestTranscription: async (audio, signal) => normalize(await exchange(id, 'text', audio, signal))};
-  return createNativeDictationSession({...provider, ...callbacks});
+function recorder(id, bundled, callbacks) {
+  return createNativeDictationSession({
+    requestTranscription: async (audio, signal) => normalize(await exchange(id, audio, signal), bundled),
+    ...callbacks
+  });
 }
 
 export function usePhoneVoice(current) {
@@ -56,7 +51,7 @@ export function usePhoneVoice(current) {
   const active = useRef(null);
   const [state, setState] = useState('');
   const [failures, setFailures] = useState({});
-  const [gpt, choose] = useState(current.initialGpt);
+  const [bundled, choose] = useState(current.initialBundled);
   const room = current.room;
   const issue = failures[room];
   function dismiss() {
@@ -82,7 +77,7 @@ export function usePhoneVoice(current) {
     const pause = () => {
       const run = active.current;
       if (run && finish(run)) setFailures(old => ({...old, [run.room]: {
-        message: '已離開手機 K，這次聽寫已取消。', audio: run.retryAudio, gpt: run.gpt
+        message: '已離開手機 K，這次聽寫已取消。', audio: run.retryAudio, bundled: run.bundled
       }}));
     };
     window.addEventListener('k-phone-pause', pause);
@@ -109,7 +104,7 @@ export function usePhoneVoice(current) {
   function begin(retry = false) {
     if (!room || active.current || (retry && !issue?.audio)) return;
     const id = crypto.randomUUID();
-    const run = {room, id, retryAudio: retry && issue.audio, gpt: retry ? issue.gpt : gpt, setting: current.setting, draft: current.read(room)};
+    const run = {room, id, retryAudio: retry && issue.audio, bundled: retry ? issue.bundled : bundled, setting: current.setting, draft: current.read(room)};
     active.current = run;
     dismiss();
     setState('starting');
@@ -117,13 +112,13 @@ export function usePhoneVoice(current) {
       if (!finish(run)) return;
       const message = /\p{Script=Han}/u.test(error) ? error : '無法聽寫，請確認麥克風權限。';
       const audio = info?.audioBase64 || (retry && issue.audio);
-      setFailures(old => ({...old, [room]: {message, audio, gpt: run.gpt}}));
+      setFailures(old => ({...old, [room]: {message, audio, bundled: run.bundled}}));
     };
     const ready = ({detail}) => {
       if (detail?.id !== id || active.current !== run) return;
       run.detach();
       if (detail.type !== 'ready') return fail(detail.value);
-      run.session = recorder(id, run.gpt, {
+      run.session = recorder(id, run.bundled, {
         onState: phase => { if (active.current === run && phase !== 'idle') setState(phase); },
         onError: fail,
         onResult({text, send}) {
@@ -134,7 +129,7 @@ export function usePhoneVoice(current) {
           const before = now.read(room);
           const next = before + (before && !/\s$/.test(before) ? '\n' : '') + text;
           now.save(room, next);
-          if (send && !run.draftOnly && !now.blocked && now.canSend && room === now.room &&
+          if (send && !next.includes(speechGap) && !run.draftOnly && !now.blocked && now.canSend && room === now.room &&
               now.setting === run.setting && before === run.draft && now.send(room, next.trim()))
             now.save(room, '');
         }
@@ -148,12 +143,12 @@ export function usePhoneVoice(current) {
       window.removeEventListener('k-phone-voice', ready);
     };
     window.addEventListener('k-phone-voice', ready);
-    try { window.KPhone.beginVoice(id, run.gpt, retry); }
+    try { window.KPhone.beginVoice(id, run.bundled, retry); }
     catch { fail('這個手機版本無法啟動聽寫。'); }
   }
 
   return {
-    gpt, choose, begin, cancel, dismiss, issue,
+    bundled: active.current && active.current.room === room ? active.current.bundled : bundled, choose, begin, cancel, dismiss, issue,
     busy: !!state, state: active.current?.room === room ? state : '',
     stop: send => active.current?.session?.stop(send)
   };

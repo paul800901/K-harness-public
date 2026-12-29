@@ -77,7 +77,7 @@ import {
   visibleProject
 } from './phone-model.mjs';
 import {ArchiveManager, BatchDelete, ProjectDelete, ProjectMenu, projectLabel, useDeleteConfirmation} from './management.jsx';
-import {usePhoneVoice} from './dictation.mjs';
+import {speechGap, usePhoneVoice} from './dictation.mjs';
 import './phone.css';
 
 const ROOM_KEY = 'k-phone-room',
@@ -556,7 +556,7 @@ function App() {
   };
   const running = room ? activeRun(runs, room.id) : null;
   const voice = usePhoneVoice({
-    initialGpt: () => storageGet('k-phone-dictation') === 'gpt',
+    initialBundled: () => storageGet('k-phone-dictation') !== 'android',
     room: currentRoomId, exists: id => rooms.some(r => r.id === id),
     setting: JSON.stringify([provider, setting.model, setting.effort]),
     blocked: !!(loadError || sidebar || dialog || files || place),
@@ -1102,6 +1102,8 @@ const ToolRun = React.memo(function ToolRun({run}) {
 function Composer({voice, permissions, update, draft, onDraft, canSend, running, onSend, onStop, tools, setTools, onFiles}) {
   const area = useRef(null);
   const {allowFiles=false, allowScreen=false, allowCapture=false, allowCommands=false} = permissions;
+  const incomplete = draft.includes(speechGap);
+  canSend = canSend && !incomplete;
   const control = running ? stopControl(running) : null;
   // Grows with the text; the CSS max-height (about four lines) caps it and the rest scrolls.
   useLayoutEffect(() => {
@@ -1126,13 +1128,13 @@ function Composer({voice, permissions, update, draft, onDraft, canSend, running,
     setTools(false);
     if (accepted) onDraft('');
   };
-  const choose = gpt => {
-    voice.choose(gpt);
-    storageSet('k-phone-dictation', gpt ? 'gpt' : 'local');
+  const choose = bundled => {
+    voice.choose(bundled);
+    storageSet('k-phone-dictation', bundled ? 'x-asr' : 'android');
     setTools(false);
   };
   const recording = voice.state === 'recording';
-  const source = voice.gpt ? 'GPT 訂閱' : '手機離線';
+  const source = voice.bundled ? 'X-ASR 離線' : 'Android 離線';
   if (voice.state) return (
     <div className="kp-composer kp-listening">
       <button type="button" className="kp-icon" aria-label="取消聽寫" onClick={voice.cancel}><X size={21} /></button>
@@ -1152,10 +1154,13 @@ function Composer({voice, permissions, update, draft, onDraft, canSend, running,
     {(allowFiles || allowScreen || allowCommands) && <div className="kp-notice" role="status">
       本次允許：{[allowFiles && '專案文字檔', allowScreen && '手機畫面', allowCapture && '截圖', allowCommands && '指令'].filter(Boolean).join('、')}。送出後清除。
     </div>}
+    {incomplete && <div role="status" className="kp-notice kp-notice-warn">
+      已保留前後文。請補上或刪除「{speechGap}」再送出。
+    </div>}
     {voice.issue && <div role="status" className="kp-notice kp-notice-warn kp-voice-error">
       {voice.issue.message}
       {voice.issue.audio && <button type="button" disabled={voice.busy} onClick={() => voice.begin(true)}>
-        {voice.issue.gpt ? 'GPT 訂閱' : '手機離線'}重新辨識
+        {voice.issue.bundled ? 'X-ASR 離線' : 'Android 離線'}重新辨識
       </button>}
       <button type="button" onClick={voice.dismiss}>{voice.issue.audio ? '捨棄錄音' : '關閉'}</button>
     </div>}
@@ -1188,11 +1193,11 @@ function Composer({voice, permissions, update, draft, onDraft, canSend, running,
             <button type="button" role="menuitemcheckbox" aria-checked={allowCommands} onClick={() => {update({allowCommands: !allowCommands}); setTools(false);}}>
               {allowCommands ? '✓ ' : ''}本次允許手機指令（進階逐次核准）
             </button>
-            <button type="button" role="menuitemradio" aria-checked={!voice.gpt} onClick={() => choose(false)}>
-              <Mic size={18} /> 手機離線聽寫 {!voice.gpt && <Check size={16} />}
+            <button type="button" role="menuitemradio" aria-checked={voice.bundled} onClick={() => choose(true)}>
+              <Mic size={18} /> X-ASR 離線聽寫 {voice.bundled && <Check size={16} />}
             </button>
-            <button type="button" role="menuitemradio" aria-checked={voice.gpt} onClick={() => choose(true)}>
-              <Mic size={18} /> <span>GPT 訂閱聽寫<small>語音會傳給 OpenAI</small></span> {voice.gpt && <Check size={16} />}
+            <button type="button" role="menuitemradio" aria-checked={!voice.bundled} onClick={() => choose(false)}>
+              <Mic size={18} /> Android 離線聽寫 {!voice.bundled && <Check size={16} />}
             </button>
           </div>
         )}
@@ -1206,9 +1211,9 @@ function Composer({voice, permissions, update, draft, onDraft, canSend, running,
         aria-label="訊息"
         onChange={event => onDraft(event.target.value)}
       />
-      <button type="button" className="kp-icon kp-mic" aria-label={source + '聽寫'}
+      <button type="button" className="kp-icon" aria-label={source + '聽寫'}
         disabled={voice.busy || !!voice.issue?.audio} onClick={() => voice.begin()}>
-        <Mic size={21} />{voice.gpt && <small>GPT</small>}
+        <Mic size={21} />
       </button>
       {running ? (
         <button

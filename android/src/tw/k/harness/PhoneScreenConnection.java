@@ -45,8 +45,6 @@ final class PhoneScreenConnection {
     private PhoneAccessibilityService.Session screen;
     private final ScheduledExecutorService io = Executors.newSingleThreadScheduledExecutor();
     private PhoneNavigation navigation;
-    private java.util.function.Consumer<String> answer;
-    private boolean answered;
     private Socket peer;
     private boolean authenticated, pending, screenRevoked;
     private long lastSeq;
@@ -97,15 +95,6 @@ final class PhoneScreenConnection {
         close(c.listener);
         close(c.peer);
         c.io.shutdownNow();
-        if (c.answer!=null && !c.answered) c.answer.accept(null);
-    }
-
-    // Same mutually authenticated transport, but a separate, single-purpose session.
-    // No tool request from this connection can reach the action loop.
-    static synchronized JSONObject forDictation(String id, java.util.function.Consumer<String> answer) throws Exception {
-        JSONObject address=open(null,id,false,false,false,false,null,null);
-        live.get(id).answer=answer;
-        return address;
     }
 
     static synchronized void disableScreens() {
@@ -179,21 +168,6 @@ final class PhoneScreenConnection {
                     if (!handshake(candidate, input)) continue;
                     listener.close();
                     candidate.setSoTimeout(0);
-                    if (answer!=null) {
-                        JSONObject reply=read(input);
-                        if (reply!=null) {
-                            String sdp=reply.getString("sdp");
-                            if (sdp.startsWith("v=0") && sdp.length()<=65536) {
-                                synchronized (PhoneScreenConnection.class) {
-                                    if (live.get(id)!=this) return;
-                                    answered=true;
-                                    answer.accept(sdp);
-                                }
-                                read(input); // Only EOF is expected after the answer.
-                            }
-                        }
-                        return;
-                    }
                     for (JSONObject msg; (msg = read(input)) != null; ) {
                         final long seq = msg.getLong("seq");
                         String tool = msg.getString("tool");

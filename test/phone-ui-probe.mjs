@@ -1647,8 +1647,8 @@ try {
       window.voiceLog = [];
       window.deliver = (id,type,value) => window.dispatchEvent(new CustomEvent('k-phone-voice',{detail:{id,type,value}}));
       Object.assign(window.KPhone, {
-        beginVoice(id,gpt,retry) {
-          window.voiceLog.push([gpt,retry]);
+        beginVoice(id,bundled,retry) {
+          window.voiceLog.push([bundled,retry]);
           window.deliver(id,'ready','');
         },
         recognize(id,audio) {
@@ -1672,7 +1672,7 @@ try {
     const area = page.getByLabel('訊息',{exact:true});
     const record = async () => {
       await page.evaluate(() => { window.reply = null; });
-      await button('手機離線聽寫').click();
+      await button('X-ASR 離線聽寫').click();
       await button('停止聽寫並填入草稿').waitFor();
       await page.waitForTimeout(600);
     };
@@ -1705,14 +1705,16 @@ try {
     await button('停止聽寫並送出').click();
     await reply('無法辨識','error');
     await button('手機工具').click();
-    await page.getByRole('menuitemradio',{name:/GPT 訂閱/}).click();
-    await button('手機離線重新辨識').click();
+    assert.equal(await page.getByText(/GPT 訂閱聽寫/).count(),0);
+    await page.getByRole('menuitemradio',{name:/Android 離線/}).click();
+    await button('X-ASR 離線重新辨識').click();
+    await page.getByText('X-ASR 離線 · 辨識中',{exact:true}).waitFor();
     await reply('再試');
     assert.equal(await area.inputValue(),'草稿\n手機聽寫\n再試');
-    assert.deepEqual(await page.evaluate(() => window.voiceLog),[[false,false],[false,false],[false,false],[false,false],[false,true]]);
-    await button('GPT 訂閱聽寫').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.voiceLog),[[true,false],[true,false],[true,false],[true,false],[true,true]]);
+    await button('Android 離線聽寫').waitFor();
     await button('手機工具').click();
-    await page.getByRole('menuitemradio',{name:/離線/}).click();
+    await page.getByRole('menuitemradio',{name:/X-ASR 離線/}).click();
     await record();
     await button('停止聽寫並送出').click();
     await button('開啟專案與對話').click();
@@ -1724,6 +1726,17 @@ try {
     assert.equal(await area.inputValue(),'');
     assert.equal(await page.evaluate(()=>localStorage.getItem('k-phone-draft:a')),'草稿\n手機聽寫\n再試\n留在原房');
     assert.equal((await calls(page,'startRun')).length,0);
+    await area.fill('原稿');
+    await record();
+    await button('停止聽寫並送出').click();
+    await reply('前面〔未辨識〕不要删掉');
+    await page.getByText(/請補上或刪除/).waitFor();
+    assert.equal(await area.inputValue(),'原稿\n前面〔未辨識〕不要刪掉');
+    assert.equal(await button('送出').isDisabled(),true);
+    assert.equal((await calls(page,'startRun')).length,0);
+    await record();
+    assert.equal(await button('停止聽寫並送出').isDisabled(),true);
+    await button('取消聽寫').click();
     await area.fill('請');
     await record();
     await button('停止聽寫並送出').click();
@@ -1763,7 +1776,7 @@ try {
       assert.match(await locationButton(page).innerText(), /手機/);
       assert.match(await locationButton(page).getAttribute('aria-label'), /手機/);
       for (const button of [settingButton(page), locationButton(page), page.getByRole('button', {name: '開啟專案與對話'}),
-        page.getByRole('button', {name: '手機工具'}), page.getByRole('button', {name: '手機離線聽寫'}), page.getByRole('button', {name: '送出'})]) {
+        page.getByRole('button', {name: '手機工具'}), page.getByRole('button', {name: 'X-ASR 離線聽寫'}), page.getByRole('button', {name: '送出'})]) {
         assert.equal(await button.evaluate(el => {
           const r = el.getBoundingClientRect();
           return r.height >= 48 && r.width >= 48 && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&

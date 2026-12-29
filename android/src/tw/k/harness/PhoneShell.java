@@ -45,9 +45,6 @@ final class PhoneShell {
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSupportMultipleWindows(false);
-        // Local assets only. A dictation retry resumes Web Audio after the native callback,
-        // without opening the microphone again or retaining the original tap gesture.
-        settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setTextZoom(100);
         web.setWebChromeClient(new WebChromeClient() {
             @Override public void onPermissionRequest(PermissionRequest request) {
@@ -82,7 +79,7 @@ final class PhoneShell {
             public String call(String request) { return backend.call(request); }
 
             @JavascriptInterface
-            public void beginVoice(String token,boolean gpt,boolean retry) {
+            public void beginVoice(String token,boolean bundled,boolean retry) {
                 if (token==null || !token.matches("[a-f0-9-]{36}")) return;
                 fromPhoneButton(()->{
                     endRecording();
@@ -92,7 +89,7 @@ final class PhoneShell {
                         activity.requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},4);
                         return;
                     }
-                    voice=new PhoneDictation(activity,web,token,gpt);
+                    voice=new PhoneDictation(activity,web,token,bundled);
                     microphoneRequested=!retry;
                     voice.prepare();
                 });

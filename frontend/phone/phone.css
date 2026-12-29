@@ -547,13 +547,6 @@ h2 {
   flex: 1;
   font-size: 14px;
 }
-.kp-mic {
-  flex-direction: column;
-}
-.kp-mic small {
-  font-size: 10px;
-  font-weight: 600;
-}
 .kp-menu small {
   display: block;
   color: var(--k-ink-3);

@@ -32,6 +32,43 @@ public final class PhoneSpeechTest {
             swell[j+1]=0;
         }
         check(new PhoneSpeech(swell).ends.equals(List.of(44+212*640,swell.length)));
+        for (int bytes:new int[]{2,640000,640002,9600000}) {
+            int from=44, end=from+bytes;
+            PhoneSpeech speech=new PhoneSpeech(new byte[end]);
+            while (from<end) {
+                int to=speech.nextWindow(from,end);
+                check(to>from && to<=end && to-from<=640000 && (to-from)%2==0);
+                from=to;
+            }
+            check(from==end);
+        }
+        // Speech with nonzero room noise before, after and between phrases.
+        for (int frames:new int[]{400,750}) {
+            byte[] tail=audio(frames,frames==400?-650:-300);
+            PhoneSpeech speech=new PhoneSpeech(tail);
+            int cut=speech.nextWindow(44,tail.length);
+            check(cut>=44+frames*640 && cut<tail.length);
+            check(!speech.quietWindow(44,cut) && speech.quietWindow(cut,tail.length));
+        }
+        byte[] middle=audio(250,-850,250);
+        PhoneSpeech gap=new PhoneSpeech(middle);
+        int split=gap.nextWindow(44,gap.ends.get(0));
+        check(gap.ends.size()==2 && !gap.quietWindow(44,split));
+        check(gap.quietWindow(split,gap.ends.get(0)));
+        check(!gap.quietWindow(gap.ends.get(0),middle.length));
+        byte[] lead=audio(-850,300);
+        PhoneSpeech delay=new PhoneSpeech(lead);
+        int at=delay.nextWindow(44,lead.length);
+        check(delay.quietWindow(44,at) && !delay.quietWindow(at,lead.length));
+        byte[] low=audio(-1000,300);
+        for (int pos=44;pos<44+1000*640;pos+=2) {
+            low[pos]=24;
+            low[pos+1]=0;
+        }
+        PhoneSpeech background=new PhoneSpeech(low);
+        check(background.peakLevel(44,44+1000*640)==24);
+        check(background.peakLevel(44,low.length)==1500);
+        check(gap.peakLevel(split,gap.ends.get(0))==450);
         byte[] fast=audio(15000);
         int start=44;
         for (int end:new PhoneSpeech(fast).ends) {

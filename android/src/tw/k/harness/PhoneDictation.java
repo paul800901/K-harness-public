@@ -22,19 +22,19 @@ final class PhoneDictation {
     private final Activity activity;
     private final WebView web;
     private final String id;
-    private final String channelId=java.util.UUID.randomUUID().toString();
-    private final boolean gpt;
+    private final boolean bundled;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final StringBuilder segments = new StringBuilder();
     private SpeechRecognizer recognizer;
-    private boolean ready, used, closed;
+    private boolean ready, used;
+    private volatile boolean closed;
     private String language="cmn-Hant-TW";
 
-    PhoneDictation(Activity activity,WebView web,String id,boolean gpt) {
+    PhoneDictation(Activity activity,WebView web,String id,boolean bundled) {
         this.activity=activity;
         this.web=web;
         this.id=id;
-        this.gpt=gpt;
+        this.bundled=bundled;
     }
 
     boolean matches(String token) { return !closed && id.equals(token); }
@@ -50,12 +50,10 @@ final class PhoneDictation {
 
     void prepare() {
         try {
-            if (gpt) {
-                String why=new PhoneTermux(activity).unavailable();
-                if (why!=null) { fail(why); return; }
+            if (bundled) {
                 prepared();
             } else if (Build.VERSION.SDK_INT<33) {
-                fail("手機離線聽寫需要 Android 13 以上版本。");
+                fail("系統離線聽寫需要 Android 13 以上版本。");
             } else if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(activity)) {
                 fail("手機沒有可用的離線語音引擎，未開始錄音。");
             } else {
@@ -103,26 +101,31 @@ final class PhoneDictation {
         if (!ready || used || closed) return;
         used=true;
         try {
-            if (gpt) {
-                if (!data.startsWith("v=0") || data.length()>65536) throw new IllegalArgumentException();
-                PhoneTermux driver=new PhoneTermux(activity);
-                String why=driver.unavailable();
-                if (why!=null) { fail(why); return; }
-                JSONObject channel=PhoneScreenConnection.forDictation(channelId,
-                        sdp->main.post(()->{
-                            if (sdp!=null) deliver("answer",sdp);
-                            else deliver("error","手機 GPT 聽寫未能連線，請確認 Termux 的 ChatGPT 訂閱登入與網路。");
-                        }));
-                driver.dispatch(PhoneCodex.obj("id",channelId,"op","dictate","provider","gpt","sdp",data,"address",channel));
-            } else {
-                if (data.length()>12800100) throw new IllegalArgumentException();
-                byte[] wav=android.util.Base64.decode(data,android.util.Base64.NO_WRAP);
-                speech=new PhoneSpeech(wav);
-                recording=wav;
-                nextPart();
+            if (data.length()>12800100) throw new IllegalArgumentException();
+            byte[] wav=android.util.Base64.decode(data,android.util.Base64.NO_WRAP);
+            if (bundled) {
+                new Thread(()->recognizeLocal(wav),"k-offline-asr").start();
+                return;
             }
-        } catch (Exception e) {
-            fail(gpt?"手機 GPT 聽寫無法啟動，請確認 Termux。":"手機離線辨識無法啟動，錄音未上傳。");
+            speech=new PhoneSpeech(wav);
+            recording=wav;
+            nextPart();
+        } catch (RuntimeException e) {
+            fail("手機離線辨識無法啟動，錄音未上傳。");
+        }
+    }
+
+    private void recognizeLocal(byte[] wav) {
+        try {
+            String text=PhoneAsr.decode(activity.getAssets(),wav,()->closed);
+            main.post(()->{
+                if (closed) return;
+                if (text.isEmpty()) { fail("沒有辨識到語音，未送出。"); return; }
+                deliver("text",text);
+                close();
+            });
+        } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
+            main.post(()->fail("X-ASR 離線辨識失敗，未送出。可以重試，或捨棄錄音後改用 Android 離線聽寫。"));
         }
     }
 
@@ -159,7 +162,6 @@ final class PhoneDictation {
         closed=true;
         web.setKeepScreenOn(false);
         main.removeCallbacksAndMessages(null);
-        if (gpt) PhoneScreenConnection.revoke(channelId);
         releasePart();
         recording=null;
     }

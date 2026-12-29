@@ -332,7 +332,7 @@ function kPhoneScreenModule() {
   }
 
   const send=(socket,packet)=>socket.write(JSON.stringify(packet)+'\n');
-  async function relay(env, id, address, testSocketPath, projectDir, dictation = false) {
+  async function relay(env, id, address, testSocketPath, projectDir) {
     if (!address || !Number.isInteger(address.port) || address.port<1 || address.port>65535 ||
         typeof address.nonce!=='string' || !/^[A-Za-z0-9+/]{43}=$/.test(address.nonce)) throw Error('invalid address');
     const allowed=names.filter(name=>{
@@ -342,7 +342,7 @@ function kPhoneScreenModule() {
       if (baseNames.includes(name)) return address.filesEnabled===true;
       return address.screenEnabled===true;
     });
-    if (!dictation && !allowed.length) throw Error('no phone tools enabled');
+    if (!allowed.length) throw Error('no phone tools enabled');
     const key=Buffer.from(address.nonce,'base64');
     const app=net.createConnection({host:'127.0.0.1',port:address.port});
     const client=crypto.randomBytes(32).toString('base64');
@@ -401,8 +401,6 @@ function kPhoneScreenModule() {
     try {
       await authenticated;
       if (stopped) throw Error('connection closed');
-      // Only a single SDP answer. No MCP socket, project, tool or command handler.
-      if (dictation) return {close, signal:commands.signal, answer:sdp=>send(app,{sdp})};
       dir=fs.mkdtempSync(path.join(env.TMPDIR || path.join(env.PREFIX,'tmp'),'kpt-'));
       const socketPath=testSocketPath || path.join(dir,'m');
       server=net.createServer(local=>{
