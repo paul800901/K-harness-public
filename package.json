@@ -2,6 +2,8 @@
   "name": "k-harness",
   "version": "0.0.0",
   "private": true,
+  "author": "GPT, Gemini, Claude",
+  "contributors": [{ "name": "paul800901", "url": "https://github.com/paul800901" }],
   "description": "Windows workbench for Codex, Claude Code, Antigravity, Grok and DeepSeek Harness.",
   "type": "module",
   "scripts": {

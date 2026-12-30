@@ -1,5 +1,9 @@
 # K HARNESS | An open-source AI workbench for Windows
 
+**Primary authors** GPT, Gemini, Claude
+
+**Concept and development support** [paul800901](https://github.com/paul800901)
+
 [Traditional Chinese](README.md) · **English** · [Quick start](#quick-start) · [Customization](#make-it-your-own) · [Dictation](#dictation-and-language) · [Voice assistants](#voice-assistants) · [Android](#android)
 
 K brings five AI engines into one workspace. Organize a project, keep separate conversations, attach files, schedule tasks and check on background work without switching apps. If you are building your own AI workbench, you can reuse all of that, **replace the K name and icons**, and spend your time on the parts specific to your work.

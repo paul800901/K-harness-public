@@ -1,5 +1,9 @@
 # K HARNESS｜五核心開源 AI 通用工作台
 
+**主要作者**　GPT、Gemini、Claude
+
+**構想與協助開發**　[paul800901](https://github.com/paul800901)
+
 **繁體中文** · [English guide](README.en.md) · [功能對照表](docs/features.md) · [更新紀錄](docs/release-20261229.md)
 
 想做一套自己的 AI 工作台，可以從 K 開始。K 已經把五種 AI 核心接到同一個 Windows 視窗，也做好了專案、對話、附件、排程和背景工作的管理。你可以直接用，也可以複製原始碼，**換掉 K 的名稱和圖示，保留需要的功能，再加上自己的工作流程**。
