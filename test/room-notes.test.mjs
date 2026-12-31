@@ -18,6 +18,29 @@ const tempRoot = name => mkdtemp(path.join(scratchBase, `room-notes-${name}-`));
 const saved = async (root, id) =>
   JSON.parse(await readFile(path.join(root, '.runtime/room-notes', `${id}.json`), 'utf8'));
 
+test('only the sender can check dispatch, without consuming notes or assuming delivery on a claim', async () => {
+  const root = await tempRoot('receipts');
+  const notes = createRoomNotes({root});
+  const add = () => notes.add('room-b', {...from, text: 'test'});
+  const {id} = await add();
+  const check = () => notes.delivery('room-b', id, 'room-a');
+  assert.equal(await check(), 'queued');
+  assert.equal(await notes.delivery('room-b', id, 'room-c'), 'unknown');
+  const claim = await notes.claim('room-b');
+  assert.equal(await check(), 'unknown');
+  await claim.restore();
+  assert.equal(await check(), 'queued');
+  await (await notes.claim('room-b')).commit('message-1');
+  assert.equal(await createRoomNotes({root}).delivery('room-b', id, 'room-a'), 'sent');
+  const dropped = await add();
+  await notes.discard('room-b', dropped.id);
+  assert.equal(await notes.delivery('room-b', dropped.id, 'room-a'), 'discarded');
+  const uncertain = await add();
+  await (await notes.claim('room-b')).commit();
+  assert.equal(await notes.delivery('room-b', uncertain.id, 'room-a'), 'unknown');
+  assert.equal(await notes.claim('room-b'), null);
+});
+
 test('retention never prunes a claimed note that a not-sent turn may restore', async () => {
   const root = await tempRoot('retention-claim');
   const file = path.join(root, '.runtime/room-notes/room-b.json');
@@ -599,10 +622,15 @@ test('gateway exposes room tools only when given and the Codex main room refuses
   };
   const rooms = {list: async () => ({rooms: []}), rename: async () => ({}), note: async () => ({queued: true})};
   assert(
-    !(await names({})).some(tool => tool.name.includes('room') || tool.name.includes('schedule')),
+    !(await names({})).some(tool => tool.name.includes('room') || tool.name.includes('schedule') || tool.name === 'quota_status'),
     'worker-style gateways have no room tools'
   );
   const luna = await names({rooms});
+  assert(!(await names({nestedWorker: true, quotaStatus: async () => ({})})).some(t => t.name === 'quota_status'));
+  for (const geminiOnly of [true, false]) {
+    const tools = await names({geminiOnly, quotaStatus: async () => ({})});
+    assert.equal(tools.find(tool => tool.name === 'quota_status').annotations.readOnlyHint, true);
+  }
   assert.deepEqual(
     luna.filter(tool => tool.name.includes('room') || tool.name.includes('schedule')).map(tool => tool.name),
     [
@@ -660,6 +688,7 @@ test('gateway exposes room tools only when given and the Codex main room refuses
   };
   const c = createDesktopController({
     root,
+    quotaStatus: async args => args,
     hostFactory: h => {
       if (!h.onEvent) return {...host, close: async () => {}};
       hooks = h;
@@ -673,6 +702,7 @@ test('gateway exposes room tools only when given and the Codex main room refuses
       };
     },
     roomTools: {
+      read: async (id, kind) => ({id, kind}),
       rename: async (id, args) => renamed.push([id, args]) && {threadId: id, ...args},
       list: async id => listed.push(id) && {rooms: []},
       note: async () => ({}),
@@ -683,7 +713,11 @@ test('gateway exposes room tools only when given and the Codex main room refuses
     await c.open({model: 'gpt-6.1-sol', effort: 'medium', accessMode: 'read-only'});
     await c.send({text: 'go'});
     const meta = threadId => ({'x-codex-turn-metadata': JSON.stringify({thread_id: threadId, turn_id: 'turn-1'})});
+    await assert.rejects(gateway.rooms.read('room_info', {}, meta('subagent')), /目前主對話/);
+    assert.deepEqual(await gateway.rooms.read('room_info', {}, meta('parent')), {id: c.state.threadId, kind: 'room_info'});
     assert.throws(() => gateway.rooms.list(meta('subagent')), /目前主對話/);
+    assert.throws(() => gateway.quotaStatus({}, meta('subagent')), /目前主對話/);
+    assert.deepEqual(await gateway.quotaStatus({provider: 'claude'}, meta('parent')), {provider: 'claude'});
     assert.throws(() => gateway.rooms.rename({title: '錯誤房間'}, meta('subagent')), /目前主對話/);
     assert.throws(
       () =>

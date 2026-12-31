@@ -641,10 +641,12 @@ export async function createLunaBridge({
       host = null;
     }
 
-  async function inspect({requestId}) {
+  async function inspect({requestId, savedOutput = false}) {
     if (!safeId(requestId)) throw new Error('requestId 格式無效。');
     const record = await load(requestId);
     if (!record) return null;
+    // Paging an already stored result must not re-read a native thread or acknowledge a notice.
+    if (savedOutput) return {requestId, settled: record.settled, status: record.status, output: record.output};
     if (questions.has(requestId) && !record.cancelRequested) return snapshotRecord(record);
     if (PROCESS_PROVIDERS.includes(record.provider)) {
       // A restarted bridge cannot own/adopt a saved PID (it may have been reused).

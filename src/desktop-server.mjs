@@ -15,7 +15,7 @@ import {createGeminiLogin} from './gemini-login.mjs';
 import {createOfficialGeminiAccount} from './gemini-official-account.mjs';
 import {createGrokLogin} from './grok-login.mjs';
 import {listProjects, addProject, updateProject} from './projects.mjs';
-import {readSelfUpdate} from './self-update.mjs';
+import {readSelfUpdate, runtimeVersion} from './self-update.mjs';
 import {createSidebarPreferences} from './sidebar-preferences.mjs';
 import {createFollowUpPreference} from './follow-up-preference.mjs';
 import {readPresentedPath} from './desktop-files.mjs';
@@ -250,10 +250,12 @@ export async function startDesktop({
   // A native login expiry in a main room starts the official sign-in in the owner's
   // default browser. Claude's CLI opens it itself; Codex only returns the URL. An
   // already-waiting sign-in is reused, so repeated failures do not open more pages.
+  const observed = {};
   const recoveringLogin = new Set();
   let openedCodexUrl = null;
   const stopAuthExpiry = onAuthExpired(provider => {
     if (closing || recoveringLogin.has(provider) || !['claude', 'codex'].includes(provider)) return;
+    delete observed[provider];
     recoveringLogin.add(provider);
     (async () => {
       if (provider === 'claude') return void (await claudeLogin.start());
@@ -319,8 +321,40 @@ export async function startDesktop({
     for (const listener of stateListeners) listener(state);
     if (clients.size) broadcast(stateStream.update(state, resync ? undefined : controller.historyVersion));
   };
+  // Keep only public classifications. An in-flight Settings read cannot refill a discarded slot after logout.
+  const authSummary = result => {
+    const a = result?.auth;
+    let login = 'unknown';
+    if (a?.expired) login = 'expired';
+    else if (a?.loggedIn === false || a?.status === 'signed-out') login = 'signed-out';
+    else if (result?.available !== false && !a?.requiresActivation &&
+      (a?.loggedIn === true || a?.status === 'authenticated')) login = 'authenticated';
+    return {
+      login,
+      checkedAt: Number.isFinite(Date.parse(a?.checkedAt)) ? new Date(a.checkedAt).toISOString() : null,
+      observedAt: new Date().toISOString()
+    };
+  };
+  const observeAuth = async (provider, query) => {
+    const slot = observed[provider] = {};
+    const result = await query;
+    slot.summary = authSummary(result);
+    return result;
+  };
+  const loginInfo = id => {
+    if (id === 'gemini' && officialGeminiAccount.busy) return authSummary(null);
+    return observed[id]?.summary ?? {login: id === 'deepseek' ? 'api' : 'unknown', checkedAt: null, observedAt: null};
+  };
   const controller = controllerFactory({
     componentEnabled,
+    runtimeInfo: () => ({
+      version: runtimeVersion(selfUpdate?.repoRoot),
+      updateAvailable: selfUpdate ? !!readSelfUpdate(selfUpdate.repoRoot).available : null,
+      cores: Object.fromEntries(['codex', 'claude', 'gemini', 'grok', 'deepseek'].map(id => [id,
+        componentEnabled(id) ? {enabled: true, version: coreUpdates?.versions?.[id] ?? null, ...loginInfo(id)}
+          : {enabled: false}
+      ]))
+    }),
     root,
     executable,
     ...(!geminiAccounts && {officialGeminiAccount}),
@@ -667,7 +701,8 @@ export async function startDesktop({
         await pipeline(createReadStream(file), res);
         return;
       }
-      if (req.method === 'GET' && url.pathname === '/api/codex/auth') return json(200, await codexLogin.status());
+      if (req.method === 'GET' && url.pathname === '/api/codex/auth')
+        return json(200, await observeAuth('codex', codexLogin.status()));
       if (req.method === 'GET' && url.pathname === '/api/discussion/models')
         return json(200, discussionApi && componentEnabled('api') ? await discussionApi.models() : {models: []});
       if (req.method === 'GET' && url.pathname === '/api/external-assistants')
@@ -687,6 +722,7 @@ export async function startDesktop({
         const managed = await geminiAccounts?.list();
         if (managed?.accounts.length) {
           const row = managed.accounts.find(a => a.id === managed.activeAccountId);
+          await observeAuth('gemini', row);
           return json(200, {
             available: true,
             auth: row?.auth ?? {status: 'unknown'},
@@ -696,11 +732,11 @@ export async function startDesktop({
         }
         return json(
           200,
-          await (geminiAccounts ? geminiAccounts.inspect(() => geminiLogin.status()) : officialGeminiAccount.status())
+          await observeAuth('gemini', geminiAccounts ? geminiAccounts.inspect(() => geminiLogin.status()) : officialGeminiAccount.status())
         );
       }
       if (req.method === 'GET' && url.pathname === '/api/claude/auth') {
-        const result = await claudeLogin.status({refresh: url.searchParams.get('refresh') === '1'});
+        const result = await observeAuth('claude', claudeLogin.status({refresh: url.searchParams.get('refresh') === '1'}));
         if (!isRemote) return json(200, result);
         const {loggedIn, authMethod, apiProvider, subscriptionType} = result.auth ?? {};
         return json(200, {
@@ -711,7 +747,8 @@ export async function startDesktop({
         });
       }
       if (req.method === 'GET' && url.pathname === '/api/claude/login') return json(200, claudeLogin.progress());
-      if (req.method === 'GET' && url.pathname === '/api/grok/auth') return json(200, await grokLogin.status());
+      if (req.method === 'GET' && url.pathname === '/api/grok/auth')
+        return json(200, await observeAuth('grok', grokLogin.status()));
       if (req.method === 'GET' && url.pathname === '/api/grok/login') return json(200, grokLogin.progress());
       if (req.method === 'GET' && url.pathname === '/api/sessions') return json(200, await controller.sessions());
       if (req.method === 'GET' && url.pathname === '/api/projects')
@@ -1087,6 +1124,7 @@ export async function startDesktop({
           req.off('aborted', disconnected);
         }
       }
+      if (/^\/api\/(codex|claude|grok)\/login$/u.test(url.pathname)) delete observed[url.pathname.split('/')[2]];
       if (url.pathname === '/api/codex/login') return json(200, await codexLogin.start({remote: isRemote}));
       if (
         ['/api/codex/logout', '/api/claude/logout', '/api/grok/logout', '/api/gemini/accounts/logout'].includes(
@@ -1112,17 +1150,19 @@ export async function startDesktop({
         }[url.pathname];
         if (!service?.logout || !controller.withAccountChange) return json(409, {error: '此版本尚未提供安全登出。'});
         const provider = url.pathname.split('/')[2];
+        delete observed[provider];
         const result = await controller.withAccountChange(provider, () =>
           provider === 'gemini' && !geminiAccounts
             ? officialGeminiAccount.change('logout', () => service.logout())
             : service.logout()
-        );
+        ).finally(() => { delete observed[provider]; });
         broadcast(stateStream.update(publicState(), controller.historyVersion));
         return json(200, result);
       }
       if (url.pathname.startsWith('/api/gemini/accounts/')) {
         if (!geminiAccounts) {
           const action = url.pathname.slice('/api/gemini/accounts/'.length);
+          delete observed.gemini;
           if (action === 'login') {
             if (officialGeminiAccount.busy || geminiLogin.running)
               return json(409, {error: '登入已開啟，請先完成或取消。'});
@@ -1156,9 +1196,11 @@ export async function startDesktop({
         }[url.pathname.slice('/api/gemini/accounts/'.length)];
         if (!operation || !geminiAccounts) throw Error('此版本未提供 Gemini 多帳號操作。');
         let result;
+        delete observed.gemini;
         try {
           result = await geminiAccounts[operation](operation === 'startLogin' ? {remote: isRemote} : data);
         } finally {
+          delete observed.gemini;
           // Activation can succeed before its quota read fails. Publish the actual account even on error.
           broadcast(stateStream.update(publicState(), controller.historyVersion));
         }

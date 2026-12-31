@@ -17,7 +17,7 @@ import {createLunaGateway} from '../src/luna-gateway.mjs';
 import {grokModelsFrom} from '../src/grok-acp.mjs';
 import {dshModelOptions} from '../src/dsh-acp.mjs';
 import {handoffAccessMode, writeTranscriptHandoff} from '../src/conversation-handoff.mjs';
-import {listMainSessions} from '../src/main-sessions.mjs';
+import {saveMainSession, listMainSessions} from '../src/main-sessions.mjs';
 import {identifyBrowserServer} from '../src/browser-mcp-config.mjs';
 import {scratchBase} from './scratch.mjs';
 
@@ -249,6 +249,11 @@ async function fixture() {
                 nativeCapabilities: {commands: [], efforts: []},
                 starts: [],
                 closed: new Promise(() => {}),
+                async usage() {
+                  await f.onUsage?.();
+                  if (f.signedOut) throw Error('signed out');
+                  return {rate_limits_available: true, rate_limits: {five_hour: {utilization: 55}}};
+                },
                 async start(content) {
                   this.starts.push(content);
                 },
@@ -305,6 +310,75 @@ async function fixture() {
   return f;
 }
 
+for (const [kind, model, effort] of [
+  ['grok', 'grok-4.7', 'high'],
+  ['deepseek', 'deepseek-v4-flash', 'high'],
+  ['gemini', 'gemini-3.8-flash', 'low'],
+  ['claude', 'claude-sonnet-4-6', 'low']
+]) test(kind + ' main gateway reads Claude quota without a worker or Claude model turn', async () => {
+  const f = await fixture();
+  try {
+    const {threadId} = await f.c.open({model, effort, accessMode: kind === 'claude' ? 'claude-plan' : 'workspace-write'});
+    const check = async ({update} = {}) => {
+      const targetThreadId = 'other';
+      await saveMainSession(f.root, {threadId: targetThreadId, model: 'gpt-test', workspace: f.root, title: 'Other'});
+      const call = (name, args) => callTool(f.gateways[kind], name, args);
+      const note = await call('luna_room_note', {targetThreadId, text: 'private-note'});
+      f.receiptStatus = await call('note_status', {targetThreadId, noteId: note.json?.noteId});
+      f.unknownStatus = await call('note_status', {targetThreadId, noteId: randomUUID()});
+      f.info = await callTool(f.gateways[kind], 'room_info', {});
+      f.other = await callTool(f.gateways[kind], 'room_info', {threadId: 'other'});
+      f.history = await callTool(f.gateways[kind], 'conversation_context', {});
+      f.catalog = await callTool(f.gateways[kind], 'model_catalog', {provider: 'deepseek'});
+      f.invalid = await callTool(f.gateways[kind], 'quota_status', {accountId: 'other'});
+      f.quota = await callTool(f.gateways[kind], 'quota_status', {model: 'claude-opus-5-6'});
+      if (kind === 'claude') {
+        f.claudeHosts.at(-1).options.onMessage({type: 'assistant', uuid: 'a1',
+          message: {role: 'assistant', content: [{type: 'tool_use', id: 'native', name: 'Agent', input: {}}]}});
+      } else {
+        update({sessionUpdate: 'tool_call', toolCallId: 'native', title: 'invoke_subagent', status: 'pending',
+          _meta: {'x.ai/tool': {name: 'task'}}});
+      }
+      f.denied = await callTool(f.gateways[kind], 'conversation_context', {});
+      f.blocked = await callTool(f.gateways[kind], 'quota_status', {provider: 'claude'});
+      if (update) update({sessionUpdate: 'tool_call_update', toolCallId: 'native', status: 'completed'});
+      return {};
+    };
+    if (kind !== 'claude') f.scripts[kind].push(check);
+    await f.c.send({threadId, text: '查詢 Claude 額度'});
+    if (kind === 'claude') {
+      await check();
+      f.claudeHosts.at(-1).options.onMessage({type: 'result', is_error: false});
+    }
+    await waitFor(() => f.quota && !f.c.state.busy, 'quota');
+    assert.equal(f.receiptStatus.json?.delivery, 'queued', f.receiptStatus.text);
+    assert.equal(f.receiptStatus.json.read, 'unknown');
+    assert.equal(f.receiptStatus.json.completion, 'unknown');
+    assert.doesNotMatch(f.receiptStatus.text, /private-note/);
+    assert.equal(f.unknownStatus.json?.delivery, 'unknown');
+    assert.equal(f.invalid.isError, true);
+    assert.equal(f.other.isError, true);
+    assert.equal(f.denied.isError, true);
+    assert.equal(f.info.json?.threadId, threadId, f.info.text);
+    assert.equal(f.info.json.core, kind);
+    assert.equal(f.info.json.model, model);
+    assert.equal(f.info.json.clock.timezone, Intl.DateTimeFormat().resolvedOptions().timeZone);
+    assert.equal(f.history.json?.text, '查詢 Claude 額度', f.history.text);
+    assert.equal(f.history.json.source, 'k-projection');
+    assert.equal(f.catalog.json?.models[0]?.model, 'deepseek-v4-flash', f.catalog.text);
+    assert.equal(f.catalog.json.models[0].billing, 'deepseek-api');
+    assert.doesNotMatch(f.catalog.text, /nativeValue|sk-test/);
+    assert.equal(f.blocked.isError, true, f.blocked.text);
+    assert.match(f.blocked.text, /原生子代理/u);
+    assert.equal(f.quota.isError, false, f.quota.text);
+    assert.equal(f.quota.json.providers.claude.windows[0].remainingPercent, 45);
+    assert.equal(f.claudeHosts.length, kind === 'claude' ? 1 : 0);
+    assert.equal(f.c.state.threadId, threadId);
+  } finally {
+    await f.c.close();
+  }
+});
+
 // The source model asks K to move while its turn runs, then ends the turn.
 const moveDuringTurn = (f, kind, args, toolName = 'conversation_create') => async ({update}) => {
   update({
@@ -319,6 +393,62 @@ const moveDuringTurn = (f, kind, args, toolName = 'conversation_create') => asyn
   update({sessionUpdate: 'tool_call_update', toolCallId: 'tc-move', status: 'completed'});
   return {};
 };
+
+for (const [kind, model, effort] of [
+  ['gemini', 'gemini-3.8-flash', 'low'],
+  ['grok', 'grok-4.7', 'high'],
+  ['deepseek', 'deepseek-v4-flash', 'high']
+]) test(kind + ' reads its own handoff inside the first prompt before the dispatch receipt', async () => {
+  const f = await fixture();
+  try {
+    const {threadId} = await f.c.open({model: 'grok-4.7', effort: 'high', accessMode: 'workspace-write'});
+    f.scripts.grok.push(moveDuringTurn(f, 'grok', {model, effort, nextInstruction: '核對新房交接'}));
+    f.scripts[kind].push(async () => {
+      f.info = await callTool(f.gateways[kind], 'room_info', {});
+      f.input = await callTool(f.gateways[kind], 'conversation_context', {});
+      return {};
+    });
+    await f.c.send({threadId, text: '換房'});
+    await waitFor(async () => (await f.receipt(threadId).catch(() => null))?.status === 'sent', 'handoff sent');
+    const child = (await f.receipt(threadId)).newThreadId;
+    assert.notEqual(child, threadId);
+    assert.equal(f.info.json?.threadId, child, f.info.text);
+    assert.equal(f.input.json?.inputSource, 'continuation', f.input.text);
+    assert.match(f.input.json.text, /核對新房交接/u);
+  } finally {
+    await f.c.close();
+  }
+});
+
+test('a main chat cannot read the previous Claude quota after logout', async () => {
+  const f = await fixture();
+  try {
+    const {threadId} = await f.c.open({model: 'grok-4.7', effort: 'high', accessMode: 'workspace-write'});
+    const query = async () => {
+      let result;
+      f.scripts.grok.push(async () => {
+        result = await callTool(f.gateways.grok, 'quota_status', {provider: 'claude'});
+        return {};
+      });
+      await f.c.send({threadId, text: '查額度'});
+      await waitFor(() => result && !f.c.state.busy, 'quota');
+      assert.equal(result.isError, false, result.text);
+      return result.json.providers.claude;
+    };
+    assert.equal((await query()).windows[0].remainingPercent, 45);
+    const pending = Promise.withResolvers(), started = Promise.withResolvers();
+    f.onUsage = async () => { started.resolve(); await pending.promise; };
+    const sidebar = f.c.usage(true);
+    await started.promise;
+    const logout = f.c.withAccountChange('claude', async () => { f.signedOut = true; });
+    pending.resolve();
+    await Promise.all([logout, sidebar]);
+    assert.equal(f.c.state.usage.claude.status, 'unavailable');
+    assert.equal((await query()).status, 'unavailable');
+  } finally {
+    await f.c.close();
+  }
+});
 
 test('permission mapping keeps the same tier or a lower one, never higher', () => {
   assert.equal(handoffAccessMode('claude-auto', 'claude', 'claude'), 'claude-auto');

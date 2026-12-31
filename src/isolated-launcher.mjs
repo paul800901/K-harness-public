@@ -122,12 +122,13 @@ export async function startIsolatedOwner({
     CLAUDE_CONFIG_DIR: path.join(p.agentHome, '.claude')
   };
   // Only cores that exist count as installed; a missing one is downloaded by its update button.
+  const versions = {};
   const cores = await selectedCoreExecutables(p.trustedProviders, {
     ...installed,
     gemini: null,
     grok: null,
     deepseek: null
-  });
+  }, versions);
   env.K_GEMINI_EXECUTABLE = cores.gemini ?? path.join(p.trustedProviders, 'gemini', 'agy.exe');
   if (cores.grok) env.K_GROK_EXECUTABLE = cores.grok;
   else delete env.K_GROK_EXECUTABLE;
@@ -138,6 +139,7 @@ export async function startIsolatedOwner({
   const coreUpdates = createCoreUpdates({
     root: p.trustedProviders,
     active: cores,
+    versions,
     versionEnv: {GROK_HOME: env.K_GROK_HOME}
   });
   // Keep provider subscription homes and prevent inherited API billing credentials.

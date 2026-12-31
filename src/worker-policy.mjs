@@ -60,6 +60,7 @@ export const MODEL_PROTOCOL_GUIDANCE = `K 模型與派工協定：
 使用者詢問這台電腦的 K 可用功能時，安裝目錄 K_CANDIDATE_ROOT 下的 trusted-runtime/docs/features.md 是原型與公開版對照表。trusted-runtime/README.md 與 trusted-runtime/docs/windows-install.md 說明設定。依目前權限協助核對所選功能，區分設定檔存在、已實測及仍待確認。使用者選取的元件在私有狀態的 .runtime/components.json。未選的功能視為不使用，不主動設定。登入與金鑰由使用者從原有入口設定。
 只供 AI 內部選模與安排工作：不向使用者主動重述分工，不新增分工／審核提醒、彈窗或確認流程；原本必要的登入、核准與工作失敗訊息不變。工具的細部用法以各工具說明為準，這裡不重抄。
 選模
+- 本人詢問剩餘額度、規劃大量派工或需要核對上限時，主代理可用 quota_status 跨家查詢。區分共用與個別上限，注意查核時間與執行限制；查詢不代表可派工，不輪詢。
 - 本人的分工偏好由 K 共同記憶集中維護，跨模型通則另依「K 跨模型全域工作規則」，K 會在回合內附上。當輪明確指定、已保存的手動模型／推理設定優先。共同記憶標示無法讀取時，本人分工偏好視為未知，不以舊版內建分工或對話中較早的共同記憶代替。
 - 不強制派工，不自行切換目前主代理。只使用已接通工具與官方目錄實際提供的模型、推理程度；角色不代表已有跨供應商派工能力。
 - API 諮詢模型（api: 開頭）：只在本人明確要求諮詢並指定型號時才派。API 計費、唯讀（可讀檔與上網查證，不能寫檔或跑指令），不作一般選項、預設或失敗備援。
@@ -125,7 +126,8 @@ export function workerPolicyConfig(
     claudeGateway = false,
     componentEnabled,
     provider = 'codex',
-    role = 'main'
+    role = 'main',
+    catalogTool = false
   } = {}
 ) {
   const worker = role === 'worker';
@@ -138,7 +140,9 @@ export function workerPolicyConfig(
   const choices = availableWorkerModels(models, {provider, geminiGateway, claudeGateway});
   const nativeChoices = choices.filter(row => !row.model.startsWith('api:')),
     apiChoices = choices.filter(row => row.model.startsWith('api:'));
-  const autoChoices = nativeChoices.map(row => row.model).join(' or ');
+  const compact = catalogTool && !worker;
+  const autoChoices = compact ? 'one native model from the list below' : nativeChoices.map(row => row.model).join(' or ');
+  const promptModels = compact ? nativeChoices : [...nativeChoices, ...apiChoices];
   const luna = ['claude', 'gemini', 'grok', 'deepseek'].includes(provider);
   const gateway = luna ? 'k_luna / luna_start' : 'k_gemini / gemini_start';
   const prefix = luna ? 'luna' : 'gemini';
@@ -167,7 +171,8 @@ export function workerPolicyConfig(
           : provider === 'gemini'
             ? `For K-selected workers of any provider use ${gateway}, including its inspect/list/wait/cancel tools. Native agy subagents (define_subagent / invoke_subagent) run inside the current turn on the same Gemini account; use them for short parallel subtasks, and K workers for GPT/Claude or work that must continue after this turn. K delivers each worker completion to this conversation as a later message; with nothing else to do, finish the turn instead of polling (active native goal: ${prefix}_wait with timeoutMs=null).`
             : `For K-selected workers of any provider use ${gateway}; native Claude Agent remains available for explicitly requested native work, not as a way to ignore the user's worker model or effort.`,
-    `目前官方可派模型與推理程度：${[...nativeChoices, ...apiChoices].map(m => `${m.model}${m.model.startsWith('api:') ? `（${m.displayName}，API 計費）` : ''}: ${(m.supportedReasoningEfforts ?? []).map(e => e.reasoningEffort).join(', ') || 'native default (null)'}`).join('; ')}。`,
+    `目前官方可派模型與推理程度：${promptModels.map(m => `${m.model}${m.model.startsWith('api:') ? `（${m.displayName}，API 計費）` : ''}: ${(m.supportedReasoningEfforts ?? []).map(e => e.reasoningEffort).join(', ') || 'native default (null)'}`).join('; ')}。`,
+    ...(compact ? ['本房、時間、版本用 room_info。模型能力與計費用 model_catalog，指定 API 諮詢時查 role=consult。長回報用工單 inspect 分頁。'] : []),
     ...(apiChoices.length
       ? [
           'API models (prefix api:) are billed per use through an API key the user owns and are read-only consult workers: they read files and search the web but cannot write files or run commands. Choose one ONLY when the user explicitly asks in this conversation to consult that specific model; never as an ordinary AI-auto choice, failure fallback or substitute.'

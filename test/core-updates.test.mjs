@@ -50,7 +50,9 @@ test('updates are click-only, retain current cores, select new binaries only on 
     assert.equal((await updater.update(provider)).restartRequired, true);
     assert.equal(await f.inspect(f.active[provider]), '1.0.0');
   }
-  const next = await selectedCoreExecutables(f.root, f.active);
+  const versions = {};
+  const next = await selectedCoreExecutables(f.root, f.active, versions);
+  assert.deepEqual(versions, {claude: '1.0.1', codex: '1.0.1', gemini: '1.0.1'});
   for (const file of Object.values(next)) assert.equal(await f.inspect(file), '1.0.1');
   const saved = JSON.parse(await readFile(path.join(f.root, 'selected-cores.json')));
   assert.equal(await f.inspect(path.join(f.root, saved.gemini.previous.file)), '1.0.0');

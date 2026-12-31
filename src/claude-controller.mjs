@@ -180,6 +180,7 @@ export function createClaudeController({
   workerCatalog,
   roomTools,
   colabAdmin,
+  quotaStatus: queryQuota,
   onChange = () => {},
   onContinueConversation,
   onConversationSettled,
@@ -1558,6 +1559,7 @@ export function createClaudeController({
     if (workerCatalog) {
       const options = {
         models: (await workerCatalog()).models,
+        catalogTool: !!roomTools?.read,
         geminiGateway: true,
         claudeGateway: true,
         componentEnabled,
@@ -1737,8 +1739,24 @@ export function createClaudeController({
       if (state.workers.some(worker => worker.provider === 'claude-native' && !worker.settled))
         throw Error('原生子代理或背景命令尚未結算；待結束後再換房。');
     };
+    const assertReader = () => {
+      mainTurn();
+      if (opening || stopping || closing || stopUnconfirmed || !currentTurnId ||
+          state.tools.some(t => t.status === 'running' && /^(Agent|Task)$/iu.test(t.name)) ||
+          state.workers.some(w => w.provider === 'claude-native' && !w.settled))
+        throw Error('主回合正在停止或原生子代理尚未結束。');
+    };
+    const readInTurn = async read => {
+      assertReader();
+      const owner = currentTurnId, id = state.threadId;
+      const value = await read(id);
+      assertReader();
+      if (currentTurnId !== owner || state.threadId !== id) throw Error('本房回合已變更。');
+      return value;
+    };
     gateway = await runtimeGatewayFactory({
       bridge: lazyBridge,
+      quotaStatus: queryQuota && (args => readInTurn(() => queryQuota(args))),
       ...(onContinueConversation
         ? {
             continueFreshOnly: true,
@@ -1801,6 +1819,7 @@ export function createClaudeController({
       ...(roomTools
         ? {
             rooms: {
+              read: roomTools.read && ((kind, args) => readInTurn(id => roomTools.read(id, kind, args))),
               rename: args => {
                 const threadId = mainTurn();
                 // Claude native agents may inherit the main MCP configuration. There is no
@@ -2039,6 +2058,11 @@ export function createClaudeController({
       if (!host) await this.open({threadId, model, effort: state.effort});
       changed();
       return {cancelled: false, threadId, model, effort: state.effort};
+    },
+    async clearQuota() {
+      await usageRequest;
+      lastUsageAttempt = 0;
+      state.usage.claude = {status: 'unavailable', auth: null, checkedAt: null, rateLimitStatus: null, extraUsageDisabled: null};
     },
     async usage(refresh = false) {
       if (usageRequest) return usageRequest;

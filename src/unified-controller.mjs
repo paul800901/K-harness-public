@@ -8,6 +8,8 @@ import {createGrokController} from './grok-controller.mjs';
 import {createDeepSeekController} from './dsh-controller.mjs';
 import {modelProvider, gemmaConnection, usesCodexCore} from '../shared/model-provider.mjs';
 import {inspectClaude} from './claude-host.mjs';
+import {readQuotaStatus} from './quota-status.mjs';
+import {modelCatalog} from './room-information.mjs';
 import {listMainSessions, saveMainSession, updateMainSession} from './main-sessions.mjs';
 import {normalizeClaudeAccessMode} from './claude-host.mjs';
 import {permissionMode} from './desktop-permissions.mjs';
@@ -68,9 +70,20 @@ export function createUnifiedController(options) {
   let openingModel;
   const roomModel = () => openingModel ?? (active.state.threadId ? active.state.model : undefined);
   // The user's API connections are consult workers only: they join the worker catalog, never the main models.
+  // Use the same catalog as the room prompt. An MCP read must never boot another provider.
+  let listed;
   const workerCatalog = async () => {
     const catalog = await api.models(null);
-    return {...catalog, models: [...catalog.models, ...(catalog.apiModels ?? [])]};
+    const models = [...catalog.models, ...(catalog.apiModels ?? [])];
+    listed = {
+      models: models.map(m => ({model: m.model, provider: m.provider, displayName: m.displayName,
+        component: m.provider === 'gemma' ? componentOf(m.model) : m.provider,
+        available: m.available, inputModalities: m.inputModalities,
+        supportedReasoningEfforts: m.supportedReasoningEfforts, defaultReasoningEffort: m.defaultReasoningEffort})),
+      checkedAt: new Date().toISOString(),
+      unavailable: [...new Set(catalog.warnings.map(w => w.split(' ')[0]))]
+    };
+    return {...catalog, models};
   };
   const codex = codexFactory({
     ...options,
@@ -99,6 +112,14 @@ export function createUnifiedController(options) {
     }
     return gemma.get(slot);
   };
+  const getClaude = () =>
+    (claude ??= claudeFactory({
+      ...options,
+      workerCatalog,
+      onChange(_state, scope) {
+        if (active === claude) changed(scope);
+      }
+    }));
   const getGemini = () =>
     (gemini ??= geminiFactory({
       ...options,
@@ -221,16 +242,20 @@ export function createUnifiedController(options) {
         }
       };
     },
-    async usage(refresh = false) {
-      if (componentEnabled('claude')) claude ??= claudeFactory({
-        ...options,
-        workerCatalog,
-        onChange(_state, scope) {
-          changed(scope);
-        }
+    modelCatalog: args => modelCatalog(listed, componentEnabled, args),
+    clearQuota(provider) {
+      // Do not instantiate a disabled provider. Gemini invalidates its own official session.
+      return {codex, claude, grok}[provider]?.clearQuota?.();
+    },
+    quotaStatus(args) {
+      return readQuotaStatus(args, componentEnabled, async (provider, refresh) => {
+        const reader = {codex: () => codex, claude: getClaude, gemini: getGemini, grok: getGrok, deepseek: getDeepSeek}[provider]();
+        return (await reader.usage(refresh))[provider];
       });
+    },
+    async usage(refresh = false) {
       await Promise.all([
-        componentEnabled('claude') && claude.usage(refresh),
+        componentEnabled('claude') && getClaude().usage(refresh),
         componentEnabled('codex') && codex.usage(refresh),
         componentEnabled('gemini') && getGemini().usage(refresh),
         componentEnabled('grok') && getGrok().usage(refresh),
@@ -313,13 +338,7 @@ export function createUnifiedController(options) {
     async models(includeModel = roomModel()) {
       const own = includeModel ? componentOf(includeModel) : undefined;
       const listCore = id => componentEnabled(id) || id === own;
-      if (listCore('claude')) claude ??= claudeFactory({
-        ...options,
-        workerCatalog,
-        onChange(_state, scope) {
-          if (active === claude) changed(scope);
-        }
-      });
+      if (listCore('claude')) getClaude();
       const [gpt, anthropic, google, xai, dsh, ...selfHosted] = await Promise.allSettled([
         listCore('codex') && codex.models(),
         listCore('claude') && claude.models(),

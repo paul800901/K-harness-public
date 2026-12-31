@@ -146,12 +146,14 @@ async function fixture() {
     source.state.busy = false;
     source.state.status = status;
     source.hooks.onConversationSettled({threadId: source.state.threadId, turnId: 'transfer-turn', status});
-    await wait(
-      () =>
-        (c.state.continuation?.status !== 'pending' && calls.some(x => ['fork', 'start'].includes(x[0]))) ||
-        c.state.continuation?.status === 'cancelled'
-    );
-    await new Promise(r => setTimeout(r, 30));
+    // Creating a room is only an intermediate step. Wait for the source receipt and, if the
+    // source is still selected, its final notification. Each case checks the actual outcome.
+    await wait(async () => {
+      const result = (await receipt()).status;
+      if (!['sent', 'cancelled', 'uncertain'].includes(result)) return false;
+      const view = c.state;
+      return view.threadId !== opened.threadId || view.continuation?.status === result;
+    });
   };
   const receipt = id =>
     readFile(path.join(root, '.runtime/chat-continuations', `${id ?? opened.threadId}.json`), 'utf8').then(JSON.parse);

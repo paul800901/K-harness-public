@@ -12,6 +12,10 @@
 .colab-balance-popover button{display:block;margin:8px 0 0 auto;min-height:36px}
 @media(max-width:700px){
  html,body{overflow:hidden;overscroll-behavior:none}
+ /* Android computer mode: keep a pinch on the header or composer from moving the whole chat.
+    Leave picture viewing alone and allow pinching back after closing a magnified picture. */
+ html.kr-compact:not([data-zoomed]):not(:has(dialog.image-viewer[open],dialog[open] .preview-image)){touch-action:pan-x pan-y}
+ html.kr-compact[data-zoomed] .viewport,html.kr-compact[data-zoomed] .markdown pre{touch-action:pan-x pan-y pinch-zoom}
  #root{zoom:1;width:100%;height:var(--mobile-height,100dvh);--k-text-input:16px;--k-text-xl:22px}
  .app,.app.sidebar-hidden,.app.inspector-hidden,.app.sidebar-hidden.inspector-hidden{display:block;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);height:100%}
  .app>main,.app.sidebar-hidden>main,.app.inspector-hidden>main,.app.sidebar-hidden.inspector-hidden>main{height:100%;border:0;border-radius:0}

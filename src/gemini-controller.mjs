@@ -282,6 +282,7 @@ export function createGeminiController({
   workerCatalog,
   roomTools,
   colabAdmin,
+  quotaStatus: queryQuota,
   onContinueConversation,
   onConversationSettled
 } = {}) {
@@ -841,6 +842,7 @@ export function createGeminiController({
     if (workerCatalog)
       workerInstructions = workerPolicyConfig(state.workerPolicy, {
         models: (await workerCatalog()).models,
+        catalogTool: !!roomTools?.read,
         geminiGateway: true,
         claudeGateway: true,
         componentEnabled,
@@ -930,6 +932,10 @@ export function createGeminiController({
     };
     // agy native subagents may inherit this MCP configuration and there is no caller identity: refuse
     // while any native subagent or background command of this room is unsettled.
+    const nativeWorkPending = () =>
+      state.workers.some(w => w.provider === 'gemini-native' && !w.settled) ||
+      state.tools.some(t => t.status === 'running' &&
+        (t.kind === 'execute' || /subagent|swarm|workflow/iu.test(t.name ?? '')));
     const continuationCaller = () => {
       const current = turn;
       if (
@@ -947,19 +953,28 @@ export function createGeminiController({
       if (noticePending()) throw Error('K 子代理通知尚未送達本聊天室；待通知送完後再換房。');
       // A running execute command only becomes a background worker when the turn ends; agy's
       // native multi-agent tools (subagent, swarm, run_workflow) inherit this MCP configuration.
-      if (
-        state.workers.some(w => w.provider === 'gemini-native' && !w.settled) ||
-        state.tools.some(
-          t => t.status === 'running' && (t.kind === 'execute' || /subagent|swarm|workflow/iu.test(t.name ?? ''))
-        )
-      )
+      if (nativeWorkPending())
         throw Error('原生子代理或背景命令尚未結算；待結束後再換房。');
       return current;
     };
     const selection = () =>
       JSON.stringify([state.model, state.workspace, state.workerPolicy, state.effort ?? null, state.accessMode]);
+    const assertReader = () => {
+      mainTurn();
+      if (!turn || turn.closing || turn.stopping || opening || unresolvedProcess || nativeWorkPending())
+        throw Error('主回合正在停止或原生子代理尚未結束。');
+    };
+    const readInTurn = async read => {
+      assertReader();
+      const owner = turn, id = state.threadId;
+      const value = await read(id);
+      assertReader();
+      if (turn !== owner || state.threadId !== id) throw Error('本房回合已變更。');
+      return value;
+    };
     gateway = await factory({
       bridge: lazyBridge,
+      quotaStatus: queryQuota && (args => readInTurn(() => queryQuota(args))),
       ...(onContinueConversation
         ? {
             continueFreshOnly: true,
@@ -1005,6 +1020,7 @@ export function createGeminiController({
       ...(roomTools
         ? {
             rooms: {
+              read: roomTools.read && ((kind, args) => readInTurn(id => roomTools.read(id, kind, args))),
               rename: args => roomTools.rename(mainTurn(), args),
               list: () => roomTools.list(mainTurn()),
               note: args => roomTools.note(mainTurn(), args),

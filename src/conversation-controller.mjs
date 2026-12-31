@@ -16,6 +16,7 @@ import {atomicWrite} from './atomic-write.mjs';
 import {workerEnded, workerMayBeLive} from './worker-status.mjs';
 import {usesCodexCore, modelProvider} from '../shared/model-provider.mjs';
 import {createRoomNotes} from './room-notes.mjs';
+import {roomInfo, projectedInput} from './room-information.mjs';
 import {createRoomSchedules} from './room-schedules.mjs';
 import {createVoiceSecretary} from './voice-secretary.mjs';
 import {listProjects, registeredProjects, matchWorkspaces, folderKey} from './projects.mjs';
@@ -130,6 +131,22 @@ export function createConversationController({
     return controller && controller.state.threadId === threadId ? controller : null;
   };
   const roomTools = {
+    async read(selfId, kind, args) {
+      const controller = ownRoom(selfId);
+      if (!controller || closing || openingRooms.has(selfId) || (locked.has(controller) && !sendingRooms.has(controller)))
+        throw Error('本房正在切換或關閉，無法查詢。');
+      // A gateway-owned callback keeps the same caller checks around asynchronous bridge reads.
+      if (kind === 'worker_read') return args();
+      if (kind === 'model_catalog') return controller.modelCatalog(args);
+      if (kind === 'conversation_context') return projectedInput(projected(controller), args);
+      if (kind === 'note_status') {
+        const delivery = await roomNotes.delivery(args.targetThreadId, args.noteId, selfId).catch(() => 'unknown');
+        return {noteId: args.noteId, delivery, read: 'unknown', completion: 'unknown'};
+      }
+      if (kind === 'room_info') return roomInfo(projected(controller), activity(controller), args,
+        options.runtimeInfo);
+      throw Error('不支援的查詢。');
+    },
     async rename(selfId, {title}) {
       const controller = ownRoom(selfId);
       if (!controller || closing || openingRooms.has(selfId) || locked.has(controller))
@@ -295,6 +312,7 @@ export function createConversationController({
     navigating = false,
     closing = false,
     sharedUsage = null,
+    usageRevision = 0,
     navigationSettled = Promise.resolve(),
     finishNavigation,
     releasing = Promise.resolve(),
@@ -307,6 +325,12 @@ export function createConversationController({
       root,
       roomNotes,
       roomTools,
+      // Share the sidebar's readers across rooms, including self-hosted conversations.
+      quotaStatus: args => {
+        requireAccountStable();
+        if (closing) throw Error('K 正在關閉。');
+        return catalog.quotaStatus(args);
+      },
       workerApi: discussionApi,
       onVoiceQueueTurn: ({run, ...receipt}) => voiceSecretary?.queuedTurn({
         ...receipt, workId: relayedWorkId(receipt.threadId, run)
@@ -1524,6 +1548,12 @@ export function createConversationController({
           if (c === catalog || modelProvider(c.state.model) === provider) await c.close();
         }
         requireIdle();
+        // Drain the old account's quota read before logout. A slow sidebar refresh must
+        // not republish its result after the account changes.
+        await catalog.clearQuota?.(provider);
+        usageRevision++;
+        sharedUsage = {...sharedUsage, [provider]: {status: 'unavailable', windows: [], checkedAt: null}};
+        requireIdle();
         const result = await change();
         onChange();
         return result;
@@ -1595,8 +1625,11 @@ export function createConversationController({
     },
     models: threadId => catalog.models(threadId && active.state.threadId === threadId ? active.state.model : null),
     async usage(refresh = false) {
+      if (accountChanging) return api.state.usage;
+      const revision = usageRevision;
       // The voice secretary's monthly estimate rides along with the quotas; it never blocks or fails them.
       const [shared, emma] = await Promise.all([catalog.usage(refresh), options.componentEnabled?.('emma') === false ? null : voiceSecretary.monthCost().catch(() => null)]);
+      if (revision !== usageRevision || accountChanging) return api.state.usage;
       sharedUsage = {...shared, emma};
       onChange();
       return api.state.usage;

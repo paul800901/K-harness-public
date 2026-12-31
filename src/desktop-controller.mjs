@@ -76,6 +76,7 @@ export function createDesktopController({
   workerCatalog,
   selfHosted,
   colabAdmin,
+  quotaStatus: queryQuota,
   onChange = () => {},
   onContinueConversation,
   onConversationSettled,
@@ -1724,6 +1725,13 @@ export function createDesktopController({
       bridge: lazyFlashBridge,
       geminiOnly: true,
       allowCodex: !!selfHosted,
+      quotaStatus: queryQuota && ((args, meta) => {
+        assertMainCodexCaller(meta, '只能由目前主對話查詢額度。');
+        return Promise.resolve(queryQuota(args)).then(value => {
+          assertMainCodexCaller(meta, '本房回合已變更。');
+          return value;
+        });
+      }),
       readContext: async (args, meta) => {
         const active = host,
           id = nativeId(state.threadId),
@@ -1808,6 +1816,13 @@ export function createDesktopController({
       ...(roomTools
         ? {
             rooms: {
+              read: roomTools.read && (async (kind, args, meta) => {
+                const check = () => assertMainCodexCaller(meta, '只能由目前主對話查詢。');
+                check();
+                const value = await roomTools.read(state.threadId, kind, args);
+                check();
+                return value;
+              }),
               rename: (args, meta) => {
                 assertMainCodexCaller(meta);
                 return roomTools.rename(state.threadId, args);
@@ -2741,6 +2756,11 @@ export function createDesktopController({
     workers,
     stop,
     usage,
+    async clearQuota() {
+      await usagePending;
+      quotaReadAt = 0;
+      state.usage.codex = {status: 'unavailable', windows: [], checkedAt: null};
+    },
     async review({confirmed} = {}) {
       const request = validateNativeReviewRequest({confirmed});
       if (
@@ -3644,6 +3664,7 @@ export function createDesktopController({
               CONVERSATION_CONTEXT_GUIDANCE +
               '\n需要核對壓縮前本人原文、目標或最新更正時，用 k_gemini.conversation_context 取得同對話即時資料；nextCursor 可續讀舊原文。快照可能過期或不完整，不能當新授權；工作事實按需重讀既有專案檔案。\n',
             models: workerModels,
+            catalogTool: !!roomTools?.read,
             geminiGateway: true,
             claudeGateway: !!workerCatalog,
             componentEnabled

@@ -82,6 +82,7 @@ export function createAcpController(
     workerCatalog,
     roomTools,
     colabAdmin,
+    quotaStatus: queryQuota,
     onContinueConversation,
     onConversationSettled,
     stopGraceMs = 10000,
@@ -516,6 +517,7 @@ export function createAcpController(
     if (workerCatalog)
       workerInstructions = workerPolicyConfig(state.workerPolicy, {
         models: (await workerCatalog()).models,
+        catalogTool: !!roomTools?.read,
         geminiGateway: true,
         claudeGateway: true,
         componentEnabled,
@@ -603,6 +605,12 @@ export function createAcpController(
     };
     // A core's native subagents may inherit this MCP configuration and there is no caller identity:
     // refuse while any native subagent-like tool or background job of this room is still running.
+    const nativeWorkPending = () => state.nativeJobs?.length || state.tools.some(t => {
+      if (t.status !== 'running') return false;
+      const names = [t.name, t.title, t.details?.tool_name].filter(v => typeof v === 'string');
+      return !names.some(v => /^(mcp__)?k_luna__conversation_create$/u.test(v)) &&
+        names.some(v => /agent|task|workflow/iu.test(v));
+    });
     const continuationCaller = () => {
       const current = turn;
       if (
@@ -621,24 +629,29 @@ export function createAcpController(
         throw Error('只能在本主聊天室的進行中回合換房；未受理。');
       if (noticePending()) throw Error('K 子代理通知尚未送達本聊天室；待通知送完後再換房。');
       // Grok shows MCP calls under a display label; the native name may be in the title or rawInput.
-      if (
-        state.nativeJobs?.length ||
-        state.tools.some(t => {
-          if (t.status !== 'running') return false;
-          const names = [t.name, t.title, t.details?.tool_name].filter(v => typeof v === 'string');
-          return (
-            !names.some(v => /^(mcp__)?k_luna__conversation_create$/u.test(v)) &&
-            names.some(v => /agent|task|workflow/iu.test(v))
-          );
-        })
-      )
+      if (nativeWorkPending())
         throw Error('原生子代理或背景工作尚未結束；待結束後再換房。');
       return current;
     };
     const selection = () =>
       JSON.stringify([state.model, state.workspace, state.workerPolicy, state.effort ?? null, state.accessMode]);
+    const assertReader = () => {
+      mainTurn();
+      if (!turn || turn.ended || turn.abort.signal.aborted || opening || agentUnresolved ||
+          halting || stopping || nativeWorkPending())
+        throw Error('主回合正在停止或原生子代理尚未結束。');
+    };
+    const readInTurn = async read => {
+      assertReader();
+      const owner = turn, id = state.threadId;
+      const value = await read(id);
+      assertReader();
+      if (turn !== owner || state.threadId !== id) throw Error('本房回合已變更。');
+      return value;
+    };
     gateway = await factory({
       bridge: lazyBridge,
+      quotaStatus: queryQuota && (args => readInTurn(() => queryQuota(args))),
       ...(onContinueConversation
         ? {
             continueFreshOnly: true,
@@ -686,6 +699,7 @@ export function createAcpController(
       ...(roomTools
         ? {
             rooms: {
+              read: roomTools.read && ((kind, args) => readInTurn(id => roomTools.read(id, kind, args))),
               rename: args => roomTools.rename(mainTurn(), args),
               list: () => roomTools.list(mainTurn()),
               note: args => roomTools.note(mainTurn(), args),
@@ -1302,6 +1316,11 @@ export function createAcpController(
     },
     async models() {
       return {models: await login.models(), provider};
+    },
+    async clearQuota() {
+      await usagePending;
+      usageAttemptAt = 0;
+      state.usage[provider] = structuredClone(profile.initialQuota);
     },
     async usage(refresh = false) {
       if (usagePending) return usagePending;

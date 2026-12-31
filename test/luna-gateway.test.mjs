@@ -568,7 +568,7 @@ test('worker list tools expose only unfinished summaries without acknowledging o
       const listed = await rpc(2, 'tools/list', {}),
         tool = listed.result.tools.find(entry => entry.name === `${prefix}_list`);
       assert(tool);
-      assert.deepEqual(Object.keys(tool.inputSchema.properties), []);
+      assert.deepEqual(Object.keys(tool.inputSchema.properties), ['includeSettled']);
       assert.equal(tool.inputSchema.additionalProperties, false);
       const result = await rpc(3, 'tools/call', {name: `${prefix}_list`, arguments: {}});
       assert.deepEqual(
@@ -592,6 +592,26 @@ test('worker list tools expose only unfinished summaries without acknowledging o
       });
       assert(parentOverride.error || parentOverride.result?.isError);
       assert.deepEqual(f.listCalls, [false]);
+      const more = (await rpc(5, 'tools/call', {name: `${prefix}_list`, arguments: {includeSettled: true}})).result.structuredContent;
+      assert.equal(more.recent[0].requestId, 'gemini-settled');
+      assert.doesNotMatch(JSON.stringify(more.recent), /private/);
+      const text = '測'.repeat(1999) + '𠮷' + '結'.repeat(3000);
+      f.bridge.inspect = async ({requestId}) => ({requestId, status: 'completed', settled: true, output: text});
+      const page = async args => (await rpc(6, 'tools/call', {name: `${prefix}_inspect`,
+        arguments: {requestId: 'gemini-settled', ...args}})).result;
+      let output = '', offset = 0, version;
+      do {
+        const p = (await page({offset, version})).structuredContent.outputPage;
+        assert.equal(p.offset, offset);
+        assert.ok(p.text.isWellFormed());
+        output += p.text;
+        offset = p.nextOffset;
+        version = p.version;
+      } while (offset !== null);
+      assert.equal(output, text);
+      assert.ok((await page({offset: 100})).isError);
+      assert.ok((await page({offset: 2000, version})).isError);
+      assert.equal(acknowledgements, 0);
     } finally {
       await gateway.close();
     }

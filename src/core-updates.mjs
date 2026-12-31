@@ -61,12 +61,15 @@ async function selectedFile(root, file) {
 }
 
 // Read once at startup. Preparing an update never changes this process's cores.
-export async function selectedCoreExecutables(root, defaults) {
+export async function selectedCoreExecutables(root, defaults, versions = {}) {
   try {
     const selected = await readSelection(root),
       result = {...defaults};
     for (const provider of Object.keys(names))
-      if (selected[provider]) result[provider] = await selectedFile(root, selected[provider].file);
+      if (selected[provider]) {
+        result[provider] = await selectedFile(root, selected[provider].file);
+        if (VERSION.test(selected[provider].version)) versions[provider] = selected[provider].version;
+      }
     return result;
   } catch (error) {
     throw Error(
@@ -326,6 +329,7 @@ async function inspectVersion(file, signal, env = versionEnvironment(), provider
 export function createCoreUpdates({
   root,
   active,
+  versions = {},
   release = officialCoreRelease,
   download = downloadCoreRelease,
   inspect = inspectVersion,
@@ -361,6 +365,7 @@ export function createCoreUpdates({
     }
   }
   return {
+    versions: Object.freeze({...versions}),
     get pending() {
       return !!pending;
     },

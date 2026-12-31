@@ -60,17 +60,25 @@ async function desktop({
   root,
   activity = [],
   gemini = {},
+  geminiLoginFactory,
+  codexLoginFactory,
   corePending = false,
   controller = {},
   uiRoot,
   request = async () => {}
 } = {}) {
+  let info;
   const app = await startDesktop({
     root: root ?? (await repo()),
     port: 0,
     requireLaunchToken: true,
-    controllerFactory: () => ({state: {conversationActivity: activity}, async close() {}, ...controller}),
-    geminiAccounts: {list: async () => ({accounts: [], ...gemini})},
+    controllerFactory: options => {
+      info = options.runtimeInfo;
+      return {state: {conversationActivity: activity}, async close() {}, ...controller};
+    },
+    geminiLoginFactory,
+    geminiAccounts: geminiLoginFactory ? undefined : {list: async () => ({accounts: [], ...gemini})},
+    codexLoginFactory,
     coreUpdates: {pending: corePending, async close() {}},
     ...(uiRoot ? {uiRoot} : {}),
     ...(root ? {selfUpdate: {repoRoot: root, request}} : {})
@@ -86,8 +94,54 @@ async function desktop({
     });
     return {status: response.status, body: await response.json()};
   };
-  return {app, call};
+  return {app, call, info};
 }
+
+test('MCP runtime only sees version and observed auth status without probing login or triggering an update', async () => {
+  const auth = {status:'authenticated', loggedIn:true, checkedAt:'2026-11-01T12:00:00.000Z', email:'private@example.test'};
+  const {app,call,info} = await desktop({root:await repo({ready:READY}),
+    geminiLoginFactory: () => ({status: async () => ({auth}), async close() {}})});
+  try {
+    assert.deepEqual(info().cores.gemini, {enabled: false});
+    assert.equal((await call('POST', '/api/components', JSON.stringify({components: ['gemini']}))).status, 200);
+    assert.equal(info().version, RUNNING);
+    assert.equal(info().updateAvailable, true);
+    assert.equal(info().cores.gemini.login,'unknown');
+    assert.equal((await call('GET','/api/gemini/auth')).status,200);
+    assert.equal(info().cores.gemini.login,'authenticated');
+    assert.equal(info().cores.gemini.checkedAt,auth.checkedAt);
+    assert.doesNotMatch(JSON.stringify(info()), /private|email/);
+  } finally { await app.close(); }
+});
+
+test('system observations reject unsupported logins and discard stale reads across logout', async () => {
+  const valid = {available: true, auth: {loggedIn: true}};
+  let status = {...valid, available: false};
+  const {app, call, info} = await desktop({
+    codexLoginFactory: () => ({status: () => status, logout: async () => ({}), async close() {}}),
+    controller: {withAccountChange: async (_, action) => action()}
+  });
+  try {
+    assert.equal((await call('POST', '/api/components', JSON.stringify({components: ['codex']}))).status, 200);
+    const check = async () => {
+      assert.equal((await call('GET', '/api/codex/auth')).status, 200);
+      return info().cores.codex.login;
+    };
+    assert.equal(await check(), 'unknown');
+    status = valid;
+    assert.equal(await check(), 'authenticated');
+    assert.equal((await call('POST', '/api/codex/logout')).status, 200);
+    assert.equal(info().cores.codex.login, 'unknown');
+    const started = Promise.withResolvers(), pending = Promise.withResolvers();
+    status = {then(resolve) { started.resolve(); pending.promise.then(resolve); }};
+    const late = check();
+    await started.promise;
+    try {
+      assert.equal((await call('POST', '/api/codex/logout')).status, 200);
+    } finally { pending.resolve(valid); }
+    assert.equal(await late, 'unknown');
+  } finally { await app.close(); }
+});
 
 test('a single-controller connection never downgrades a room-scoped background stop to ordinary stop', async () => {
   let stops = 0;

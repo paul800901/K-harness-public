@@ -1119,11 +1119,13 @@ function App() {
       change = () => setMobile(media.matches);
     media.addEventListener('change', change);
     const viewport = window.visualViewport,
-      resize = () =>
+      resize = () => {
+        document.documentElement.toggleAttribute('data-zoomed', viewport?.scale > 1);
         document.documentElement.style.setProperty(
           '--mobile-height',
           Math.round(viewport?.height ?? window.innerHeight) + 'px'
         );
+      };
     viewport?.addEventListener('resize', resize);
     resize();
     return () => {

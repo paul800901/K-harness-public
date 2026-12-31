@@ -11,15 +11,19 @@ function readJsonSync(filePath) {
   }
 }
 
+export function runtimeVersion(repoRoot) {
+  const version = repoRoot && readJsonSync(path.join(repoRoot, '.local', 'runtime.json'))?.version;
+  return typeof version === 'string' && HEX_40.test(version) ? version : null;
+}
+
 export function readSelfUpdate(repoRoot) {
   if (!repoRoot || typeof repoRoot !== 'string') {
     return {available: null, failed: null};
   }
-  const runtime = readJsonSync(path.join(repoRoot, '.local', 'runtime.json'));
+  const version = runtimeVersion(repoRoot);
   const updateReady = readJsonSync(path.join(repoRoot, '.local', 'update-ready.json'));
   const result = readJsonSync(path.join(repoRoot, '.local', 'self-update-result.json'));
 
-  const version = typeof runtime?.version === 'string' ? runtime.version : null;
   const rawRef = typeof updateReady?.ref === 'string' ? updateReady.ref : null;
   const ref = rawRef && HEX_40.test(rawRef) ? rawRef : null;
 

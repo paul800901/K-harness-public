@@ -754,6 +754,7 @@ test('luna-gateway exposes schedule tools and handles add, list, update, remove'
     });
     assert.equal(r2.result.isError, undefined);
     assert.equal(r2.result.structuredContent.schedules.length, 1);
+    assert.equal(r2.result.structuredContent.schedules[0].workCompletion, 'unknown');
 
     // 3. luna_schedule_update
     const r3 = await postRpc('tools/call', {

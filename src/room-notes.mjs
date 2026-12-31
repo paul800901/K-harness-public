@@ -94,6 +94,16 @@ export function createRoomNotes({root, onChange = () => {}}) {
         return view(note);
       });
     },
+    delivery(id, noteId, sender) {
+      return locked(id, async () => {
+        const note = (await read(id)).find(n => n.id === noteId && n.fromThreadId === sender);
+        if (!note) return 'unknown';
+        if (note.status === 'pending') return 'queued';
+        if (note.status === 'discarded') return 'discarded';
+        // The claim precedes submission. Only a committed message id is a dispatch receipt.
+        return note.status === 'consumed' && note.consumedMessageId ? 'sent' : 'unknown';
+      });
+    },
     discard(id, noteId) {
       return locked(id, async () => {
         const note = (await read(id)).find(n => n.id === noteId);

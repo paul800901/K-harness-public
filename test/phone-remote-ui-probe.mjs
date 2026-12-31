@@ -165,6 +165,34 @@ async function installLayout() {
   await page.waitForFunction(() => window.fixtureSignals.includes('compact'));
   await page.locator('html.kr-compact .kr-room').waitFor({state: 'visible'});
 }
+async function checkPinch() {
+  const client = await page.context().newCDPSession(page);
+  const pinch = async (y, start, step) => {
+    for (let i = 0; i <= 10; i++) {
+      const d = start + i * step;
+      await client.send('Input.dispatchTouchEvent', {
+        type: i ? 'touchMove' : 'touchStart',
+        touchPoints: [{x: 160 - d, y, id: 1}, {x: 160 + d, y, id: 2}]
+      });
+    }
+    await client.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  };
+  for (const y of [28, 320, 710]) {
+    await pinch(y, 60, 4);
+    assert.deepEqual(await page.evaluate(() => [visualViewport.scale, visualViewport.offsetLeft, scrollX]),
+      [1, 0, 0], `page shifted after pinch at y=${y}`);
+  }
+  // A picture may have been closed before the user pinched back to normal.
+  await client.send('Emulation.setPageScaleFactor', {pageScaleFactor: 1.25});
+  await page.waitForFunction(() => visualViewport.scale > 1 && document.documentElement.hasAttribute('data-zoomed'));
+  await pinch(300, 110, -6);
+  await page.waitForFunction(() => visualViewport.scale === 1 && !document.documentElement.hasAttribute('data-zoomed') &&
+    document.querySelector('.app').offsetHeight === innerHeight);
+  await pinch(28, 60, 4);
+  assert.equal(await page.evaluate(() => visualViewport.scale), 1, 'pinch guard must resume after zooming out');
+  await client.detach();
+}
 async function exercise(width) {
   const viewport = page.viewportSize();
   const initial = await measure(`${width}-before`);
@@ -179,6 +207,7 @@ async function exercise(width) {
     assert(compact.transcript.height > initial.transcript.height + 90);
     assert(compact.header.height <= 60 && compact.composer.height <= 60);
     await visibleInViewport(page.locator('.header-title > .icon-button'), 'sidebar');
+    if (width === 384) await checkPinch();
 
     await page.locator('.kr-room').click();
     const settings = page.getByRole('dialog', {name: '對話設定'});
