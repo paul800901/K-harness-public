@@ -118,6 +118,17 @@ Here is a request you can give your AI.
 - **Browser and desktop.** Browser automation uses K's dedicated Chrome profile and extension. Desktop control requires a compatible Windows-MCP installation and a full-access main conversation. It can operate your foreground window, mouse and keyboard. The navigation tool checks the final item without activating it.
 - **External assistants.** Pair a trusted client locally. The default is read-only access to conversations and text files in registered workspaces. Grant message delivery or room creation separately. Those actions can start jobs with the target room's permissions.
 
+### Ask your AI to check the workbench
+
+Try these questions in a main chat. The built-in, read-only MCP tools follow the engine's permissions. You do not need to pair an external assistant.
+
+- “I selected only Gemini. Which model am I using, what time is it on this computer, and which version of K is running?” K can report the current chat, model catalog, billing route and last observed sign-in state. A catalog entry alone cannot confirm that a model will run.
+- “Check my enabled engines and tell me when their quotas reset. Don't start any jobs.” K may contact the selected providers. It reports shared limits, model limits and API balances separately. Missing or expired percentages stay unknown.
+- “What exactly did I change in my last request?” Codex can read native history. The other four engines can look up input text that K retained for this chat. That text can include schedules, relays and handoffs. Past messages do not grant new permissions.
+- “Find the report from the last job and check whether my note went out.” K can page through saved reports from this chat's completed K workers and check notes sent by this chat. Notes do not wake the recipient. A dispatch receipt cannot confirm that the recipient read the note or completed the work.
+
+The model in this chat receives the results. Depending on your question, they can include other enabled engines' usage, the workspace path, attachment names or earlier messages in this chat. Name a single provider to limit a quota check. These tools do not sign you in, switch accounts or repeat a job.
+
 ## Voice assistants
 
 I named the Gemini voice assistant Emma. **You can give either assistant any name you like in your own version of K.** Renaming an assistant leaves the service and billing unchanged.
